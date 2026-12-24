@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
-import { getAllLessons, getCurriculumManifest, getNavModules } from "@/lib/curriculum";
+import { getNavCourses } from "@/lib/curriculum";
 import { ThemeProvider } from "@/components/providers/theme-provider";
 import { ProgressProvider } from "@/components/providers/progress-provider";
 import { SiteShell } from "@/components/layout/site-shell";
@@ -18,11 +18,11 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: {
-    default: "Grokking System Design — Interactive Engineering Course",
-    template: "%s | Grokking System Design",
+    default: "Engineering Curriculum — Interactive Self-Hosted Courses",
+    template: "%s | Engineering Curriculum",
   },
   description:
-    "A self-hosted, first-principles system design engineering course covering distributed systems, scalability, low-level design, and 19 worked architecture case studies.",
+    "Self-hosted, first-principles engineering courses: system design, distributed systems, and data-intensive application architecture with worked examples, diagrams, and practice questions.",
 };
 
 const themeInitScript = `
@@ -47,9 +47,7 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const manifest = getCurriculumManifest();
-  const modules = getNavModules();
-  const lessons = getAllLessons();
+  const courses = getNavCourses();
 
   return (
     <html
@@ -63,13 +61,7 @@ export default function RootLayout({
       <body className="font-sans">
         <ThemeProvider>
           <ProgressProvider>
-            <SiteShell
-              modules={modules}
-              totalLessons={lessons.length}
-              key={manifest.courseTitle}
-            >
-              {children}
-            </SiteShell>
+            <SiteShell courses={courses}>{children}</SiteShell>
           </ProgressProvider>
         </ThemeProvider>
       </body>

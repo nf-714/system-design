@@ -2,24 +2,27 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { BookOpen, Menu, Moon, Search, Sun, X } from "lucide-react";
-import type { NavModule } from "@/lib/types";
+import { Layers, Menu, Moon, Search, Sun, X } from "lucide-react";
+import type { NavCourse } from "@/lib/types";
 import { useTheme } from "@/components/providers/theme-provider";
 import { useProgress } from "@/components/providers/progress-provider";
 import { SidebarNav } from "./sidebar-nav";
 import { SearchModal } from "./search-modal";
 
 interface SiteShellProps {
-  modules: NavModule[];
-  totalLessons: number;
+  courses: NavCourse[];
   children: ReactNode;
 }
 
-export function SiteShell({
-  modules,
-  totalLessons,
-  children,
-}: SiteShellProps) {
+function countLessons(courses: NavCourse[]): number {
+  return courses.reduce(
+    (sum, course) =>
+      sum + course.modules.reduce((s, mod) => s + mod.lessons.length, 0),
+    0,
+  );
+}
+
+export function SiteShell({ courses, children }: SiteShellProps) {
   const { theme, toggleTheme } = useTheme();
   const { completedIds, hydrated } = useProgress();
   const [searchOpen, setSearchOpen] = useState(false);
@@ -36,6 +39,7 @@ export function SiteShell({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const totalLessons = countLessons(courses);
   const completedCount = hydrated ? completedIds.size : 0;
   const pct =
     totalLessons > 0 ? Math.round((completedCount / totalLessons) * 100) : 0;
@@ -66,10 +70,10 @@ export function SiteShell({
               className="flex items-center gap-2.5 rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
             >
               <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-zinc-950 text-white dark:bg-zinc-100 dark:text-zinc-950">
-                <BookOpen className="h-4 w-4" />
+                <Layers className="h-4 w-4" />
               </span>
               <span className="text-sm font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
-                Grokking System Design
+                Engineering Curriculum
               </span>
             </Link>
           </div>
@@ -83,7 +87,7 @@ export function SiteShell({
             >
               <span className="flex items-center gap-2">
                 <Search className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Search course...</span>
+                <span className="hidden sm:inline">Search courses...</span>
               </span>
               <kbd className="hidden rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 sm:inline dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400">
                 ⌘K
@@ -147,7 +151,7 @@ export function SiteShell({
             </div>
             <div className="flex-1 overflow-y-auto p-3">
               <SidebarNav
-                modules={modules}
+                courses={courses}
                 onNavigate={() => setMobileNavOpen(false)}
               />
             </div>
@@ -157,7 +161,7 @@ export function SiteShell({
 
       <div className="mx-auto flex max-w-[1440px]">
         <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-72 shrink-0 overflow-y-auto border-r border-zinc-200/80 px-3 py-5 lg:block dark:border-zinc-800/80">
-          <SidebarNav modules={modules} />
+          <SidebarNav courses={courses} />
         </aside>
 
         <main id="main-content" className="min-w-0 flex-1">

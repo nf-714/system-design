@@ -1,15 +1,42 @@
 import fs from "node:fs";
 import path from "node:path";
-import { compile } from "@mdx-js/mdx";
+import { evaluate } from "@mdx-js/mdx";
+import * as runtime from "react/jsx-runtime";
+import { createElement, type ReactNode } from "react";
 import matter from "gray-matter";
 import remarkGfm from "remark-gfm";
 import rehypeSlug from "rehype-slug";
 import rehypePrettyCode from "rehype-pretty-code";
 import { remarkMermaid } from "../src/lib/remark-mermaid.js";
 
+// Stub components: evaluation must succeed without importing the real
+// component tree (which pulls client-only mermaid code into plain node).
+function Stub({ children }: { children?: ReactNode }) {
+  return createElement("div", { "data-stub": "true" }, children ?? null);
+}
+
+const mdxComponents: Record<string, unknown> = {
+  Callout: Stub,
+  InfoCallout: Stub,
+  Warning: Stub,
+  WorkedExample: Stub,
+  Calculation: Stub,
+  ArchitectureDiagram: Stub,
+  MermaidDiagram: Stub,
+  TradeOffTable: Stub,
+  PracticeQuestion: Stub,
+  ExpandableAnswer: Stub,
+  KeyTakeaways: Stub,
+  pre: Stub,
+};
+
 /**
- * Fast single-file MDX compile check.
- * Usage: tsx scripts/check-lesson.mts content/<course>/<module>/<lesson>.mdx [more files...]
+ * Single-file MDX check that mirrors production rendering closely:
+ * evaluate (not just compile) the lesson body like src/lib/mdx.tsx does,
+ * then render it to static markup to surface runtime errors (undefined
+ * expressions etc.) that only appear at build time.
+ *
+ * Usage: tsx scripts/check-lesson.mts <file.mdx> [more...]
  */
 async function main() {
   const files = process.argv.slice(2);
@@ -29,7 +56,8 @@ async function main() {
     const raw = fs.readFileSync(resolved, "utf-8");
     const parsed = matter(raw);
     try {
-      await compile(parsed.content, {
+      const { default: Content } = await evaluate(parsed.content, {
+        ...(runtime as Parameters<typeof evaluate>[1]),
         remarkPlugins: [remarkGfm, remarkMermaid],
         rehypePlugins: [
           rehypeSlug,
@@ -41,7 +69,12 @@ async function main() {
             },
           ],
         ],
+        useMDXComponents: () => mdxComponents as never,
       });
+      const { renderToStaticMarkup } = await import("react-dom/server");
+      renderToStaticMarkup(
+        createElement(Content as never, { components: mdxComponents }),
+      );
       console.log(`OK ${file}`);
     } catch (err) {
       failures++;

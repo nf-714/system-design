@@ -6,12 +6,14 @@ import { useProgress } from "@/components/providers/progress-provider";
 import type { NavLesson, NavModule } from "@/lib/types";
 
 interface HomeProgressSummaryProps {
+  courseSlug: string;
   modules: NavModule[];
   firstLesson: NavLesson | null;
   allLessons: Array<NavLesson & { moduleSlug: string }>;
 }
 
 export function HomeProgressSummary({
+  courseSlug,
   modules,
   firstLesson,
   allLessons,
@@ -26,11 +28,17 @@ export function HomeProgressSummary({
 
   const lastVisitedLesson =
     hydrated && lastVisitedId
-      ? allLessons.find((l) => `${l.moduleSlug}/${l.slug}` === lastVisitedId)
+      ? allLessons.find(
+          (l) =>
+            `${courseSlug}/${l.moduleSlug}/${l.slug}` === lastVisitedId,
+        )
       : null;
 
   const nextIncompleteLesson = hydrated
-    ? allLessons.find((l) => !completedIds.has(`${l.moduleSlug}/${l.slug}`))
+    ? allLessons.find(
+        (l) =>
+          !completedIds.has(`${courseSlug}/${l.moduleSlug}/${l.slug}`),
+      )
     : firstLesson;
 
   const continueLesson = lastVisitedLesson ?? nextIncompleteLesson ?? firstLesson;
@@ -110,7 +118,9 @@ export function HomeProgressSummary({
           {modules.map((mod) => {
             const modDone = hydrated
               ? mod.lessons.filter((l) =>
-                  completedIds.has(`${mod.slug}/${l.slug}`),
+                  completedIds.has(
+                    `${courseSlug}/${mod.slug}/${l.slug}`,
+                  ),
                 ).length
               : 0;
             const modTotal = mod.lessons.length;
@@ -134,7 +144,7 @@ export function HomeProgressSummary({
                   </div>
                   <h3 className="text-base font-semibold text-zinc-950 dark:text-zinc-50">
                     <Link
-                      href={`/modules/${mod.slug}`}
+                      href={`/courses/${courseSlug}/${mod.slug}`}
                       className="hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-blue-400"
                     >
                       {mod.title}
@@ -161,7 +171,7 @@ export function HomeProgressSummary({
                     href={
                       mod.lessons[0]
                         ? mod.lessons[0].href
-                        : `/modules/${mod.slug}`
+                        : `/courses/${courseSlug}/${mod.slug}`
                     }
                     className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:underline focus-visible:outline-2 focus-visible:outline-blue-600 dark:text-blue-400"
                   >

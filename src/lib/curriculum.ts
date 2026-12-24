@@ -3,17 +3,18 @@ import path from "node:path";
 import matter from "gray-matter";
 import { z } from "zod";
 import type {
+  CourseInfo,
   CurriculumManifest,
   LessonFrontmatter,
   LessonMeta,
   ModuleManifest,
+  NavCourse,
   NavModule,
   SearchDocument,
   TocHeading,
 } from "./types";
 
 const CONTENT_ROOT = path.join(process.cwd(), "content");
-const MANIFEST_PATH = path.join(CONTENT_ROOT, "curriculum.json");
 
 const LessonFrontmatterSchema = z.object({
   title: z.string().min(1),
@@ -41,6 +42,18 @@ const ModuleManifestSchema = z.object({
 const CurriculumManifestSchema = z.object({
   courseTitle: z.string().min(1),
   courseSubtitle: z.string().min(1),
+  courseTagline: z.string().optional(),
+  courseOrder: z.number().int().positive().optional(),
+  sourceNote: z.string().optional(),
+  objectives: z.array(z.string()).optional(),
+  learningPath: z
+    .array(
+      z.object({
+        title: z.string().min(1),
+        description: z.string().min(1),
+      }),
+    )
+    .optional(),
   modules: z.array(ModuleManifestSchema),
 });
 
@@ -119,16 +132,61 @@ function stripMdxToPlainText(source: string): string {
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/^#{1,6}\s+/gm, "")
-    .replace(/!\[[^\]]*\]\([^)]+\)/g, " ")
+    .replace(/!\[[^]]*\]\([^)]+\)/g, " ")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/[`*_~>|]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-export function getCurriculumManifest(): CurriculumManifest {
-  const raw = fs.readFileSync(MANIFEST_PATH, "utf-8");
+/** Discovers every course directory under content/ that contains a curriculum.json. */
+export function getCourseSlugs(): string[] {
+  if (!fs.existsSync(CONTENT_ROOT)) return [];
+  return fs
+    .readdirSync(CONTENT_ROOT, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isDirectory() &&
+        fs.existsSync(
+          path.join(CONTENT_ROOT, entry.name, "curriculum.json"),
+        ),
+    )
+    .map((entry) => entry.name)
+    .sort();
+}
+
+export function getCourseManifest(courseSlug: string): CurriculumManifest {
+  const manifestPath = path.join(CONTENT_ROOT, courseSlug, "curriculum.json");
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`Unknown course: ${courseSlug}`);
+  }
+  const raw = fs.readFileSync(manifestPath, "utf-8");
   return CurriculumManifestSchema.parse(JSON.parse(raw));
+}
+
+export function getAllCourses(): CourseInfo[] {
+  const courses: CourseInfo[] = [];
+  for (const slug of getCourseSlugs()) {
+    try {
+      const manifest = getCourseManifest(slug);
+      courses.push({
+        slug,
+        title: manifest.courseTitle,
+        subtitle: manifest.courseSubtitle,
+        tagline: manifest.courseTagline,
+        order: manifest.courseOrder ?? 999,
+      });
+    } catch {
+      // Skip directories with an invalid manifest; verify:content reports them.
+    }
+  }
+  return courses.sort((a, b) =>
+    a.order === b.order ? a.slug.localeCompare(b.slug) : a.order - b.order,
+  );
+}
+
+function courseRoot(courseSlug: string): string {
+  return path.join(CONTENT_ROOT, courseSlug);
 }
 
 export interface ModuleWithLessons extends ModuleManifest {
@@ -145,11 +203,13 @@ export interface LessonRecord {
 }
 
 function readLessonFile(
+  courseSlug: string,
+  courseTitle: string,
   moduleManifest: ModuleManifest,
   lessonSlug: string,
 ): { meta: LessonMeta; content: string } | null {
   const filePath = path.join(
-    CONTENT_ROOT,
+    courseRoot(courseSlug),
     moduleManifest.slug,
     `${lessonSlug}.mdx`,
   );
@@ -169,10 +229,12 @@ function readLessonFile(
     meta: {
       ...frontmatter,
       slug: lessonSlug,
+      courseSlug,
+      courseTitle,
       moduleSlug: moduleManifest.slug,
       moduleTitle: moduleManifest.title,
       moduleOrder: moduleManifest.order,
-      href: `/modules/${moduleManifest.slug}/${lessonSlug}`,
+      href: `/courses/${courseSlug}/${moduleManifest.slug}/${lessonSlug}`,
       filePath,
       headings,
     },
@@ -180,14 +242,19 @@ function readLessonFile(
   };
 }
 
-export function getAllModules(): ModuleWithLessons[] {
-  const manifest = getCurriculumManifest();
+export function getModulesForCourse(courseSlug: string): ModuleWithLessons[] {
+  const manifest = getCourseManifest(courseSlug);
   const sortedModules = [...manifest.modules].sort((a, b) => a.order - b.order);
 
   return sortedModules.map((mod) => {
     const lessonsMeta: LessonMeta[] = [];
     for (const slug of mod.lessons) {
-      const lesson = readLessonFile(mod, slug);
+      const lesson = readLessonFile(
+        courseSlug,
+        manifest.courseTitle,
+        mod,
+        slug,
+      );
       if (lesson) {
         lessonsMeta.push(lesson.meta);
       }
@@ -198,7 +265,7 @@ export function getAllModules(): ModuleWithLessons[] {
       0,
     );
     const hasOverview = fs.existsSync(
-      path.join(CONTENT_ROOT, mod.slug, "index.mdx"),
+      path.join(courseRoot(courseSlug), mod.slug, "index.mdx"),
     );
 
     return {
@@ -210,8 +277,8 @@ export function getAllModules(): ModuleWithLessons[] {
   });
 }
 
-export function getNavModules(): NavModule[] {
-  return getAllModules().map((mod) => ({
+export function getNavModules(courseSlug: string): NavModule[] {
+  return getModulesForCourse(courseSlug).map((mod) => ({
     slug: mod.slug,
     order: mod.order,
     title: mod.title,
@@ -228,13 +295,25 @@ export function getNavModules(): NavModule[] {
   }));
 }
 
-export function getAllLessons(): LessonMeta[] {
-  return getAllModules().flatMap((mod) => mod.lessonsMeta);
+export function getNavCourses(): NavCourse[] {
+  return getAllCourses().map((course) => ({
+    slug: course.slug,
+    title: course.title,
+    subtitle: course.subtitle,
+    tagline: course.tagline,
+    order: course.order,
+    href: `/courses/${course.slug}`,
+    modules: getNavModules(course.slug),
+  }));
 }
 
-export function getLessonMap(): Map<string, LessonMeta> {
+export function getAllLessons(courseSlug: string): LessonMeta[] {
+  return getModulesForCourse(courseSlug).flatMap((mod) => mod.lessonsMeta);
+}
+
+export function getLessonMap(courseSlug: string): Map<string, LessonMeta> {
   const map = new Map<string, LessonMeta>();
-  for (const lesson of getAllLessons()) {
+  for (const lesson of getAllLessons(courseSlug)) {
     map.set(`${lesson.moduleSlug}/${lesson.slug}`, lesson);
     map.set(lesson.slug, lesson);
   }
@@ -242,14 +321,21 @@ export function getLessonMap(): Map<string, LessonMeta> {
 }
 
 export function getLessonBySlug(
+  courseSlug: string,
   moduleSlug: string,
   lessonSlug: string,
 ): LessonRecord | null {
-  const modules = getAllModules();
+  const modules = getModulesForCourse(courseSlug);
   const mod = modules.find((m) => m.slug === moduleSlug);
   if (!mod) return null;
 
-  const lesson = readLessonFile(mod, lessonSlug);
+  const manifest = getCourseManifest(courseSlug);
+  const lesson = readLessonFile(
+    courseSlug,
+    manifest.courseTitle,
+    mod,
+    lessonSlug,
+  );
   if (!lesson) return null;
 
   const allLessons = modules.flatMap((m) => m.lessonsMeta);
@@ -268,14 +354,24 @@ export function getLessonBySlug(
   };
 }
 
-export function getModuleBySlug(moduleSlug: string): ModuleWithLessons | null {
-  return getAllModules().find((m) => m.slug === moduleSlug) ?? null;
+export function getModuleBySlug(
+  courseSlug: string,
+  moduleSlug: string,
+): ModuleWithLessons | null {
+  return (
+    getModulesForCourse(courseSlug).find((m) => m.slug === moduleSlug) ?? null
+  );
 }
 
 export function getModuleOverview(
+  courseSlug: string,
   moduleSlug: string,
 ): { title: string; description: string; content: string } | null {
-  const overviewPath = path.join(CONTENT_ROOT, moduleSlug, "index.mdx");
+  const overviewPath = path.join(
+    courseRoot(courseSlug),
+    moduleSlug,
+    "index.mdx",
+  );
   if (!fs.existsSync(overviewPath)) return null;
 
   const raw = fs.readFileSync(overviewPath, "utf-8");
@@ -288,27 +384,32 @@ export function getModuleOverview(
 }
 
 export function getSearchDocuments(): SearchDocument[] {
-  const modules = getAllModules();
   const docs: SearchDocument[] = [];
 
-  for (const mod of modules) {
-    for (const lessonMeta of mod.lessonsMeta) {
-      const raw = fs.readFileSync(lessonMeta.filePath, "utf-8");
-      const parsed = matter(raw);
+  for (const course of getAllCourses()) {
+    const modules = getModulesForCourse(course.slug);
 
-      docs.push({
-        id: `${mod.slug}/${lessonMeta.slug}`,
-        href: lessonMeta.href,
-        title: lessonMeta.title,
-        description: lessonMeta.description,
-        moduleSlug: mod.slug,
-        moduleTitle: mod.title,
-        difficulty: lessonMeta.difficulty,
-        tags: lessonMeta.tags,
-        headings: lessonMeta.headings.map((h) => h.text).join(" "),
-        body: stripMdxToPlainText(parsed.content).slice(0, 6000),
-        readingTime: lessonMeta.readingTime,
-      });
+    for (const mod of modules) {
+      for (const lessonMeta of mod.lessonsMeta) {
+        const raw = fs.readFileSync(lessonMeta.filePath, "utf-8");
+        const parsed = matter(raw);
+
+        docs.push({
+          id: `${course.slug}/${mod.slug}/${lessonMeta.slug}`,
+          href: lessonMeta.href,
+          title: lessonMeta.title,
+          description: lessonMeta.description,
+          courseSlug: course.slug,
+          courseTitle: course.title,
+          moduleSlug: mod.slug,
+          moduleTitle: mod.title,
+          difficulty: lessonMeta.difficulty,
+          tags: lessonMeta.tags,
+          headings: lessonMeta.headings.map((h) => h.text).join(" "),
+          body: stripMdxToPlainText(parsed.content).slice(0, 6000),
+          readingTime: lessonMeta.readingTime,
+        });
+      }
     }
   }
 

@@ -17,6 +17,7 @@ interface SearchHit {
   href: string;
   title: string;
   description: string;
+  courseTitle: string;
   moduleTitle: string;
   difficulty: string;
   readingTime: number;
@@ -64,13 +65,22 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
   const index = useMemo(() => {
     if (docs.length === 0) return null;
     const ms = new MiniSearch<SearchDocument>({
-      fields: ["title", "description", "tags", "headings", "body", "moduleTitle"],
+      fields: [
+        "title",
+        "description",
+        "tags",
+        "headings",
+        "body",
+        "moduleTitle",
+        "courseTitle",
+      ],
       storeFields: [
         "id",
         "href",
         "title",
         "description",
         "moduleTitle",
+        "courseTitle",
         "difficulty",
         "readingTime",
         "tags",
@@ -97,6 +107,7 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
       href: String(h.href),
       title: String(h.title),
       description: String(h.description),
+      courseTitle: String(h.courseTitle ?? ""),
       moduleTitle: String(h.moduleTitle),
       difficulty: String(h.difficulty),
       readingTime: Number(h.readingTime),
@@ -192,7 +203,7 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
           ) : results.length === 0 ? (
             <div className="px-4 py-10 text-center text-sm text-zinc-500">
               No lessons matched &ldquo;{query}&rdquo;. Try concepts like
-              consistent hashing, Kafka, or YouTube.
+              consistent hashing, Kafka, LSM-trees, or Raft.
             </div>
           ) : (
             <ul role="listbox" aria-label="Search results" className="space-y-1">
@@ -220,7 +231,9 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
                             {hit.title}
                           </span>
                           <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-                            {hit.moduleTitle}
+                            {hit.courseTitle
+                              ? `${hit.courseTitle} · ${hit.moduleTitle}`
+                              : hit.moduleTitle}
                           </span>
                         </div>
                         <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500 dark:text-zinc-400">

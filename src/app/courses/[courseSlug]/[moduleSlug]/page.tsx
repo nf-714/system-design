@@ -2,27 +2,31 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowRight, ChevronRight, Clock } from "lucide-react";
 import {
-  getAllModules,
+  getAllCourses,
   getModuleBySlug,
   getModuleOverview,
+  getNavModules,
 } from "@/lib/curriculum";
 import { renderMdxContent } from "@/lib/mdx";
 import { LessonCompletionIndicator } from "@/components/course/module-progress-badge";
 import { capitalize } from "@/lib/utils";
 
 export function generateStaticParams() {
-  return getAllModules().map((mod) => ({
-    moduleSlug: mod.slug,
-  }));
+  return getAllCourses().flatMap((course) =>
+    getNavModules(course.slug).map((mod) => ({
+      courseSlug: course.slug,
+      moduleSlug: mod.slug,
+    })),
+  );
 }
 
 export async function generateMetadata({
   params,
 }: {
-  params: Promise<{ moduleSlug: string }>;
+  params: Promise<{ courseSlug: string; moduleSlug: string }>;
 }) {
-  const { moduleSlug } = await params;
-  const mod = getModuleBySlug(moduleSlug);
+  const { courseSlug, moduleSlug } = await params;
+  const mod = getModuleBySlug(courseSlug, moduleSlug);
   if (!mod) return {};
   return {
     title: `Module ${mod.order}: ${mod.title}`,
@@ -33,13 +37,16 @@ export async function generateMetadata({
 export default async function ModulePage({
   params,
 }: {
-  params: Promise<{ moduleSlug: string }>;
+  params: Promise<{ courseSlug: string; moduleSlug: string }>;
 }) {
-  const { moduleSlug } = await params;
-  const mod = getModuleBySlug(moduleSlug);
+  const { courseSlug, moduleSlug } = await params;
+  const course = getAllCourses().find((c) => c.slug === courseSlug);
+  if (!course) notFound();
+
+  const mod = getModuleBySlug(courseSlug, moduleSlug);
   if (!mod) notFound();
 
-  const overview = getModuleOverview(moduleSlug);
+  const overview = getModuleOverview(courseSlug, moduleSlug);
   const renderedOverview = overview
     ? await renderMdxContent(overview.content)
     : null;
@@ -55,7 +62,14 @@ export default async function ModulePage({
           href="/"
           className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
         >
-          Course
+          Curriculum
+        </Link>
+        <ChevronRight className="h-3.5 w-3.5" />
+        <Link
+          href={`/courses/${courseSlug}`}
+          className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
+        >
+          {course.title}
         </Link>
         <ChevronRight className="h-3.5 w-3.5" />
         <span className="font-medium text-zinc-900 dark:text-zinc-100">
@@ -114,7 +128,7 @@ export default async function ModulePage({
               <div className="flex min-w-0 items-start gap-3">
                 <div className="mt-1">
                   <LessonCompletionIndicator
-                    lessonId={`${mod.slug}/${lesson.slug}`}
+                    lessonId={`${courseSlug}/${mod.slug}/${lesson.slug}`}
                   />
                 </div>
                 <div className="min-w-0 space-y-1">

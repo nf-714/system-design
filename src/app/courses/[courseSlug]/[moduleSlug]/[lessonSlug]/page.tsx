@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, ArrowRight, ChevronRight, Clock, Tag } from "lucide-react";
 import {
+  getAllCourses,
   getAllLessons,
   getLessonBySlug,
   getLessonMap,
@@ -13,19 +14,26 @@ import { LessonActions } from "@/components/course/lesson-actions";
 import { capitalize } from "@/lib/utils";
 
 export function generateStaticParams() {
-  return getAllLessons().map((lesson) => ({
-    moduleSlug: lesson.moduleSlug,
-    lessonSlug: lesson.slug,
-  }));
+  return getAllCourses().flatMap((course) =>
+    getAllLessons(course.slug).map((lesson) => ({
+      courseSlug: course.slug,
+      moduleSlug: lesson.moduleSlug,
+      lessonSlug: lesson.slug,
+    })),
+  );
 }
 
 export async function generateMetadata({
   params,
 }: {
-  params: Promise<{ moduleSlug: string; lessonSlug: string }>;
+  params: Promise<{
+    courseSlug: string;
+    moduleSlug: string;
+    lessonSlug: string;
+  }>;
 }) {
-  const { moduleSlug, lessonSlug } = await params;
-  const record = getLessonBySlug(moduleSlug, lessonSlug);
+  const { courseSlug, moduleSlug, lessonSlug } = await params;
+  const record = getLessonBySlug(courseSlug, moduleSlug, lessonSlug);
   if (!record) return {};
   return {
     title: record.meta.title,
@@ -36,15 +44,22 @@ export async function generateMetadata({
 export default async function LessonPage({
   params,
 }: {
-  params: Promise<{ moduleSlug: string; lessonSlug: string }>;
+  params: Promise<{
+    courseSlug: string;
+    moduleSlug: string;
+    lessonSlug: string;
+  }>;
 }) {
-  const { moduleSlug, lessonSlug } = await params;
-  const record = getLessonBySlug(moduleSlug, lessonSlug);
+  const { courseSlug, moduleSlug, lessonSlug } = await params;
+  const course = getAllCourses().find((c) => c.slug === courseSlug);
+  if (!course) notFound();
+
+  const record = getLessonBySlug(courseSlug, moduleSlug, lessonSlug);
   if (!record) notFound();
 
   const { meta, content, prevLesson, nextLesson } = record;
-  const lessonMap = getLessonMap();
-  const lessonId = `${meta.moduleSlug}/${meta.slug}`;
+  const lessonMap = getLessonMap(courseSlug);
+  const lessonId = `${courseSlug}/${meta.moduleSlug}/${meta.slug}`;
 
   const resolvedPrerequisites = meta.prerequisites
     .map((prereq) => ({
@@ -68,11 +83,18 @@ export default async function LessonPage({
               href="/"
               className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
             >
-              Course
+              Curriculum
             </Link>
             <ChevronRight className="h-3.5 w-3.5" />
             <Link
-              href={`/modules/${meta.moduleSlug}`}
+              href={`/courses/${courseSlug}`}
+              className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
+            >
+              {course.title}
+            </Link>
+            <ChevronRight className="h-3.5 w-3.5" />
+            <Link
+              href={`/courses/${courseSlug}/${meta.moduleSlug}`}
               className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
             >
               Module {String(meta.moduleOrder).padStart(2, "0")}:{" "}
@@ -166,7 +188,7 @@ export default async function LessonPage({
                   Finished studying this lesson?
                 </p>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Track your progress locally across modules.
+                  Track your progress locally across modules and courses.
                 </p>
               </div>
               <LessonActions lessonId={lessonId} />

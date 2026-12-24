@@ -1,33 +1,10 @@
 import Link from "next/link";
-import { ArrowRight, BookOpen, Clock, Compass, Layers, Target } from "lucide-react";
-import {
-  getAllLessons,
-  getCurriculumManifest,
-  getNavModules,
-} from "@/lib/curriculum";
-import { HomeProgressSummary } from "@/components/course/home-progress-summary";
+import { ArrowRight, BookOpen, Clock, Compass, Layers } from "lucide-react";
+import { getNavCourses } from "@/lib/curriculum";
+import { CourseProgressCard } from "@/components/course/course-progress-card";
 
 export default function HomePage() {
-  const manifest = getCurriculumManifest();
-  const modules = getNavModules();
-  const allLessons = getAllLessons();
-  const navLessons = allLessons.map((lesson) => ({
-    slug: lesson.slug,
-    title: lesson.title,
-    href: lesson.href,
-    difficulty: lesson.difficulty,
-    readingTime: lesson.readingTime,
-    moduleSlug: lesson.moduleSlug,
-  }));
-  const firstLesson = navLessons[0] ?? null;
-
-  const totalHours = modules.reduce((acc, mod) => acc + mod.estimatedHours, 0);
-  const totalMinutes = allLessons.reduce(
-    (acc, lesson) => acc + lesson.readingTime,
-    0,
-  );
-  const formattedReadingHours =
-    totalMinutes > 0 ? Math.round((totalMinutes / 60) * 10) / 10 : totalHours;
+  const courses = getNavCourses();
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-10 sm:px-8 sm:py-12">
@@ -38,124 +15,175 @@ export default function HomePage() {
         </div>
 
         <h1 className="text-3xl font-bold tracking-tight text-zinc-950 sm:text-4xl dark:text-zinc-50">
-          {manifest.courseTitle}
+          Engineering Courses
         </h1>
 
         <p className="max-w-2xl text-base leading-relaxed text-zinc-600 sm:text-lg dark:text-zinc-400">
-          {manifest.courseSubtitle}
+          Linked, first-principles courses that build on each other: start with
+          system design fundamentals, then go deeper into the internals of
+          data-intensive applications. Every lesson is written as a
+          self-contained guide with worked examples, architecture diagrams, and
+          practice questions.
         </p>
 
         <div className="flex flex-wrap items-center gap-6 pt-1 text-sm text-zinc-600 dark:text-zinc-400">
           <span className="inline-flex items-center gap-2">
             <Layers className="h-4 w-4 text-zinc-400" />
             <strong className="font-semibold text-zinc-950 dark:text-zinc-100">
-              {modules.length}
+              {courses.length}
             </strong>{" "}
-            progressive modules
+            linked courses
           </span>
           <span className="inline-flex items-center gap-2">
             <Compass className="h-4 w-4 text-zinc-400" />
             <strong className="font-semibold text-zinc-950 dark:text-zinc-100">
-              {allLessons.length}
+              {courses.reduce(
+                (sum, c) => sum + c.modules.reduce((s, m) => s + m.lessons.length, 0),
+                0,
+              )}
             </strong>{" "}
-            in-depth lessons &amp; case studies
+            in-depth lessons
           </span>
           <span className="inline-flex items-center gap-2">
             <Clock className="h-4 w-4 text-zinc-400" />
             <strong className="font-semibold text-zinc-950 dark:text-zinc-100">
-              ~{formattedReadingHours}h
+              ~
+              {Math.round(
+                courses.reduce(
+                  (sum, c) =>
+                    sum + c.modules.reduce((s, m) => s + m.estimatedHours, 0),
+                  0,
+                ) * 10,
+              ) / 10}
+              h
             </strong>{" "}
             reading &amp; practice
           </span>
         </div>
-
-        {firstLesson ? (
-          <div className="pt-2">
-            <Link
-              href={firstLesson.href}
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 dark:bg-blue-500 dark:hover:bg-blue-400 dark:text-zinc-950"
-            >
-              <span>Begin Lesson 1: {firstLesson.title}</span>
-              <ArrowRight className="h-4 w-4" />
-            </Link>
-          </div>
-        ) : null}
       </header>
 
-      <div className="mt-9 space-y-10">
-        <HomeProgressSummary
-          modules={modules}
-          firstLesson={firstLesson}
-          allLessons={navLessons}
-        />
-
-        <section
-          aria-labelledby="objectives-heading"
-          className="grid gap-8 border-t border-zinc-200 pt-9 sm:grid-cols-2 dark:border-zinc-800"
+      <section
+        aria-labelledby="courses-heading"
+        className="mt-9 space-y-6"
+      >
+        <h2
+          id="courses-heading"
+          className="text-xl font-semibold tracking-tight text-zinc-950 dark:text-zinc-50"
         >
-          <div className="space-y-3">
-            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-950 dark:text-zinc-50">
-              <Target className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-              <h2 id="objectives-heading">Learning Objectives</h2>
-            </div>
-            <ul className="space-y-2 text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">
-              <li>
-                Reason from first principles about latency, throughput,
-                bottlenecks, and back-of-the-envelope capacity math.
-              </li>
-              <li>
-                Select appropriate networking protocols, storage engines,
-                sharding keys, and caching topologies with explicit trade-offs.
-              </li>
-              <li>
-                Design fault-tolerant distributed workflows using consensus,
-                idempotency, backpressure, sagas, and event-driven patterns.
-              </li>
-              <li>
-                Synthesize end-to-end architectures in 19 progressive real-world
-                case studies and execute structured 45-minute interviews.
-              </li>
-            </ul>
-          </div>
+          Choose your course
+        </h2>
 
-          <div className="space-y-3">
-            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-950 dark:text-zinc-50">
-              <Compass className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-              <h2>Recommended Learning Path</h2>
-            </div>
-            <ol className="space-y-2 text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">
-              <li>
-                <strong className="font-medium text-zinc-900 dark:text-zinc-200">
-                  1. Core Building Blocks (Modules 1–4):
-                </strong>{" "}
-                Establish capacity math, network transport, database internals,
-                and caching layers.
-              </li>
-              <li>
-                <strong className="font-medium text-zinc-900 dark:text-zinc-200">
-                  2. Distributed Reliability (Modules 5–7):
-                </strong>{" "}
-                Master consistency guarantees, event-driven queues, security,
-                observability, and incident operations.
-              </li>
-              <li>
-                <strong className="font-medium text-zinc-900 dark:text-zinc-200">
-                  3. Service Craft (Module 8):
-                </strong>{" "}
-                Connect high-level architecture to clean object-oriented low-level
-                service design.
-              </li>
-              <li>
-                <strong className="font-medium text-zinc-900 dark:text-zinc-200">
-                  4. Synthesis &amp; Execution (Modules 9–10):
-                </strong>{" "}
-                Walk through 19 production-grade case studies and timed interview
-                drills.
-              </li>
-            </ol>
-          </div>
-        </section>
-      </div>
+        <div className="space-y-5">
+          {courses.map((course, idx) => {
+            const lessonCount = course.modules.reduce(
+              (sum, m) => sum + m.lessons.length,
+              0,
+            );
+            const hours =
+              Math.round(
+                course.modules.reduce((s, m) => s + m.estimatedHours, 0) * 10,
+              ) / 10;
+            const firstLesson =
+              course.modules.find((m) => m.lessons.length > 0)?.lessons[0] ??
+              null;
+
+            return (
+              <article
+                key={course.slug}
+                className="space-y-4 rounded-xl border border-zinc-200 bg-white p-6 transition hover:border-zinc-300 dark:border-zinc-800 dark:bg-zinc-950 dark:hover:border-zinc-700"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="min-w-0 space-y-2">
+                    <div className="flex items-center gap-2 font-mono text-xs font-medium text-blue-600 dark:text-blue-400">
+                      <span>COURSE {String(idx + 1).padStart(2, "0")}</span>
+                    </div>
+                    <h3 className="text-xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
+                      <Link
+                        href={course.href}
+                        className="hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-blue-400"
+                      >
+                        {course.title}
+                      </Link>
+                    </h3>
+                    <p className="max-w-2xl text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">
+                      {course.tagline ?? course.subtitle}
+                    </p>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                      {course.modules.length} modules · {lessonCount} lessons ·
+                      ~{hours}h
+                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 flex-col items-end gap-3">
+                    <CourseProgressCard
+                      courseSlug={course.slug}
+                      lessonKeys={course.modules.flatMap((m) =>
+                        m.lessons.map((l) => `${m.slug}/${l.slug}`),
+                      )}
+                    />
+                    <Link
+                      href={course.href}
+                      className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 dark:bg-blue-500 dark:text-zinc-950 dark:hover:bg-blue-400"
+                    >
+                      <span>Open course</span>
+                      <ArrowRight className="h-4 w-4" />
+                    </Link>
+                  </div>
+                </div>
+
+                {firstLesson ? (
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Start with{" "}
+                    <Link
+                      href={firstLesson.href}
+                      className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+                    >
+                      {firstLesson.title}
+                    </Link>
+                  </p>
+                ) : null}
+              </article>
+            );
+          })}
+        </div>
+      </section>
+
+      <section
+        aria-labelledby="path-heading"
+        className="mt-10 border-t border-zinc-200 pt-9 dark:border-zinc-800"
+      >
+        <h2
+          id="path-heading"
+          className="text-lg font-semibold tracking-tight text-zinc-950 dark:text-zinc-50"
+        >
+          Recommended learning path
+        </h2>
+        <ol className="mt-4 space-y-3 text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">
+          <li>
+            <strong className="font-medium text-zinc-900 dark:text-zinc-200">
+              1. System design foundations and architecture:
+            </strong>{" "}
+            Work through the system design course to build vocabulary,
+            back-of-the-envelope math, database and caching internals, and 19
+            worked case studies.
+          </li>
+          <li>
+            <strong className="font-medium text-zinc-900 dark:text-zinc-200">
+              2. Data-intensive application internals:
+            </strong>{" "}
+            Move to the data-intensive applications course to go under the
+            hood: storage engines, replication, sharding, isolation levels,
+            consensus, batch and stream processing.
+          </li>
+          <li>
+            <strong className="font-medium text-zinc-900 dark:text-zinc-200">
+              3. Cross-reference both courses:
+            </strong>{" "}
+            Lessons link to each other across courses, so you can revisit the
+            system design overview of a topic and then study its deep internals.
+          </li>
+        </ol>
+      </section>
     </div>
   );
 }

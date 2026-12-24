@@ -25,6 +25,8 @@ export interface TocHeading {
 
 export interface LessonMeta extends LessonFrontmatter {
   slug: string;
+  courseSlug: string;
+  courseTitle: string;
   moduleSlug: string;
   moduleTitle: string;
   moduleOrder: number;
@@ -46,7 +48,20 @@ export interface ModuleManifest {
 export interface CurriculumManifest {
   courseTitle: string;
   courseSubtitle: string;
+  courseTagline?: string;
+  courseOrder?: number;
+  sourceNote?: string;
+  objectives?: string[];
+  learningPath?: Array<{ title: string; description: string }>;
   modules: ModuleManifest[];
+}
+
+export interface CourseInfo {
+  slug: string;
+  title: string;
+  subtitle: string;
+  tagline?: string;
+  order: number;
 }
 
 export interface SearchDocument {
@@ -54,6 +69,8 @@ export interface SearchDocument {
   href: string;
   title: string;
   description: string;
+  courseSlug: string;
+  courseTitle: string;
   moduleSlug: string;
   moduleTitle: string;
   difficulty: Difficulty;
@@ -79,4 +96,14 @@ export interface NavModule {
   description: string;
   estimatedHours: number;
   lessons: NavLesson[];
+}
+
+export interface NavCourse {
+  slug: string;
+  title: string;
+  subtitle: string;
+  tagline?: string;
+  order: number;
+  href: string;
+  modules: NavModule[];
 }
