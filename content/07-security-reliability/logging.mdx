@@ -1,0 +1,516 @@
+---
+title: "Structured Logging"
+description: "Design high-throughput structured logging pipelines: JSON canonical wide events, correlation IDs, PII redaction, non-blocking ring buffers, and tiered log volume capacity math."
+module: "07-security-reliability"
+order: 8
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["back-of-the-envelope-calculations", "http-and-https", "message-queues", "backpressure", "encryption-in-transit-and-at-rest", "api-security"]
+tags: ["logging", "structured-logging", "observability", "pii-redaction", "capacity-estimation", "canonical-logs"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why **structured, schema-governed JSON logs** and **canonical wide events** outperform ad-hoc string logging in distributed systems.
+- Propagate **`request_id` and W3C `trace_id` correlation context** asynchronously across microservice hops and worker queues.
+- Design a **non-blocking log ingestion pipeline** with bounded ring buffers, severity-aware backpressure shedding, and automated PII redaction.
+- Quantify daily **log ingestion volume (GB/day), peak network bandwidth, compression ratios, and hot/warm/cold storage costs**.
+
+## Introduction
+
+When a production service behaves unexpectedly, engineers reach for logs—the immutable audit trail of discrete application events. Yet in small prototypes, logging usually starts as scattered `console.log` or `printf` statements written for a human staring at one terminal window.
+
+At distributed scale, hundreds of ephemeral containers handle thousands of concurrent requests per second. Humans no longer read raw terminal scrolls; **log ingestion pipelines, stream parsers, and analytical search engines** consume those bytes. **Structured logging** treats every log entry as a machine-parseable, typed data record (typically JSON) enriched with uniform correlation metadata and routed through a resilient, cost-bounded ingestion pipeline.
+
+## The Problem Before the Solution
+
+Imagine debugging a failed payment checkout in a growing e-commerce system built with plain-text logging:
+
+```text
+2026-05-12 14:22:01.104 INFO Starting checkout for user 99214
+2026-05-12 14:22:01.109 INFO Starting checkout for user 44108
+2026-05-12 14:22:01.112 ERROR Card declined: gateway timeout
+2026-05-12 14:22:01.114 WARN Retrying payment step
+```
+
+Across a 40-pod Kubernetes cluster handling 2,000 requests/second, four catastrophic problems emerge immediately:
+
+1. **Broken causality across interleaved lines:** Did the `ERROR Card declined` belong to user `99214` or user `44108`? Without an embedded `request_id` and `trace_id` on *every* record, concurrent requests blur together into unusable noise.
+2. **Brittle regex parsing:** Changing `"for user 99214"` to `"userId=99214"` breaks every downstream parser, dashboard, and alert rule silently.
+3. **Multi-line stack-trace fragmentation:** An uncaught exception prints 28 separate stdout lines; the log shipper indexes each line as an independent event, separating the error message from its stack frames.
+4. **Silent performance & cost disasters:** Enabling `DEBUG` logs during an incident dumps 8 TB/day of raw request bodies, saturating network NICs, filling local SSDs until containers crash, leaking unmasked JWTs/credit cards into shared search indices, and stalling Node/JVM threads blocked on synchronous `stdout` pipes.
+
+Structured logging solves these failures by standardizing schema, context propagation, redaction, asynchronous buffering, and tiered storage from first principles.
+
+## First-Principles Explanation
+
+### 1. Logs as Typed Events vs. Unstructured Text
+
+An unstructured log string forces consumers to guess field boundaries with regular expressions. A **structured log** emits a self-describing JSON object whose top-level keys obey an enforced organizational schema:
+
+```json
+{
+  "timestamp": "2026-05-12T14:22:01.112Z",
+  "level": "error",
+  "service": "checkout-api",
+  "env": "prod-us-east",
+  "version": "2026.05.12-a81f",
+  "request_id": "req_01J0X8K9M2",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "span_id": "00f067aa0ba902b7",
+  "event": "checkout.completed",
+  "http_method": "POST",
+  "route": "/v1/checkouts",
+  "status_code": 502,
+  "duration_ms": 1842,
+  "user_hash": "hmac_8f219c0a",
+  "cache_hit": true,
+  "payment_provider": "stripe",
+  "error_code": "UPSTREAM_TIMEOUT"
+}
+```
+
+Every log query now compiles to exact field predicates (`service == "checkout-api" AND status_code >= 500 AND duration_ms > 1000`) and fast numeric aggregations rather than expensive full-text regex scans.
+
+### 2. Canonical Log Lines (Wide Events)
+
+Naive instrumentation emits 10–15 chatty lines *per request* (`"entered handler"`, `"parsed body"`, `"auth passed"`, `"db query took 14 ms"`, `"cache miss"`, `"returning 200"`). Multiply that by 5,000 requests/second and you index **75,000 documents/second**, spending massive CPU and money only to still struggle reconstructing one request's full state!
+
+A **canonical log line** (also called a **wide event**) accumulates request attributes in an in-memory request context object as execution unfolds and emits **one rich, atomic JSON line at the end of the request** (or on panic/timeout).
+
+- **10× lower document count:** One wide event per service hop replaces a dozen scattered lines.
+- **Zero cross-line join penalty:** Finding `"all failed checkouts where cache_hit == false and payment_provider == 'adyen'"` requires inspecting a single document rather than joining multiple timestamps.
+- **Consistent schema:** Errors attach `error_code` and serialized stack strings (`\n`-escaped inside one JSON field) directly onto that wide event.
+
+<Callout type="info" title="Keep High-Frequency Debug Logs Out of Always-On Production Streams">
+Canonical wide events handle 95% of production debugging needs. Reserve fine-grained step-by-step `DEBUG` logs for local development, canary debugging flags (enabled dynamically per `trace_id` or test tenant), or sampled troubleshooting windows.
+</Callout>
+
+### 3. Correlation Context Propagation
+
+To connect a gateway log, a checkout log, and an asynchronous email worker log belonging to the same user click:
+
+1. **Edge generation:** The API gateway checks for incoming `X-Request-Id` / W3C `traceparent` headers. If absent (or untrusted external traffic), it generates a globally unique `request_id` (UUIDv7 or ULID) and `trace_id`.
+2. **In-process binding:** Within each service, request middleware binds correlation IDs into language-native async context (`AsyncLocalStorage` in Node.js, `context.Context` in Go, MDC/ThreadLocal in Java) so every downstream logger call attaches them automatically without polluting business function signatures.
+3. **Cross-process propagation:** Outbound HTTP/gRPC clients inject those headers, and message-queue producers attach them into Kafka/RabbitMQ message headers so background workers inherit the exact `trace_id` and `request_id`.
+
+### 4. Security, PII Redaction, and Schema Governance
+
+Logs are frequently mirrored to dozens of engineers, third-party SaaS vendors, and cold S3 buckets. Logging raw credentials or unmasked personal data creates severe compliance (GDPR, PCI-DSS, HIPAA) and breach blast radius.
+
+Apply **defense in depth** at three boundaries:
+
+- **Allowlist serialization:** Never serialize raw `req.headers` or `req.body`. Extract explicit safe fields (`content_length`, `route`, `currency`).
+- **Key-and-pattern redaction inside the logger:** Recursively scrub sensitive keys (`password`, `authorization`, `cookie`, `api_key`, `token`, `cvv`) and regex-match accidental credit card PANs or Bearer tokens before bytes ever leave application memory.
+- **Pseudonymous correlation:** When you need to correlate events for the same user without storing raw emails or account IDs, log a keyed **`HMAC-SHA256(secret_salt, user_id)`** prefix (`user_hash`).
+- **Strict field-type discipline:** Never log polymorphic values for the same key (e.g., logging `"amount": "42.50"` in one service and `"amount": 4250` or `"amount": {"cents": 4250}` in another). Search engines like Elasticsearch reject conflicting type mappings and silently drop entire documents!
+
+### 5. Non-Blocking Ingestion & Backpressure Shedding
+
+Writing synchronously to disk or waiting on a remote HTTP log endpoint inside your request handler couples checkout availability to your logging backend. If the log server stalls, every API worker blocks!
+
+Instead, applications should write compact JSON lines to **non-blocking stdout or a bounded in-memory ring buffer** flushed asynchronously in batches. A node-local DaemonSet collector (**Fluent Bit**, **Vector**, or **OpenTelemetry Collector**) tails container logs, performs secondary PII filtering, buffers to Kafka during downstream search outages, and sheds low-priority `DEBUG`/`INFO` entries before dropping `ERROR` or `SECURITY_AUDIT` events.
+
+## Practical Worked Examples
+
+Suppose an e-commerce platform averages **5,000 requests/second** across a 24-hour day, with a **3× diurnal peak of 15,000 requests/second**. Each user request traverses an average of **4 microservices** (`API Gateway`, `Auth`, `Cart/Catalog`, `Checkout`). Let's compare naive multi-line logging against canonical wide-event logging with sampling and tiered storage.
+
+<Calculation title="Daily Log Ingestion, Bandwidth, and Storage Sizing" summary="3.37 TB/day naive (263 TB hot) -> 575 GB/day retained (6.77 TB hot + 115 GB/day cold)">
+Traffic baseline:
+  Average QPS = 5,000 req/sec -> Daily requests = 5,000 × 86,400 = 432,000,000 req/day
+  Peak QPS    = 15,000 req/sec (3x diurnal burst)
+
+--- Approach A: Naive Multi-Line Unsampled Logging ---
+  12 log lines/request across 4 services × 650 bytes avg JSON = 7,800 bytes/request
+  Raw daily volume = 432,000,000 × 7,800 B = 3,369,600,000,000 B = 3,369.6 GB/day (~3.37 TB/day)
+  Peak ingestion rate = 15,000 × 7,800 B = 117,000,000 B/sec = 117 MB/sec (936 Mbps)
+  30-day Hot Elasticsearch/OpenSearch storage (raw × 1.3x inverted index × 2 replicas):
+    3,369.6 GB/day × 30 days × 1.3 × 2 = 262,828.8 GB (~262.8 TB NVMe SSD!)
+
+--- Approach B: Canonical Wide Events + Tailored Sampling + Hot/Cold Tiering ---
+  1 canonical line per service hop (4 lines total) × 900 bytes = 3,600 bytes/request
+  Unsampled canonical volume = 432,000,000 × 3,600 B = 1,555.2 GB/day (~1.56 TB/day)
+
+  Apply intelligent log sampling at collector tier:
+    - Read-heavy healthy 200 OK traffic (70% of requests, fast under 200 ms): retain 10% sample
+    - All mutations, 4xx/5xx errors, auth events, & slow requests (30%): retain 100%
+    Effective retained fraction = (0.70 × 0.10) + (0.30 × 1.00) = 0.07 + 0.30 = 37%
+  Retained uncompressed volume = 1,555.2 GB/day × 0.37 = 575.42 GB/day
+  Peak retained collector output = 15,000 × 3,600 B × 0.37 = 19.98 MB/sec (~160 Mbps)
+
+  Tiered storage footprint:
+    - Hot tier (7 days indexed on SSD, 0.7x LZ4 store × 1.2x index × 2 replicas):
+      575.42 GB/day × 7 × 0.7 × 1.2 × 2 = 6,766.9 GB (~6.77 TB NVMe SSD -> 38.8x reduction!)
+    - Cold tier (365 days in S3 Parquet/Zstd at 5:1 JSON compression ratio):
+      Daily cold = 575.42 GB ÷ 5 = 115.08 GB/day (~3.45 TB/mo; ~42.0 TB/year)
+</Calculation>
+
+Notice the architectural leverage revealed by the numbers:
+
+- **Schema consolidation + smart read sampling** collapses peak collector bandwidth from `936 Mbps` to `160 Mbps`.
+- **Reducing hot NVMe retention from 30 days to 7 days** and offloading 365-day compliance history to Zstd-compressed S3 Parquet cuts expensive hot SSD footprint from **`262.8 TB` down to `6.77 TB`**—a **`38.8×` reduction** in primary search storage while still preserving **100% of errors, mutations, and slow tail requests**!
+
+## Step-by-Step Walkthrough
+
+Follow these six steps when designing structured logging for a production service:
+
+1. **Define an organization-wide core schema:** Require `timestamp` (UTC ISO-8601), `level`, `service`, `env`, `version`, `request_id`, `trace_id`, `event`, and numeric units baked into key names (`duration_ms`, `payload_bytes`).
+2. **Bind correlation context at ingress:** Extract or mint `request_id` and `trace_id` at the API gateway and propagate them via `AsyncLocalStorage` (or explicit context objects) across HTTP, gRPC, and queue boundaries.
+3. **Accumulate canonical wide events per request hop:** Attach user hashes, cache outcomes, downstream latencies, and feature-flag states during request execution, then emit one JSON line in a `finally` block.
+4. **Scrub PII before emission:** Run allowlist extractors plus recursive key/regex redactors inside the logger and enforce secondary scrubber rules at the node collector.
+5. **Ship non-blockingly through a durability buffer:** Write to stdout or a bounded ring buffer tailed by a DaemonSet agent (`Vector` / `Fluent Bit`), shipping to Kafka to decouple ingestion bursts from search-cluster indexing stalls.
+6. **Split storage into hot, cold, and audit tiers:** Keep 7–14 days in hot search storage for active incident triage, archive compressed Parquet/Zstd logs to immutable S3 for 1-year forensics, and route security/compliance audit events to a separate non-sampled WORM stream.
+
+## Architecture Diagram
+
+First, trace the full end-to-end structured logging pipeline from application memory through node-level agents, durable Kafka buffering, and tiered hot/cold storage:
+
+<ArchitectureDiagram
+  title="High-Throughput Structured Logging Pipeline"
+  caption="Applications emit redacted JSON wide events non-blockingly; node agents batch and enrich records into Kafka, isolating traffic spikes and allowing independent routing to hot SSD search, cold object storage, and immutable security audit vaults."
+>
+```mermaid
+flowchart LR
+  App["App Pods (Logger + PII Redactor + Ring Buffer)"] -->|"Non-blocking stdout / socket"| Agent["Node Collector DaemonSet (Vector / Fluent Bit)"]
+  Agent -->|"Zstd Batches + Secondary Scrub"| Kafka["Kafka Durability Buffer (Topic Partitioned)"]
+  Kafka -->|"100% Errors + Sampled 2xx"| Hot["Hot Search Cluster (7d SSD Index)"]
+  Kafka -->|"100% Compressed Parquet"| Cold["Cold Object Lake (S3 Zstd 365d)"]
+  Kafka -->|"100% Security & Auth"| Audit["Immutable Audit Vault (S3 Object Lock)"]
+```
+</ArchitectureDiagram>
+
+Next, inspect how **canonical wide-event accumulation** and **correlation propagation** unify multiple downstream hops without log line fragmentation:
+
+<ArchitectureDiagram
+  title="Canonical Wide-Event Accumulation and Trace Propagation"
+  caption="Instead of emitting chatty debug lines mid-request, each service enriches a request-scoped event map and emits one complete structured event upon completion, tied together by shared trace_id and request_id headers."
+>
+```mermaid
+sequenceDiagram
+  participant GW as "API Gateway"
+  participant Checkout as "Checkout Service"
+  participant Pay as "Payment Provider"
+  participant Shipper as "Log Collector"
+
+  GW->>Checkout: "POST /v1/checkouts (request_id, traceparent)"
+  Note over Checkout: "Bind AsyncLocalStorage context & start wide event"
+  Checkout->>Pay: "POST /charges (traceparent propagated)"
+  Pay-->>Checkout: "504 Gateway Timeout (duration_ms=1805)"
+  Note over Checkout: "Attach error_code, cache_hit, db_ms to wide event"
+  Checkout-->>GW: "502 Bad Gateway"
+  Checkout--)Shipper: "Emit 1 Canonical JSON Wide Event (Async)"
+  GW--)Shipper: "Emit 1 Edge Access Wide Event (Async)"
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **In-App Logger & Redactor:** Validates schema keys, strips sensitive fields, formats JSON cleanly on one line, and drops low-severity `DEBUG`/`INFO` messages if the local ring buffer fills under load.
+- **Node Collector DaemonSet:** Runs one lightweight collector per host (`Vector`, `Fluent Bit`, or `OTel Collector`), adding Kubernetes metadata (`pod_name`, `node_id`, `az`) and compressing outbound batches (`Zstd`/`LZ4`).
+- **Kafka Durability Buffer:** Absorbs bursty incident spikes (e.g., 10× error storms) so downstream search clusters index at steady sustainable rates without dropping critical errors.
+- **Tiered Sinks:** Hot search cluster answers live `last 7 days` triage queries in sub-second latency; Cold Parquet lake enables cheap ad-hoc Athena/DuckDB forensics across months; Immutable WORM vault satisfies compliance and ransomware isolation.
+
+### Failure Behavior
+
+- **Search Cluster Down / Indexing Backpressure:** Kafka retains logs for 24–72 hours while search pods recover, preventing data loss.
+- **Kafka Unreachable:** Node collectors spill up to a capped disk buffer (e.g., `2 GB/node`), then shed `DEBUG`/`INFO` logs while preserving `ERROR`/`AUDIT` logs—never filling host root disks or blocking app threads.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Log Indexing and Storage Architecture Trade-Offs"
+  caption="Choosing a logging backend trades full-text query flexibility and sub-second search speed against ingestion RAM/CPU cost and long-term retention economics."
+>
+
+| Backend / Architecture | Indexing Model | Query Latency & Flexibility | Storage & Compute Cost | Operational Constraints |
+| :--- | :--- | :--- | :--- | :--- |
+| **Elasticsearch / OpenSearch** | Full inverted index on every JSON field | Sub-second full-text, arbitrary field filtering | High (`~1.2–1.5×` index bloat + heap RAM + SSD) | Schema mapping conflicts drop docs; costly at multi-TB/day |
+| **Grafana Loki** | Indexes **only** low-cardinality stream labels (`service`, `env`) | Fast recent scans; slower broad regex across unindexed JSON | Low–Medium (compressed chunks in S3/GCS) | Label cardinality explosion kills index just like Prometheus |
+| **ClickHouse** | Columnar compression + sparse primary/skip indexes | Very fast analytical SQL (`GROUP BY`, percentiles) on billions of rows | Low (`5–10×` compression, cheap NVMe + S3 tiers) | Requires disciplined schema/JSON columns; weaker pure free-text ranking |
+| **S3 Parquet + DuckDB / Athena** | Zero always-on index; columnar predicate pushdown on object store | Seconds-to-minutes batch scan; zero cluster maintenance | Lowest (`~$0.023/GB-mo` + pay-per-TB scanned) | Unsuitable alone for sub-second live incident alerting |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified industry practice — Canonical Log Lines:** Stripe popularized the **canonical log line** pattern in production systems to eliminate multi-line request fragmentation, attaching dozens of rich business and latency attributes onto a single structured JSON/kv record per request hop.
+- **Verified architectural evolution — ClickHouse & Label-Only Log Stores:** Large engineering organizations (including Uber's migration from Elasticsearch to ClickHouse for high-volume logs, and Grafana Labs' design of Loki) moved away from indexing every arbitrary JSON token in Lucene after discovering that inverted indexes consumed more RAM and SSD than the log payloads themselves.
+- **Teaching simplification:** In our worked example, we applied a uniform `37%` retention ratio via static route/error sampling. Production log routers frequently apply **dynamic adaptive sampling** (e.g., capping `200 OK` logs per pod/minute during flash crowds) and keep **two separate retention pipelines** so compliance/audit logs are *never* sampled even at 0.01% error rates.
+
+## Code / Pseudocode Example
+
+Below is TypeScript implementing a production-safe **`StructuredLogger`** with `AsyncLocalStorage` context propagation, recursive **PII redaction**, **bounded non-blocking ring-buffer batching** with severity-priority shedding, and a **canonical wide-event builder**.
+
+```ts
+import { AsyncLocalStorage } from "node:async_hooks";
+import crypto from "node:crypto";
+
+export type LogLevel = "debug" | "info" | "warn" | "error" | "audit";
+
+const LEVEL_PRIORITY: Record<LogLevel, number> = {
+  debug: 10,
+  info: 20,
+  warn: 30,
+  error: 40,
+  audit: 50,
+};
+
+export interface TraceCorrelation {
+  requestId: string;
+  traceId: string;
+  spanId: string;
+  userHash?: string;
+}
+
+const SENSITIVE_KEYS = new Set([
+  "password",
+  "passcode",
+  "authorization",
+  "cookie",
+  "set-cookie",
+  "token",
+  "access_token",
+  "refresh_token",
+  "secret",
+  "api_key",
+  "cvv",
+  "card_number",
+  "ssn",
+]);
+
+const CARD_OR_BEARER_PATTERN = /(Bearer\s+[A-Za-z0-9\-._~+/]+=*|\b(?:\d[ -]*?){13,19}\b)/gi;
+
+export function redactPII(value: unknown, depth = 0): unknown {
+  if (depth > 6) return "[MAX_DEPTH]";
+  if (value === null || value === undefined) return value;
+
+  if (typeof value === "string") {
+    return value.replace(CARD_OR_BEARER_PATTERN, "[REDACTED]");
+  }
+  if (typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 50).map((item) => redactPII(item, depth + 1));
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_KEYS.has(key.toLowerCase())) {
+      out[key] = "[REDACTED]";
+    } else {
+      out[key] = redactPII(val, depth + 1);
+    }
+  }
+  return out;
+}
+
+export function hashIdentifier(rawId: string, secretSalt: string): string {
+  return crypto.createHmac("sha256", secretSalt).update(rawId).digest("hex").slice(0, 16);
+}
+
+export class StructuredLogger {
+  private readonly contextStore = new AsyncLocalStorage<TraceCorrelation>();
+  private readonly buffer: Array<{ level: LogLevel; line: string }> = [];
+  private droppedLowPriorityCount = 0;
+
+  constructor(
+    private readonly service: string,
+    private readonly env: string,
+    private readonly version: string,
+    private readonly sinkWrite: (batchLines: string[]) => Promise<void>,
+    private readonly maxBufferSize = 2000,
+    private readonly minLevel: LogLevel = "info",
+  ) {}
+
+  runWithContext<T>(ctx: TraceCorrelation, fn: () => Promise<T>): Promise<T> {
+    return this.contextStore.run(ctx, fn);
+  }
+
+  emit(level: LogLevel, event: string, fields: Record<string, unknown> = {}): void {
+    if (LEVEL_PRIORITY[level] < LEVEL_PRIORITY[this.minLevel]) return;
+
+    const ctx = this.contextStore.getStore();
+    const safeFields = redactPII(fields) as Record<string, unknown>;
+
+    const record = {
+      timestamp: new Date().toISOString(),
+      level,
+      service: this.service,
+      env: this.env,
+      version: this.version,
+      request_id: ctx?.requestId ?? null,
+      trace_id: ctx?.traceId ?? null,
+      span_id: ctx?.spanId ?? null,
+      user_hash: ctx?.userHash ?? null,
+      event,
+      ...safeFields,
+    };
+
+    const line = JSON.stringify(record);
+
+    // Backpressure shedding: protect high-severity ERROR & AUDIT events if buffer saturates
+    if (this.buffer.length >= this.maxBufferSize) {
+      if (LEVEL_PRIORITY[level] < LEVEL_PRIORITY.error) {
+        this.droppedLowPriorityCount++;
+        return;
+      }
+      const evictIdx = this.buffer.findIndex(
+        (entry) => LEVEL_PRIORITY[entry.level] < LEVEL_PRIORITY.error,
+      );
+      if (evictIdx !== -1) {
+        this.buffer.splice(evictIdx, 1);
+        this.droppedLowPriorityCount++;
+      } else {
+        // Buffer full of critical errors: evict oldest to avoid OOM crash
+        this.buffer.shift();
+      }
+    }
+
+    this.buffer.push({ level, line });
+  }
+
+  async flush(batchSize = 250): Promise<number> {
+    if (this.buffer.length === 0) return 0;
+
+    const batch = this.buffer.splice(0, batchSize).map((b) => b.line);
+    if (this.droppedLowPriorityCount > 0) {
+      const dropNotice = JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: "warn",
+        service: this.service,
+        event: "logger.backpressure_dropped",
+        dropped_count: this.droppedLowPriorityCount,
+      });
+      this.droppedLowPriorityCount = 0;
+      batch.unshift(dropNotice);
+    }
+
+    await this.sinkWrite(batch);
+    return batch.length;
+  }
+}
+
+export async function withCanonicalRequestLog<T>(
+  logger: StructuredLogger,
+  meta: TraceCorrelation & { method: string; route: string },
+  handler: (addField: (key: string, value: unknown) => void) => Promise<T>,
+): Promise<T> {
+  const startedAt = Date.now();
+  const wideFields: Record<string, unknown> = {
+    http_method: meta.method,
+    route: meta.route,
+  };
+
+  return logger.runWithContext(meta, async () => {
+    try {
+      const result = await handler((k, v) => {
+        wideFields[k] = v;
+      });
+      wideFields.status_code = 200;
+      wideFields.duration_ms = Date.now() - startedAt;
+      logger.emit("info", "http.request.completed", wideFields);
+      return result;
+    } catch (err) {
+      wideFields.status_code = 500;
+      wideFields.duration_ms = Date.now() - startedAt;
+      wideFields.error_message = err instanceof Error ? err.message : String(err);
+      logger.emit("error", "http.request.failed", wideFields);
+      throw err;
+    }
+  });
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `withCanonicalRequestLog` binds correlation context via `AsyncLocalStorage`, collects request attributes incrementally via `addField`, and emits one redacted JSON line when the request completes or fails. `StructuredLogger.flush` drains buffered records in batches to the downstream sink asynchronously.
+- **Design rationale:** Combining recursive PII redaction with a bounded priority-shedding ring buffer guarantees that a downstream collector stall never blocks HTTP responses or triggers out-of-memory crashes while prioritizing `error` and `audit` logs over `debug` and `info`.
+- **Limitations:** Calling `JSON.stringify` on huge nested objects (`> 64 KB`) still consumes main-thread CPU; production loggers should also truncate oversized strings (`maxFieldBytes`), rotate `secretSalt` carefully when compliance requires unlinkable hashes across quarters, and use a background timer or `stdout` stream drain rather than explicit `flush()` calls per request.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Never Log Raw Request Headers or Unmasked Request Bodies">
+Dumping <code>req.headers</code> or <code>req.body</code> straight into JSON logs routinely captures Bearer JWTs, session cookies, API keys, and passwords—turning your log warehouse into a high-value credential breach target that bypasses database encryption boundaries.
+</Warning>
+
+- **Confusing log sampling with audit drops:** Sampling 10% of `200 OK` read logs is great for high-QPS browse traffic, but **never** sample security authentication trails, billing mutations, or `4xx/5xx` failure events.
+- **Dynamic keys in JSON logs (`{"item_9481": true}`):** Using unbounded IDs as JSON *field names* causes Elasticsearch/OpenSearch **mapping explosion**, blowing up cluster state metadata across every node until the cluster freezes! Always place IDs as field *values* (`{"item_id": "9481"}`).
+- **Logging inside tight retry loops synchronously:** Writing an unbuffered error line on every microsecond retry can saturate container `stdout` pipes and lock the event loop under failure.
+
+## Failure Scenarios
+
+1. **Mapping Explosion & Cluster Freeze:** A new service deploys code logging `attributes[userCustomTag]` as top-level JSON keys, creating 200,000 distinct Elasticsearch field mappings in 30 minutes. **Mitigation:** Enforce strict field allowlists/nested map strings, configure `index.mapping.total_fields.limit`, and ship unindexed raw logs to S3/Loki.
+2. **Disk Exhaustion from Unbounded Container Stdout:** A downstream Kafka broker stalls while `DEBUG` logging is accidentally left enabled in production; unrotated container log files fill host `/var/log` disks, evicting healthy pods across the node. **Mitigation:** Configure Docker/containerd log rotation (`max-size: 50m`, `max-file: 3`), cap node-collector disk buffers, and shed `DEBUG`/`INFO` under backpressure.
+3. **Feedback Log Storm (Observability Self-DOS):** The log shipper logs an `ERROR` to `stdout` every time sending logs fails—which the log shipper immediately reads, fails to ship again, and amplifies exponentially! **Mitigation:** Route collector internal diagnostics to an isolated local stderr/metric channel excluded from application log tailing.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An API fleet processes 2,500 requests/second on average. Each request writes 1 canonical wide-event JSON log averaging 1,200 bytes. Ignoring compression, roughly how much raw log data is generated per day?"
+  options={[
+    "2.59 GB/day",
+    "25.9 GB/day",
+    "259.2 GB/day",
+    "2.59 TB/day",
+  ]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: C — 259.2 GB/day.</strong></p>
+    <p>First compute total daily requests: <code>2,500 req/s × 86,400 s/day = 216,000,000 req/day</code>. Multiply by <code>1,200 bytes/req</code>: <code>216,000,000 × 1,200 = 259,200,000,000 bytes = 259.2 GB/day</code>. Adding 3× replication and inverted index overhead in a hot search cluster would expand that to ~700–900 GB/day without compression or sampling.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why do canonical wide-event logs make production incident triage both faster and cheaper than scattering 10–15 individual INFO log lines per request?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Scattered logs inflate document ingestion counts by 10× (driving higher network bandwidth, parser CPU, and search index overhead) while forcing engineers to correlate multiple separate log lines by timestamp or request ID to check combinations of attributes.</p>
+    <p>A <strong>canonical wide event</strong> accumulates all request attributes—route, user hash, cache hit flags, DB latency, upstream status, and error code—into one JSON record emitted upon request completion. Queries combining multiple dimensions evaluate atomically on a single document at roughly one-tenth the ingestion volume.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Ten minutes after deploying a new payment integration, your log-search cluster stops accepting new writes and CPU spikes to 100%, while checkout latency simultaneously degrades from 45 ms to 1,900 ms. Investigation shows the new handler logs full unredacted payment payloads synchronously via an HTTP logger, and a third-party gateway returning unexpected JSON keys caused dynamic field mapping explosions. Identify both root flaws and redesign the pipeline."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Flaw 1 (Synchronous network logging & PII exposure):</strong> Sending unredacted logs synchronously inside the request handler coupled checkout latency directly to log-backend health and leaked sensitive payment payloads into search indices.</p>
+    <p><strong>Flaw 2 (Unbounded schema mapping explosion):</strong> Logging arbitrary external JSON payloads directly at the top level created thousands of dynamic field mappings in the search engine, exhausting cluster metadata memory and CPU.</p>
+    <p><strong>Redesign:</strong> (1) Switch to allowlist canonical logging with recursive PII redaction; (2) write non-blockingly to a bounded local buffer / DaemonSet collector backed by Kafka so log outages never slow checkouts; (3) store arbitrary upstream error snippets inside a single flattened/unindexed string field or columnar cold Parquet sink instead of dynamically indexed top-level fields.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Your team retains 800 GB/day of structured logs. You keep 10 days in a hot search cluster (0.7× LZ4 store compression, 1.3× inverted index overhead, 2× replicas) and 180 days in cold S3 Zstd Parquet (5:1 compression, 1 copy). Calculate total hot SSD storage and total cold S3 storage required."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <ul>
+      <li><strong>Hot SSD storage (10 days):</strong> <code>800 GB/day × 10 days × 0.7 (compression) × 1.3 (index) × 2 (replicas) = 14,560 GB = 14.56 TB</code> of NVMe SSD.</li>
+      <li><strong>Cold S3 storage (180 days):</strong> Compressed daily volume is <code>800 GB ÷ 5 = 160 GB/day</code>. Over 180 days: <code>160 GB/day × 180 = 28,800 GB = 28.8 TB</code> in cheap object storage! Notice that storing 18× more days in cold storage uses less raw disk capacity than keeping 10 days duplicated and indexed in hot search nodes.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways>
+- **Structured JSON canonical wide events** replace fragmented text logs with one queryable, context-rich record per request hop—cutting volume by up to 10× while simplifying multi-dimensional filtering.
+- Always propagate **`request_id` and W3C `trace_id`** across async boundaries, and apply **allowlist serialization + recursive PII redaction** before bytes leave application memory.
+- Decouple request latency from observability outages using **non-blocking bounded buffers**, node-level collectors, **Kafka buffering**, and severity-aware shedding (`DEBUG`/`INFO` dropped before `ERROR`/`AUDIT`).
+- Size logging pipelines around **peak QPS, replication/index amplification, and hot/cold storage tiering**—never use dynamic IDs as JSON field names or index 100% of low-value reads on hot SSDs.
+</KeyTakeaways>

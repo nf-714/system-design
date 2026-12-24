@@ -1,0 +1,410 @@
+---
+title: "Cache Invalidation"
+description: "Why cache invalidation is fundamentally a distributed consistency problem: compare delete-vs-update, concurrent read-write races, versioned keys, monotonic Lua CAS, and CDC pipelines."
+module: "04-caching"
+order: 8
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["cache-aside", "read-through-and-write-through", "write-back-caching", "ttl", "replication"]
+tags: ["caching", "cache-invalidation", "consistency", "cdc", "outbox", "monotonic-versions"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why updating a database and a cache is a **non-atomic distributed coordination problem** vulnerable to partial failure and message reordering.
+- Show why **invalidating (`DEL`)** usually outperforms **updating (`SET`)** in Cache-Aside, yet still suffers from **concurrent read-write races** and **read-replica lag**.
+- Design **O(1) versioned key epochs** to invalidate thousands of derived cache entries in a single atomic operation.
+- Architect reliable invalidation pipelines using **Transactional Outbox / CDC (Change Data Capture)**, **monotonic version checks (Lua CAS)**, and **Pub/Sub L1 invalidation**.
+
+## Introduction
+
+Phil Karlton's famous maxim—*"There are only two hard things in Computer Science: cache invalidation and naming things"*—survives decades later because cache invalidation is not a simple coding detail. Whenever state lives in two separate networked stores (your authoritative database and your distributed cache), no single-machine mutex or local ACID transaction can update both atomically across a network boundary.
+
+Relying solely on a short TTL works for tolerant read views like view counts or trending lists, but breaks down for transactional workflows: when a customer updates their shipping address, revokes an OAuth token, publishes an article edit, or buys the last ticket in stock, seeing stale cached state immediately afterward violates **read-your-own-writes** and creates user-visible bugs or financial errors.
+
+## The Problem Before the Solution
+
+Consider a SaaS billing service storing organization plans in PostgreSQL and caching serialized plans in Redis (`org:plan:42`) with a 1-hour TTL. To keep the cache fresh when an admin upgrades from `Free` to `Enterprise`, an engineer modifies the update endpoint to:
+
+1. `UPDATE organizations SET plan = 'enterprise' WHERE id = 42` in PostgreSQL.
+2. `SET org:plan:42 '{"plan":"enterprise"}'` in Redis.
+
+Within days, support tickets pile up with baffling inconsistencies:
+
+1. **Out-of-order concurrent overwrites:** Admin A changes the plan to `pro` and Admin B changes it to `enterprise` 5 ms later. PostgreSQL commits `pro` then `enterprise` (`enterprise` wins). Because of brief network jitter on Pod A, Pod B's `SET` reaches Redis first, followed by Pod A's `SET`—silently reverting Redis back to `pro` for the next 59 minutes!
+2. **Phantom cache writes on rollback:** Another endpoint updates Redis *before* PostgreSQL commits, then hits a foreign-key constraint violation and rolls back the DB transaction. Now Redis serves an upgrade the customer never paid for.
+3. **Partial dual-write failures:** Pod A commits PostgreSQL and crashes (`SIGKILL` / OOM) right before sending `DEL` or `SET` to Redis. The database holds `enterprise`, while Redis serves `free` until TTL expires.
+4. **Slow reader resurrection:** Even after switching to `DB commit -> cache DEL`, a concurrent reader misses Redis, reads old `free` from a lagging read replica, gets paused by garbage collection for 80 ms while the writer updates DB and deletes Redis, and then writes stale `free` back into Redis!
+
+Fixing these failure modes systematically requires understanding every race condition from first principles.
+
+## First-Principles Explanation
+
+### Why `DEL` Usually Beats `SET` in Cache-Aside
+
+In a Cache-Aside architecture, you have two choices after mutating the database:
+
+- **Write-invalidate (`DEL key`):** Delete the cached entry and let the next reader lazily repopulate it from the database.
+- **Write-update (`SET key newValue`):** Push the new value straight into Redis.
+
+Write-invalidate (`DEL`) is almost always safer for two reasons:
+
+1. **Eliminates write-write reordering corruption:** Deleting an entry is commutative and idempotent across concurrent updates (`W1` followed by `W2` both leave the key absent, so the next read fetches the true latest DB state).
+2. **Avoids wasting cache memory on cold writes:** If a batch migration updates `500,000` user profiles that won't be read today, `DEL` removes stale entries without flooding RAM with cold payloads.
+
+### The Concurrent Read-Write Race (and Read-Replica Amplification)
+
+Even `Update DB -> Delete Cache` is *not* immune to races! Trace this exact interleaving:
+
+1. **Reader `R`** calls `GET item:7` -> Cache miss.
+2. **`R`** queries the DB (or worse, an async **read replica** lagging by `150 ms`) and receives version `v1`.
+3. **`R`** pauses briefly (OS scheduling, GC pause, or slow JSON serialization).
+4. **Writer `W`** commits `v2` to the Primary DB and issues `DEL item:7` in Redis (removing nothing, since `item:7` is still empty).
+5. **`R`** wakes up and executes `SET item:7 v1 EX 3600`.
+
+Now stale `v1` sits pinned in Redis for an entire hour! Note that switching the order to `Delete Cache -> Update DB` makes this race *dramatically worse*: any read arriving during the `10 ms` DB transaction window misses Redis, reads old `v1` from the DB *before* `W` commits `v2`, and writes `v1` into Redis right after `W` commits.
+
+How do engineers defeat this race?
+
+1. **Monotonic Version Guard (Compare-and-Set via Lua):** Store an explicit monotonic `version` (or `updated_at_micros` / DB LSN) inside every DB row and cache entry. Cache writes execute a tiny server-side Lua script: *"Only overwrite `key` if `incoming.version > cached.version` (or if no newer tombstone exists)."* A delayed reader holding `v1` is rejected when Redis already holds `v2` or a `v2` invalidation tombstone!
+2. **Lease / Generation Tokens:** Inspired by Meta's Memcached leases—on a cache miss, the cache grants a 64-bit lease token; any `DEL` invalidates the token so a slow reader returning later fails to populate the cache.
+3. **Delayed Double Delete (Heuristic):** Delete cache, update DB, wait `~500 ms` asynchronously, and delete again. Simple to bolt onto legacy code, though still imperfect if GC pauses or replica lag exceed the wait delay.
+4. **Primary Routing After Mutation (Read-Your-Own-Writes):** Bypass read replicas (or pin session reads to the primary DB for `~2 seconds` after a user writes) so cache refills never populate stale replica rows.
+
+### Reliable Event-Driven Invalidation: Outbox & CDC
+
+Application-level `DEL` calls fail whenever the app crashes between DB commit and Redis `DEL`. The production cure is tying invalidation directly to the database commit log:
+
+- **Transactional Outbox:** Within the *same* ACID database transaction that mutates `orders`, insert an invalidation event into an `outbox` table. A background relay polls/streams the outbox and executes `DEL` with retries until Redis acknowledges.
+- **Change Data Capture (CDC):** A connector (such as Debezium) tails PostgreSQL's Write-Ahead Log (WAL) or MySQL's binlog, publishes ordered per-key change events onto a partitioned Kafka topic, and idempotent consumer workers apply `DEL` (or versioned updates) to Redis. Because all mutations for `key = 42` map to the same Kafka partition, invalidation order matches database commit order!
+
+### O(1) Versioned Key Epochs (Bulk Fan-Out Invalidation)
+
+What if updating one `course:99` record invalidates `2,000` derived cache keys (`course:99:page:1..2000`, filtered lists, search snippets)? Issuing `2,000` `DEL` calls per edit or running `KEYS course:99:*` (which blocks single-threaded Redis!) destroys performance.
+
+Instead, introduce an **indirection epoch key**:
+
+1. Store `course:99:epoch = 7`.
+2. Readers first fetch `epoch = 7` (often via `MGET` or L1 cache), then look up `course:99:v7:page:14`.
+3. To invalidate all `2,000` keys instantly in **O(1)**, the writer executes a single `INCR course:99:epoch` -> `8`. Every reader immediately looks under `v8`, while old `v7` keys expire harmlessly via TTL/LRU!
+
+## Practical Worked Examples
+
+Let's quantify both **dual-write failure drift** and **epoch-based fan-out savings**.
+
+<Calculation title="Dual-Write Invalidation Drift Without CDC or Safety TTL" summary="17,280 stale keys/day even at 99.99% reliability">
+Suppose a high-traffic service processes:
+- Write rate = 2,000 mutations/second
+- Daily mutations = 2,000 × 86,400 = 172,800,000 writes/day
+- Direct app-level cache DEL reliability = 99.99% (0.01% = 0.0001 failure rate from pod restarts, timeouts, or transient blips)
+
+Missed invalidations per day:
+Missed DELs = 172,800,000 × 0.0001 = 17,280 stale keys created/day
+Rate of silent corruption = 17,280 / 1,440 ≈ 12 stale keys/minute!
+
+Compare safety TTL impact on steady-state stale keys visible in cache:
+- With TTL = 24 hours (1,440 minutes): up to ~17,280 stale keys accumulate concurrently.
+- With TTL = 5 minutes: steady-state leaked stale keys drops to 12 × 5 = 60 keys max.
+- With CDC (WAL stream) + at-least-once retries + Lua version guard: missed invalidations drop to ~0 (bounded only by CDC lag, typically 50–250 ms).
+</Calculation>
+
+Now examine why **O(1) Versioned Epochs** eliminate bulk `DEL` storms:
+
+<Calculation title="Bulk Invalidation Fan-Out vs. Versioned Epoch Indirection" summary="100,000 DEL/sec -> 50 INCR/sec (2,000x less Redis write load)">
+Suppose updating a shared catalog category invalidates 2,000 cached pagination/filter combinations (`cat:12:filter:...`).
+During peak merchant editing:
+- Category edits = 50 edits/second
+
+Approach A (Explicit Key Enumeration + DEL):
+- Redis commands/sec = 50 × 2,000 = 100,000 DEL commands/second!
+- Plus extra index maintenance (Redis Sets tracking 2,000 child keys per category).
+
+Approach B (Epoch Version Key Indirection):
+- Writer issues 1 command per edit: `INCR cat:12:epoch`
+- Redis write commands/sec = 50 INCR commands/second (a 2,000x reduction!).
+- Trade-off: Reads perform 1 extra lookup (`GET cat:12:epoch`, or pipeline/L1 cache with 2s TTL) and orphaned old-epoch keys consume memory until their TTL expires.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Trace how a **CDC-driven, version-guarded invalidation pipeline** handles both normal mutations and concurrent read-write races cleanly:
+
+1. **Database Commit:** Client `PATCH /products/42` commits `price = 2999, version = 18` inside a single PostgreSQL transaction. The client returns `200 OK` immediately (using a read-your-own-writes session cookie or returning the updated entity in the response body).
+2. **WAL Capture:** PostgreSQL appends the committed record `{ id: 42, price: 2999, version: 18 }` to its Write-Ahead Log. Debezium reads the WAL slot within `~30 ms` and publishes the event to Kafka topic `db.products` keyed by `product_id = 42`.
+3. **Ordered Worker Execution:** A cache invalidator consumer reading that partition calls a Redis Lua script with `(key="product:42", minVersion=18)`.
+4. **Atomic Version Tombstone or Delete:** If Redis currently holds `version <= 18` (or nothing), the Lua script either deletes `product:42` and writes a short-lived tombstone `{ tombstoneVersion: 18 }` (`EX 30`) so no slow reader holding `version = 17` can resurrect stale data.
+5. **Slow Reader Defense:** Suppose a slow reader from `t - 80 ms` finishes reading `version = 17` from a lagging replica and tries to write `product:42` via the same monotonic Lua CAS script. Redis compares `17 <= 18` (tombstone version) and **rejects** the stale cache write! The next reader pulls `version = 18` cleanly.
+
+## Architecture Diagram
+
+First, inspect the **Concurrent Read-Write Race** that breaks naive `Cache-Aside` when a slow reader overlaps a fast writer:
+
+<ArchitectureDiagram
+  title="Concurrent Read-Write Race with Read-Replica Lag"
+  caption="Even when the writer deletes the cache after committing to the primary DB, a slow concurrent reader that fetched stale state earlier can overwrite the cache with outdated data unless protected by monotonic version checks or leases."
+>
+```mermaid
+sequenceDiagram
+  participant Reader as Reader Request
+  participant Cache as Redis Cache
+  participant Primary as Primary DB
+  participant Replica as Read Replica (Lagging)
+  participant Writer as Writer Request
+
+  Reader->>Cache: 1. GET product:42
+  Cache-->>Reader: 2. Cache Miss (nil)
+  Reader->>Replica: 3. SELECT * WHERE id=42
+  Replica-->>Reader: 4. Returns stale v17 (paused by GC)
+  Writer->>Primary: 5. UPDATE price, version=18 (Commit)
+  Writer->>Cache: 6. DEL product:42 (Key still empty)
+  Reader->>Cache: 7. SET product:42 v17 (Stale Resurrection!)
+  Note over Cache: Without monotonic version check, v17 sticks until TTL
+```
+</ArchitectureDiagram>
+
+Now examine the production **CDC + Monotonic CAS + L1 Pub/Sub Invalidation Architecture** that eliminates dropped invalidations and stale resurrection:
+
+<ArchitectureDiagram
+  title="Reliable CDC-Driven Multi-Tier Cache Invalidation Pipeline"
+  caption="Authoritative writes emit ordered WAL events through CDC and Kafka to idempotent invalidators, using monotonic version tombstones in L2 Redis and Pub/Sub broadcasts to flush in-process L1 caches."
+>
+```mermaid
+flowchart LR
+  API["API Services (L1 In-Memory Cache)"] -->|"1. Write Mutation"| PrimaryDB["Primary DB (ACID + Version Col)"]
+  PrimaryDB -->|"2. WAL Stream"| CDC["CDC Connector (Debezium)"]
+  CDC -->|"3. Partitioned by Key"| Kafka["Kafka Invalidation Topic"]
+  Kafka -->|"4. Ordered Consumer"| Invalidator["Invalidation Workers"]
+  Invalidator -->|"5. Lua CAS Tombstone / DEL"| RedisL2["Redis L2 Cluster"]
+  Invalidator -->|"6. Broadcast Key Evict"| PubSub["Redis Pub/Sub Channel"]
+  PubSub -.->|"7. Evict L1 Copy"| API
+  API -->|"Read Miss Fill (Versioned CAS)"| RedisL2
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Primary DB (Version Column):** Maintains a strictly increasing `version` integer (or `updated_at` / transaction sequence) incremented atomically on every update.
+- **CDC Connector + Partitioned Kafka Topic:** Guarantees at-least-once delivery and strict per-key ordering (`partition = hash(entityId)`) decoupled from API pod crashes.
+- **Invalidation Workers:** Apply idempotent invalidations (`DEL` or monotonic tombstone) against L2 Redis and emit lightweight key-eviction notifications to L1 caches.
+- **Redis L2 Cluster (Lua CAS):** Executes atomic version checks (`incomingVersion > storedVersion`) so out-of-order writers and slow readers cannot regress cache freshness.
+- **API L1 Caches + Pub/Sub:** Keep sub-microsecond hot reads local while shrinking cross-pod staleness windows from minutes to tens of milliseconds.
+
+### Communication Patterns, Scaling, and Failure Behavior
+
+- **Communication patterns:** Write requests never block on Kafka consumers or Pub/Sub fan-out; invalidation propagates asynchronously in `50–250 ms`.
+- **Scaling behavior:** Partitioning Kafka by entity ID scales invalidation throughput horizontally across dozens of worker pods while preserving per-entity ordering.
+- **Failure behavior:** If Redis experiences a 5-second failover, Kafka consumer offsets halt and replay automatically once Redis returns—delivering zero dropped invalidations. If Redis Pub/Sub drops messages during an API pod reconnect, short L1 TTLs (`5–15 s`) act as the automatic safety backstop.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Cache Invalidation Pattern Trade-Offs"
+  caption="Stronger consistency and lower drift probability require tighter integration with database commit logs or atomic version checks."
+>
+
+| Invalidation Mechanism | Typical Staleness Window | Write Path Latency | Race Vulnerability | Bulk Fan-Out Cost | Operational Complexity |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **TTL Expiration Only** | Up to full `TTL` | `0 ms` (zero overhead) | None (eventually consistent) | `0` extra ops | Lowest |
+| **App Dual-Write (`DEL` after DB)** | `~1–5 ms` normally; `TTL` on failure | `+1–3 ms` synchronous | Vulnerable to crash drift & slow-reader race | `O(K)` per affected key | Low |
+| **Delayed Double Delete** | `~500 ms` + `DEL` failure risk | `+1 ms` (async timer) | Reduced, fails if delay underestimates lag | `O(2K)` | Low–Medium |
+| **Versioned Epoch (`INCR`)** | Near-instant (`~1–5 ms`) | `1` atomic `INCR` | Eliminates partial bulk invalidations | `O(1)` regardless of `K` | Medium |
+| **Monotonic Versioned Lua CAS** | `~1–5 ms` (or CDC lag) | `+1 ms` script execution | Immune to slow-reader stale resurrection | `O(K)` unless paired with epoch | Medium |
+| **CDC (WAL) + Outbox + Tombstones** | `50–250 ms` async lag | `0 ms` on API request | Immune to crash drops & write reordering | Scalable via workers | High (Kafka/CDC infra) |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified Facebook/Meta architecture (NSDI 2013 — *Scaling Memcache at Facebook*):** Meta documented two famous invalidation defenses in production: (1) **Memcached Leases**, where a cache miss hands the client a 64-bit lease token that Memcached invalidates upon any `delete`, rejecting stale sets from slow readers; and (2) **McSqueal / Wormhole**, an asynchronous MySQL binlog-tailing pipeline that issues regional and cross-region cache invalidations directly from database commits rather than relying on fragile web-tier dual writes.
+- **Verified CDN / Edge invalidation:** Fastly and Cloudflare popularized **Surrogate-Key** tag invalidation (a reverse index mapping `tag -> cached URLs`), allowing a single API purge call (`POST /purge/tag/course-99`) to invalidate thousands of edge pages in sub-second time.
+- **Teaching simplification:** In real multi-region active-active setups, cross-datacenter CDC replication adds `50–150 ms` of WAN propagation delay, meaning users routed to a secondary region briefly observe old values unless sticky session routing or global consensus is used.
+
+## Code / Pseudocode Example
+
+Below is TypeScript implementing **monotonic version-guarded writes and tombstones** (mirroring a Redis Lua script) paired with an **idempotent CDC invalidation handler**:
+
+```ts
+export interface VersionedCacheEntry<T> {
+  kind: "value" | "tombstone";
+  version: number;
+  payload?: T;
+  expiresAtMs: number;
+}
+
+export class MonotonicVersionCache<T> {
+  private readonly store = new Map<string, VersionedCacheEntry<T>>();
+
+  /**
+   * Simulates an atomic Redis Lua script:
+   * Only writes `payload` if `version` is strictly newer than any existing entry
+   * or tombstone (preventing slow readers from resurrecting stale values).
+   */
+  setIfNewerVersion(
+    key: string,
+    payload: T,
+    version: number,
+    ttlMs: number,
+    nowMs: number = Date.now(),
+  ): boolean {
+    const existing = this.store.get(key);
+    if (existing && existing.expiresAtMs > nowMs && existing.version >= version) {
+      return false; // Reject stale write or older/equal version
+    }
+
+    this.store.set(key, {
+      kind: "value",
+      version,
+      payload,
+      expiresAtMs: nowMs + ttlMs,
+    });
+    return true;
+  }
+
+  /**
+   * Simulates an atomic CDC invalidation script:
+   * Writes a short-lived tombstone carrying `newVersion` so any concurrent
+   * slow reader holding `version < newVersion` cannot populate stale data.
+   */
+  invalidateWithTombstone(
+    key: string,
+    newVersion: number,
+    tombstoneTtlMs = 30_000,
+    nowMs: number = Date.now(),
+  ): void {
+    const existing = this.store.get(key);
+    if (existing && existing.expiresAtMs > nowMs && existing.version > newVersion) {
+      return; // A newer mutation or value is already recorded
+    }
+
+    this.store.set(key, {
+      kind: "tombstone",
+      version: newVersion,
+      expiresAtMs: nowMs + tombstoneTtlMs,
+    });
+  }
+
+  get(key: string, nowMs: number = Date.now()): T | null {
+    const entry = this.store.get(key);
+    if (!entry || entry.expiresAtMs <= nowMs) {
+      this.store.delete(key);
+      return null;
+    }
+    return entry.kind === "value" ? (entry.payload ?? null) : null;
+  }
+}
+
+export interface CdcChangeEvent {
+  entityId: string;
+  version: number;
+  deleted: boolean;
+}
+
+export async function handleCdcInvalidation(
+  cache: MonotonicVersionCache<unknown>,
+  pubsub: { publish(channel: string, key: string): Promise<void> },
+  event: CdcChangeEvent,
+): Promise<void> {
+  const cacheKey = `product:${event.entityId}`;
+  // Step 1: Atomically advance monotonic tombstone in L2 cache
+  cache.invalidateWithTombstone(cacheKey, event.version, 30_000);
+  // Step 2: Best-effort fan-out to flush API pod L1 near-caches
+  await pubsub.publish("cache:invalidate:l1", cacheKey);
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `setIfNewerVersion` takes `(key, payload, version, ttlMs)` and returns `true` only if the version strictly advances over any unexpired value or tombstone. `invalidateWithTombstone` records the latest committed version (`newVersion`) as a short-lived tombstone (`30 s`) so `get()` treats it as a miss while rejecting older `setIfNewerVersion` writes.
+- **Design rationale:** Unlike simple `DEL` (which leaves the key empty so a delayed reader holding `v17` succeeds), a versioned tombstone retains the high-water mark `v18` temporarily until delayed readers drain.
+- **Limitations:** In production Redis, `setIfNewerVersion` and `invalidateWithTombstone` **must** execute inside server-side Lua scripts (or Redis Functions) to guarantee atomicity between reading the stored version and writing the new value—running check-then-set from client code across two network calls reintroduces the race! Also note that Redis Pub/Sub is fire-and-forget, so L1 caches still require a short local TTL (`5–15 s`).
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Never Update or Invalidate Cache Before Committing the Database Transaction">
+If you call <code>DEL</code> or <code>SET</code> before <code>COMMIT</code>, any concurrent reader arriving during the uncommitted transaction immediately re-reads the pre-commit row and caches it—or if the transaction rolls back, your cache holds uncommitted phantom state.
+</Warning>
+
+- **Using Redis Pub/Sub as your sole reliable invalidation bus:** Redis Pub/Sub delivers zero persistence and drops messages whenever a subscriber disconnects or buffers overflow. Use Kafka/Streams/Outbox for L2 correctness, and treat Pub/Sub strictly as a latency optimization for L1 near-caches.
+- **Running `KEYS prefix:*` or `SCAN` to invalidate related keys:** `KEYS *` freezes single-threaded Redis; even `SCAN` requires scanning millions of keys on every write. Use explicit versioned epochs (`INCR`) or reverse tag sets instead.
+- **Assuming read replicas are safe for immediate cache-miss refills:** Calling `DEL` right after primary commit, followed immediately by another service reading a `200 ms`-lagging replica to refill Redis, locks the stale replica row into Redis for the full TTL.
+
+## Failure Scenarios
+
+1. **CDC Consumer Lag Spike:** A large schema backfill pushes 5 million rows into PostgreSQL's WAL, creating a `45-second` backlog in the CDC invalidation topic. **Impact:** Cached records stay stale for 45 seconds instead of 100 ms. **Mitigation:** Isolate bulk backfills to separate low-priority topics or pause cache filling during migrations, and alert on `consumer_lag_seconds`.
+2. **Stale Read-Your-Own-Writes Flash:** User updates their profile (`POST /profile`) -> CDC takes `120 ms` to invalidate Redis -> user's browser immediately redirects (`GET /profile`) after `20 ms` and sees old name! **Mitigation:** Return the updated object directly from `POST` or set a short-lived `ryow` flag/primary-read bypass cookie for `~2 seconds` after mutation.
+3. **Tombstone Memory Pressure on Heavy Deletes:** Writing 10 million 30-second tombstones during a bulk delete uses extra RAM. **Mitigation:** Keep tombstones compact (`SET key "__T__:18" EX 15`) and cap tombstone TTL just above your worst-case query + GC pause bound (`10–30 s`).
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An engineering team uses Cache-Aside with DB commit followed by Redis DEL. Occasionally, an updated item reverts to its old value for 60 minutes. Which sequence explains this bug?"
+  options={[
+    "Redis LRU evicted the key right after DEL completed",
+    "A concurrent reader missed Redis, queried a lagging read replica for v1, paused briefly while the writer committed v2 and called DEL, then wrote v1 into Redis",
+    "The writer used fixed TTL instead of sliding TTL",
+    "PostgreSQL WAL reordered two commits inside a single connection",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Slow reader / lagging replica resurrection.</strong></p>
+    <p>Because <code>DEL</code> leaves the Redis slot empty, there is no version barrier stopping an in-flight slow reader (which read <code>v1</code> before the commit or from a lagging replica) from executing <code>SET key v1 EX 3600</code> after the writer finishes. Defending against this requires monotonic version checks (Lua CAS + versioned tombstones), lease tokens, or primary-pinned refills.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A marketplace stores 1,500 cached search/filter views per seller (`seller:88:view:1..1500`). Sellers update inventory 200 times/second across the platform. Compare the Redis write QPS of explicit key deletion versus O(1) versioned epoch invalidation, and identify the main trade-off of the epoch approach."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <ul>
+      <li><strong>Explicit deletion:</strong> <code>200 edits/s × 1,500 keys = 300,000 DEL ops/second</code> (plus maintaining reverse-index sets of 1,500 keys per seller).</li>
+      <li><strong>Epoch indirection (<code>INCR seller:88:epoch</code>):</strong> Only <code>200 INCR ops/second</code>—a <strong>1,500× write reduction</strong>.</li>
+      <li><strong>Main trade-off:</strong> Reads must resolve the current epoch first (adding 1 lookup unless pipelined/cached in L1), and orphaned views under older epochs remain in RAM until their TTL expires or LRU evicts them.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why should a system always keep a finite safety TTL on cached database records even when it runs a Debezium CDC + Kafka invalidation pipeline?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Even well-engineered CDC pipelines can suffer dead-letter poison messages, schema parser bugs after a migration, consumer outages, or manual out-of-band DB fixes where TTL is the final safety net. Additionally, a finite TTL bounds memory retention for keys that are written once and never updated or read again.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="design"
+  difficulty="advanced"
+  prompt="Users report that immediately after clicking 'Save Display Name' on your web app, the redirected profile page intermittently shows their old name for ~200 ms, even though your Debezium CDC pipeline invalidates Redis reliably within 150 ms. Design two complementary improvements without slowing down database writes."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The issue is an <strong>asynchronous invalidation race against Read-Your-Own-Writes (RYOW)</strong>: the browser's redirect hits the API in ~20 ms before Debezium's 150 ms WAL-to-Redis pipeline finishes.</p>
+    <ul>
+      <li><strong>Fix 1 (Synchronous fast-path best-effort invalidation + versioned tombstone):</strong> Keep CDC as the guaranteed safety net, and also emit a fast non-blocking or fire-and-forget monotonic tombstone/invalidate from the API right after commit (cutting typical invalidation lag from 150 ms to ~2 ms).</li>
+      <li><strong>Fix 2 (Short-lived RYOW bypass token):</strong> On mutation, set a short-lived cookie/header (e.g. <code>ryow_until=now+2s</code> or expected <code>minVersion</code>). For that single user over the next 2 seconds, reads bypass stale L1/L2 versions older than <code>minVersion</code> and fall back directly to the primary DB.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- Database + cache updates cannot be atomic across networks; always pair explicit invalidation with a finite safety TTL.
+- In Cache-Aside, **delete (`DEL`)** beats `SET` against concurrent write reordering, yet remains vulnerable to slow-reader stale resurrection unless guarded by **monotonic version Lua CAS** or **leases**.
+- **Transactional Outbox / CDC** ties invalidation durability directly to the database commit log, eliminating silent dual-write drift on process crashes.
+- Use **O(1) versioned epoch indirection (`INCR`)** when a single entity update invalidates hundreds or thousands of derived cache keys.
+</KeyTakeaways>

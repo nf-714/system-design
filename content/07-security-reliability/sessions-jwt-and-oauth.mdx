@@ -1,0 +1,357 @@
+---
+title: "Sessions, JWT, and OAuth Fundamentals"
+description: "Compare stateful Redis sessions against stateless JWTs at scale, quantify RAM vs bandwidth overhead, and trace OAuth 2.0 Authorization Code + PKCE with refresh token rotation."
+module: "07-security-reliability"
+order: 2
+difficulty: "intermediate"
+readingTime: 18
+prerequisites: ["http-and-https", "api-gateways", "redis-and-memcached", "authentication-and-authorization"]
+tags: ["sessions", "jwt", "oauth2", "oidc", "pkce", "redis", "identity"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Quantify **Redis memory footprint** for stateful opaque sessions against **uplink bandwidth bloat** and asymmetric CPU cost for stateless **JWTs** at high QPS.
+- Explain why long-lived stateless JWTs break instant revocation and how hybrid **short-lived JWT + stateful refresh token** or **BFF session** architectures resolve the trade-off.
+- Trace the complete **OAuth 2.0 Authorization Code + PKCE** flow and distinguish OAuth **Access Tokens**, OIDC **ID Tokens**, and **Refresh Tokens**.
+- Implement **refresh token rotation with reuse detection** and prevent common JWT signature/storage vulnerabilities.
+
+## Introduction
+
+Once an authentication service verifies a user's password or WebAuthn passkey, the user should not have to log in again on every subsequent API call. Distributed architectures solve session continuity in two ways—and engineering teams frequently choose the wrong one because of misleading folklore.
+
+One camp uses **stateful opaque sessions** backed by Redis, worrying prematurely about memory costs or the single-millisecond cache lookup. The other camp chooses **self-contained JSON Web Tokens (JWTs)** believing they eliminate state completely—only to discover huge HTTP headers chewing through ingress bandwidth, helpless exposure during user lockouts, and a second Redis cluster deployed anyway to track revoked tokens. Meanwhile, integrating third-party logins or native mobile apps introduces **OAuth 2.0** and **OpenID Connect (OIDC)**, where subtle flow mistakes leak authorization codes or tokens.
+
+## The Problem Before the Solution
+
+Consider a SaaS web and mobile application scaling to `5,000,000` active weekly users and `80,000` peak API requests/second. Engineers adopt naive self-contained JWTs storing a user's profile, `45` workspace roles, and feature flags inside a `1,800-byte` Bearer token with a `24-hour` expiry:
+
+1. **Header bandwidth bloat:** Every single scroll, heartbeat, and API call transmits `1.8 KB` of identical authorization header overhead across cellular links, CDNs, load balancers, and internal microservice hops.
+2. **Broken logout and compromise containment:** When a user clicks *"Sign out of all devices"* or an admin suspends a compromised account, the `24-hour` stateless JWT continues passing cryptographic signature checks on every API gateway for up to `23 hours and 59 minutes`.
+3. **Stale permissions baked into tokens:** Upgrading a user from `free` to `pro` or removing them from a team fails to take effect until their token naturally expires.
+4. **Insecure mobile/SPA OAuth flows:** A mobile app uses the deprecated OAuth **Implicit Grant** (`response_type=token`) or plain Authorization Code without **PKCE**, allowing malicious apps sharing custom URI schemes (`myapp://callback`) or browser history logs to intercept live tokens.
+
+## First-Principles Explanation
+
+### 1. Stateful Opaque Sessions vs. Stateless JWTs
+
+- **Stateful Opaque Session:** The server generates a high-entropy random identifier (e.g., `256-bit` CSPRNG token `sid=9f8a...`, ~`43 bytes` base64url) stored in an `HttpOnly`, `Secure`, `SameSite=Lax` cookie (for browsers) or `Authorization: Bearer` header (for mobile/APIs). Redis maps `sess:<hash(sid)> -> { userId, tenantId, mfaLevel, expiresAt }`. Any session revokes instantaneously via `DEL`!
+- **Stateless Self-Contained JWT:** A three-part base64url-encoded structure (`Header.Payload.Signature`) signed with asymmetric **EdDSA (Ed25519)**, **ES256**, or **RS256** keys (or symmetric HMAC internally). Any gateway caching the public **JWKS** verifies authenticity locally in CPU RAM (`~0.08 ms`) with zero Redis lookup—at the cost of larger tokens and inability to revoke before `exp` without introducing a blocklist!
+
+<Callout type="tip" title="Always Hash Opaque Session IDs Before Storing or Indexing">
+Never store raw session tokens or refresh tokens in plaintext inside Redis or SQL. Store `SHA-256(token)` as the lookup key so a leaked Redis snapshot or read-only DB backup cannot be replayed directly to impersonate live users.
+</Callout>
+
+### 2. Hybrid Patterns That Capture Both Worlds
+
+Production platforms rarely use 24-hour monolithic JWTs *or* cross-region un-cached sessions. Instead, they converge on two proven patterns:
+
+- **Short-Lived Compact JWT + Stateful Refresh Token:** Access JWTs stay tiny (`~320 bytes`: `iss`, `sub`, `exp`, `jti`, `tenant_id`, `role`), expire in **`5–10 minutes`**, and run statelessly at the gateway. Long-lived **opaque Refresh Tokens** (`7–30 days`) live in Redis/PostgreSQL and can be revoked instantly—bounding worst-case stolen-access-token exposure to minutes (or near-zero if combined with a compact revocation Bloom filter / push channel for high-severity bans).
+- **Backend-for-Frontend (BFF) Cookie Mediation:** Browser clients hold ONLY an opaque `HttpOnly` session cookie talking to the BFF. The BFF looks up the session in same-AZ Redis and mints/forwards short-lived internal JWTs (or keeps OAuth tokens strictly server-side), eliminating browser token theft via `localStorage` XSS and shielding external links from JWT bloat.
+
+### 3. OAuth 2.0 Authorization Code + PKCE and OIDC
+
+**OAuth 2.0** is an **authorization delegation** protocol (*"let App X access my calendar"*); **OpenID Connect (OIDC)** layers **authentication** on top by adding a signed **ID Token** (JWT) asserting who signed in (`sub`, `email`, `auth_time`, `nonce`).
+
+Why **PKCE (Proof Key for Code Exchange, RFC 7636)** is mandatory for SPAs, mobile apps, and even confidential web clients under RFC 9700:
+- Before redirecting the browser to the Authorization Server, the client creates a high-entropy random secret `code_verifier` (`43–128` chars) and hashes it: `code_challenge = BASE64URL(SHA256(code_verifier))`.
+- The front-channel browser redirect includes `code_challenge` and `code_challenge_method=S256` (plus `state` to stop login CSRF).
+- When the user approves, the Authorization Server returns only a short-lived, single-use `code` (bound to `redirect_uri` and `code_challenge`).
+- Even if a rogue mobile app intercepts `code` on the redirect URI, it cannot exchange `code` at `POST /oauth/token` because it does not possess the original `code_verifier`!
+
+### 4. Refresh Token Rotation and Reuse Detection
+
+Long-lived refresh tokens are prime targets for extraction. **Refresh Token Rotation** enforces that every `/oauth/token` refresh call invalidates the old refresh token `RT_1` and issues a brand-new `RT_2` inside the same **token family**.
+
+If an attacker steals `RT_1` and replays it *after* the legitimate user already rotated to `RT_2` (or vice versa), the Authorization Server detects an already-used token inside that family and **immediately revokes the entire token family**—forcing re-authentication and kicking out the attacker!
+
+## Practical Worked Examples
+
+Let's run the exact back-of-the-envelope numbers comparing **stateful Redis sessions** against **stateless bloated JWTs** for `5,000,000` concurrent sessions serving `80,000` API requests/second.
+
+<Calculation title="Stateful Redis Session Footprint vs. Stateless JWT Header Bandwidth Bloat" summary="Redis: 7.1 GB RAM + 4.8 MB/s headers · Bloated JWT: 0 GB RAM + 144 MB/s (373 TB/month!) header bloat">
+Scenario:
+- Concurrent active user sessions (7-day TTL): 5,000,000 sessions
+- Peak sustained API traffic: 80,000 requests/second
+
+--- Option A: Stateful Opaque Session in Redis ---
+1. Redis RAM Footprint:
+   - Key ("sess:" + 64-char SHA-256 hex = 69 B) + Value JSON (userId, tenantId, roles, mfaLevel, timestamps ≈ 260 B)
+   - Redis dict/robj/sds/jemalloc allocation overhead per key-value ≈ 171 B
+   - Total bytes per session ≈ 500 bytes
+   - Primary dataset size = 5,000,000 × 500 B = 2,500,000,000 B ≈ 2.50 GB
+   - With 1 replica (2x HA factor) and 70% max memory fill target (30% RDB CoW / fragmentation headroom):
+     Total cluster RAM = (2.50 GB × 2) ÷ 0.70 ≈ 7.14 GB RAM!
+     (Fits easily on 2 small memory nodes, e.g., two 8 GB nodes, ~$100–150/month.)
+
+2. Wire Header Overhead at 80,000 RPS:
+   - Cookie / Bearer opaque header = "Cookie: sid=" (12 B) + 43 B token + CRLF ≈ 60 bytes
+   - Ingress auth header bandwidth = 60 B × 80,000 req/s = 4,800,000 B/s = 4.8 MB/s (38.4 Mbps)
+   - Same-AZ Redis GET latency ≈ 0.4–0.8 ms at 80k QPS across 3 shards (~26.7k QPS/shard).
+
+--- Option B: Stateless Self-Contained JWT (1,800-Byte Payload) ---
+1. Redis RAM Footprint = 0 GB (ignoring revocation blocklists).
+
+2. Wire Header Overhead at 80,000 RPS:
+   - Embedded roles/permissions/profile + base64url + EdDSA/RS256 sig = 1,800 bytes/request
+   - Ingress auth header bandwidth = 1,800 B × 80,000 req/s = 144,000,000 B/s = 144 MB/s (1.152 Gbps!)
+   - Bandwidth ratio vs. opaque session = 144 MB/s ÷ 4.8 MB/s = 30x higher header overhead!
+   - Monthly traffic just for repeated auth headers (assuming 40k avg RPS over 2.592M sec/mo):
+     1,800 B × 40,000 × 2,592,000 ≈ 186.6 TB/month across ingress + every internal service hop!
+
+--- Option C: Hybrid (Compact 300-Byte 5-min Access JWT + Stateful Refresh Token) ---
+- Access JWT bandwidth at 80k RPS = 300 B × 80,000 = 24 MB/s (6x smaller than bloated JWT, zero Redis lookup on hot reads).
+- Refresh tokens in Redis (5M users × 200 B × 2 ÷ 0.7) ≈ 2.86 GB RAM; only ~140 refresh RPCs/s (5M sessions ÷ 36,000s avg active window).
+</Calculation>
+
+Look how starkly the numbers overturn common intuition: storing `5,000,000` active sessions in Redis costs barely `7 GB` of RAM (`~$120/month`), whereas cramming authorization lists into every stateless JWT burns over `1 Gbps` of sustained bandwidth at `80k RPS` (`186+ TB/month`)!
+
+## Step-by-Step Walkthrough
+
+Trace a complete **OAuth 2.0 Authorization Code + PKCE** login followed by **Refresh Token Rotation**:
+
+1. **PKCE Preparation:** The client app generates a random 32-byte `code_verifier`, computes `code_challenge = base64url(sha256(code_verifier))`, generates a random `state` (stored in local session/cookie to prevent CSRF), and generates `nonce` (for OIDC ID token binding).
+2. **Front-Channel Redirect:** The browser navigates to `GET https://auth.example.com/authorize?response_type=code&client_id=...&redirect_uri=...&scope=openid+profile+offline_access&state=...&nonce=...&code_challenge=...&code_challenge_method=S256`.
+3. **User Authentication & Consent:** The user logs in (via password/WebAuthn + MFA) on the trusted Authorization Server domain, approves scopes, and receives a `302` redirect back to `redirect_uri?code=ac_8812&state=...`.
+4. **State Validation & Back-Channel Token Exchange:** The client verifies `returned_state === expected_state`, then sends a direct `POST /oauth/token` containing `{ grant_type: "authorization_code", code: "ac_8812", redirect_uri, client_id, code_verifier }`.
+5. **PKCE Hash Check & Token Issuance:** The Authorization Server looks up `ac_8812` (marked single-use and deleted atomically), checks `base64url(sha256(code_verifier)) === stored_code_challenge`, and returns:
+   - Compact **Access Token** (short-lived `5–10 min` JWT for APIs).
+   - **ID Token** (signed JWT for the client verifying `nonce` and user profile).
+   - **Refresh Token `RT_1`** (opaque `256-bit` secret stored hashed in Redis/DB under `family_id = fam_42`).
+6. **API Calls & Token Rotation:** API gateways verify the compact Access Token locally using cached JWKS. After 5 minutes, the client calls `POST /oauth/token` with `RT_1`. The Auth Server atomically rotates `RT_1 -> RT_2` (marking `RT_1` consumed). If `RT_1` ever appears again, the server revokes `fam_42` completely!
+
+## Architecture Diagram
+
+The sequence diagram below traces **OAuth 2.0 Authorization Code + PKCE** end to end, including back-channel verification and refresh token rotation with reuse protection.
+
+<ArchitectureDiagram
+  title="OAuth 2.0 Authorization Code + PKCE and Refresh Token Rotation"
+  caption="PKCE cryptographically binds the front-channel authorization code to the back-channel token request, while rotating opaque refresh tokens enables family-wide reuse detection."
+>
+
+```mermaid
+sequenceDiagram
+  participant Client as "Client App (Web / Mobile)"
+  participant Browser as "System Browser / User-Agent"
+  participant AuthS as "Authorization Server (OAuth / OIDC)"
+  participant TokenDB as "Token Store (Redis / DB)"
+  participant API as "Resource API Gateway"
+
+  Client->>Client: "Generate code_verifier, S256 code_challenge, state"
+  Client->>Browser: "Open /authorize with code_challenge & state"
+  Browser->>AuthS: "Authenticate user (Passkey / Password + MFA)"
+  AuthS-->>Browser: "302 Redirect with single-use code & state"
+  Browser-->>Client: "Deliver code & verify matching state"
+  Client->>AuthS: "POST /oauth/token (code + code_verifier)"
+  AuthS->>AuthS: "Verify SHA256(code_verifier) == stored code_challenge"
+  AuthS->>TokenDB: "Store hashed Refresh Token RT_1 (family fam_42)"
+  AuthS-->>Client: "Return compact Access JWT (5m), ID Token, & RT_1"
+  Client->>API: "GET /v1/profile (Authorization: Bearer Access JWT)"
+  API->>API: "Verify JWT signature via cached JWKS (0.08 ms)"
+  API-->>Client: "200 OK"
+  Client->>AuthS: "POST /oauth/token (grant=refresh_token, RT_1)"
+  AuthS->>TokenDB: "Atomic rotate: mark RT_1 used -> issue RT_2"
+  AuthS-->>Client: "Return fresh Access JWT + RT_2"
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities, Scaling, and Failure Behavior
+
+- **Client App / BFF:** Keeps `code_verifier` secret in memory (or encrypted server session for BFFs), validates `state` and OIDC `nonce`, and stores refresh tokens securely (`HttpOnly` cookie on BFF, Keychain/Keystore on native mobile—never plain `localStorage` for high-value apps).
+- **Authorization Server:** Owns user login UI, PKCE verification, key rotation (JWKS), and token issuance. Scales statelessly around `TokenDB`.
+- **Token Store (`Redis / PostgreSQL`):** Holds single-use authorization codes (`60 s` TTL) and hashed refresh token families (`RT_1 -> RT_2` status). Uses atomic compare-and-swap / Lua transactions so two concurrent refresh requests with `RT_1` don't accidentally race into false reuse detection (production systems allow a short `10–30 s` grace window for simultaneous mobile tabs or coalesce refreshes cleanly!).
+- **Resource API Gateway:** Validates compact Access JWTs strictly via in-memory JWKS (`kid`, `iss`, `aud`, `exp`). Never calls `AuthS` per read request!
+- **Failure Behavior:** If `TokenDB` experiences high latency, active users with valid `5-minute` Access JWTs experience zero interruption until refresh time; meanwhile `AuthS` applies connection timeouts and graceful retries with idempotency so transient blips don't prematurely nuke refresh families.
+
+## Engineering Trade-Offs
+
+Compare the four major session and token architectures across memory, bandwidth, revocation speed, and XSS/CSRF exposure.
+
+<TradeOffTable
+  title="Session and Token Architecture Trade-Offs"
+  caption="Opaque sessions excel at instant revocation and tiny headers; compact short-lived JWTs paired with rotating refresh tokens balance stateless gateway reads with strong lifecycle control."
+>
+
+| Pattern | Server State / RAM | Wire Header Size | Instant Revocation | Browser Threat Surface | Best Fit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Opaque Session Cookie (Redis)** | `~500 B/session` in Redis | Very small (`~60 B`) | Instant (`DEL` in Redis) | Protected from XSS via `HttpOnly`; needs CSRF defense (`SameSite` + Origin) | Web apps, BFF-backed SPAs, high-security fintech |
+| **Long-Lived Self-Contained JWT** | `0 B` (unless blocklist added) | Large (`1–3+ KB` with claims) | Broken until `exp` (unless blocklist added) | High XSS theft risk if stored in `localStorage` | Anti-pattern for user sessions; avoid long TTLs |
+| **Compact 5-min JWT + Stateful Refresh Token** | Only refresh tokens (`~200 B/user`) | Small (`~280–350 B`) | Bounded (`<= 5 min` access + instant refresh kill) | Safe in native Keystore/BFF; needs XSS defense if browser-held | Microservices, mobile apps, third-party OAuth clients |
+| **BFF Proxy + Internal Short JWT** | Redis session at BFF (`~500 B`) | `~60 B` externally; internal `300 B` | Instant at BFF edge | Strongest browser posture (`HttpOnly` cookie, tokens stay server-side) | Modern SPAs talking to many internal microservices |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified industry standards — RFC 9700 (OAuth 2.0 Security Best Current Practice):** Explicitly deprecates the Implicit Grant (`response_type=token`) and Resource Owner Password Credentials grant, mandates **PKCE (`S256`)** even for confidential clients, and requires **Refresh Token Rotation** (or sender-constrained tokens like **DPoP / mTLS**) for public SPA/mobile clients.
+- **Verified architecture — Slack, GitHub, and Shopify:** Major API platforms use prefixed opaque tokens (`gho_...`, `xoxb-...`) externally rather than exposing raw self-contained JWTs to third parties, caching token metadata aggressively at edge gateways so leaked GitHub tokens can be revoked globally within seconds.
+- **Verified architecture — Auth0 / Okta BFF Pattern:** Recommends moving OAuth tokens out of browser SPAs into a thin same-origin **Backend-for-Frontend (BFF)** holding an `HttpOnly`, `SameSite=Strict/Lax` cookie so XSS scripts cannot exfiltrate long-lived refresh tokens via `fetch`.
+- **Teaching simplification vs. production reality:** Textbook diagrams often depict a single stateless JWT carrying every role and remaining valid for days, claiming "Redis isn't needed." In production, almost every JWT system adds a Redis blocklist (`revoked_jti` / `user_revoked_before` epoch timestamp) or keeps JWT TTLs to 5 minutes backed by a stateful refresh store.
+
+## Code / Pseudocode Example
+
+Below is TypeScript pseudocode implementing **PKCE verification** and **atomic Refresh Token Rotation with family-wide reuse detection** (plus a small race-grace window for legitimate concurrent tab refreshes):
+
+```ts
+import crypto from "node:crypto";
+
+interface RefreshRecord {
+  tokenHash: string;
+  familyId: string;
+  userId: string;
+  usedAtMs: number | null;
+  revoked: boolean;
+  expiresAtMs: number;
+}
+
+export function createPkceChallenge(verifier: string): string {
+  return crypto.createHash("sha256").update(verifier, "ascii").digest("base64url");
+}
+
+export function verifyPkce(verifier: string, storedChallenge: string): boolean {
+  const computed = Buffer.from(createPkceChallenge(verifier), "utf8");
+  const expected = Buffer.from(storedChallenge, "utf8");
+  return computed.length === expected.length && crypto.timingSafeEqual(computed, expected);
+}
+
+export class RefreshTokenService {
+  constructor(
+    private readonly store: {
+      getByHash(hash: string): Promise<RefreshRecord | null>;
+      markUsedAndSaveNext(oldHash: string, next: RefreshRecord, nowMs: number): Promise<void>;
+      revokeFamily(familyId: string): Promise<void>;
+    },
+  ) {}
+
+  async rotate(rawRefreshToken: string): Promise<{ newRefreshToken: string; userId: string }> {
+    const tokenHash = crypto.createHash("sha256").update(rawRefreshToken).digest("hex");
+    const record = await this.store.getByHash(tokenHash);
+    const now = Date.now();
+
+    if (!record || record.revoked || record.expiresAtMs <= now) {
+      throw new Error("Invalid or expired refresh token");
+    }
+
+    // Reuse detection: if token was already rotated outside a tiny 5s network-retry grace window,
+    // treat as token theft and nuke the entire session family!
+    if (record.usedAtMs !== null) {
+      if (now - record.usedAtMs > 5_000) {
+        await this.store.revokeFamily(record.familyId);
+      }
+      throw new Error("Refresh token reuse detected; session family revoked");
+    }
+
+    const nextRaw = crypto.randomBytes(32).toString("base64url");
+    const nextHash = crypto.createHash("sha256").update(nextRaw).digest("hex");
+
+    await this.store.markUsedAndSaveNext(
+      tokenHash,
+      {
+        tokenHash: nextHash,
+        familyId: record.familyId,
+        userId: record.userId,
+        usedAtMs: null,
+        revoked: false,
+        expiresAtMs: now + 7 * 24 * 3600 * 1000,
+      },
+      now,
+    );
+
+    return { newRefreshToken: nextRaw, userId: record.userId };
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `verifyPkce` uses constant-time `timingSafeEqual` to validate a `code_verifier` against a stored `S256` challenge. `rotate` takes an opaque refresh token, hashes it with SHA-256, checks reuse status, and atomically issues a fresh child token.
+- **Design rationale:** Checking `usedAtMs` enables instant breach detection when either the thief or victim replays a rotated token, while the `5_000 ms` grace threshold prevents false family nukes if two browser tabs simultaneously refresh at expiry (note: even within 5s, it throws rather than issuing duplicate tokens unless returning a cached idempotent response).
+- **Limitations:** `getByHash` + `markUsedAndSaveNext` in separate async steps has a classic check-then-act race condition unless executed inside a single SQL `UPDATE ... WHERE used_at IS NULL RETURNING *` transaction or Redis Lua script! Production code must make the mark-used check strictly atomic.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Accepting Unpinned JWT Algorithms ('alg: none' or RS256-to-HS256 Confusion)">
+Never read the JWT header's `"alg"` field blindly to pick verification logic. Attackers historically sent `"alg": "none"` (unsigned tokens) or `"alg": "HS256"` signed using the server's public RSA key as the HMAC secret. Always hardcode/allow-list the expected verification algorithm (`EdDSA` or `RS256`) and validate `iss`, `aud`, and `exp`.
+</Warning>
+
+- **Sending OIDC ID Tokens as API Bearer Tokens:** ID Tokens are minted for the *client app* (`aud = client_id`); Resource APIs must validate Access Tokens (`aud = api://orders`, scoped via `scope`).
+- **Storing Sensitive Secrets in `localStorage`:** Any third-party analytics script or XSS bug can read `localStorage.getItem("token")` effortlessly. Prefer `HttpOnly`, `Secure`, `SameSite` cookies via a BFF for browser sessions.
+- **Putting PII Inside Unencrypted JWT Payloads:** Standard JWS JWTs are **signed, not encrypted**—anyone holding the token (proxies, logs, browser extensions) can Base64-decode the payload instantly.
+
+## Failure Scenarios
+
+1. **JWKS Key Rotation Outage:** Auth Server publishes a new signing key (`kid="k2"`) and immediately signs tokens with `k2`, while gateways cache the old JWKS (`k1`) for 10 minutes without on-demand refresh—rejecting all new logins with `401 Unauthorized`. **Mitigation:** Publish `k2` in JWKS *hours before* signing with it (staggered dual-publish), and trigger singleflight JWKS refresh when encountering an unknown `kid`.
+2. **Concurrent Refresh Tab Race:** A SPA opens 3 browser tabs that all hit `401` simultaneously and fire 3 parallel `/oauth/token` refresh calls with `RT_1`, falsely triggering reuse detection and logging the user out. **Mitigation:** Coordinate refreshes across tabs via `BroadcastChannel` / `navigator.locks` in browsers, and use atomic single-winner rotation with a bounded idempotency window server-side.
+3. **Redis Session Cluster Memory Eviction:** Developers share the session Redis instance with an unpartitioned product cache using `allkeys-lru`, silently evicting active user sessions whenever catalog caching spikes! **Mitigation:** Always isolate auth/session state onto a dedicated Redis instance configured with `noeviction` and persistence (`AOF`/replicas).
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Your platform serves 100,000 API requests/second. Comparing a 50-byte opaque session cookie against a 2,000-byte self-contained JWT with embedded permission claims, how much additional uplink auth-header bandwidth does the bloated JWT consume per second?"
+  options={[
+    "195 KB/s (~1.56 Mbps)",
+    "19.5 MB/s (~156 Mbps)",
+    "195 MB/s (~1.56 Gbps)",
+    "2.0 GB/s (~16 Gbps)",
+  ]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: C — 195 MB/s (~1.56 Gbps).</strong></p>
+    <p>The per-request header difference is <code>2,000 - 50 = 1,950 bytes</code>. Multiplied by <code>100,000 requests/second</code>, that equals <code>195,000,000 bytes/second = 195 MB/s</code> (or <code>195 × 8 = 1,560 Mbps = 1.56 Gbps</code>) of repetitive auth-header payload across edge load balancers and gateways.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why does OAuth 2.0 Authorization Code flow still need PKCE even for confidential backend web applications, and what specific attack does the 'state' parameter prevent separately from PKCE?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>PKCE</strong> prevents <strong>Authorization Code Interception and Injection</strong>: even if an attacker intercepts the one-time <code>code</code> from the browser redirect URI (via mobile custom scheme hijacking, browser extension, or proxy logs), they cannot exchange it at <code>/oauth/token</code> without the original high-entropy <code>code_verifier</code> kept locally by the initiating client.</p>
+    <p><strong><code>state</code></strong> prevents <strong>Login CSRF (Cross-Site Request Forgery)</strong>: without binding the browser session to a random <code>state</code> token, an attacker can initiate OAuth with their own account, trap the callback URL containing their <code>code</code>, and trick a victim's browser into visiting that callback URL—silently logging the victim into the attacker's account to capture victim activity.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your company uses 1-hour stateless Access JWTs across 15 microservices. Security discovers an attacker stole a user's valid JWT and wants an immediate kill switch when an account is locked or a user clicks 'Sign Out Everywhere', without adding a central Redis lookup for every normal request. How do you design this?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Combine three adjustments rather than abandoning local verification:</p>
+    <p>1. <strong>Shorten Access JWT TTL</strong> from 60 minutes down to <code>3–5 minutes</code> paired with rotating opaque Refresh Tokens, shrinking natural exposure dramatically.</p>
+    <p>2. <strong>Push-based compact revocation stream:</strong> Maintain a tiny in-memory revocation map (<code>userId -&gt; revokedBeforeTimestamp</code>) inside every API Gateway pod, populated via Kafka/Redis Pub/Sub whenever a password reset, ban, or global logout occurs.</p>
+    <p>3. <strong>Reject stale <code>iat</code> claims:</strong> On every local JWT check (<code>0.08 ms</code> in RAM), compare <code>token.iat &lt; localRevokedBefore.get(token.sub)</code>. Because only banned/logged-out users enter the map (and entries expire automatically after the 5-minute JWT lifetime!), gateway memory stays tiny while revocation takes effect globally in under 1 second.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A mobile developer stores a 30-day Refresh Token inside an unencrypted JWT alongside user permissions, while sending the OIDC ID Token in 'Authorization: Bearer' to the Orders API. Identify all three architectural flaws and state the correct fix for each."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Flaw 1:</strong> Using a JWT for a 30-day Refresh Token prevents instant revocation unless tracked server-side anyway. <strong>Fix:</strong> Issue an opaque high-entropy Refresh Token stored hashed in Redis/DB with rotation and reuse detection.</p>
+    <p><strong>Flaw 2:</strong> Storing long-lived credentials unencrypted in mobile storage exposes them on rooted devices or backups. <strong>Fix:</strong> Store the opaque Refresh Token inside iOS Keychain / Android EncryptedSharedPreferences (hardware Keystore).</p>
+    <p><strong>Flaw 3:</strong> Sending an OIDC ID Token to the Orders API violates audience/purpose boundaries (ID Tokens authenticate the client; Access Tokens authorize resource servers). <strong>Fix:</strong> Send the scoped OAuth <strong>Access Token</strong> (<code>aud: api://orders</code>) to Orders API and keep the ID Token strictly inside the mobile client.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Stateful Redis sessions cost surprisingly little RAM (`~7 GB` for `5M` sessions) and provide instant revocation with tiny `~60 B` headers, whereas bloated `1.8 KB` JWTs can burn `1+ Gbps` in pure repeated header traffic at `80k RPS`.
+- Keep Access JWTs **compact and short-lived (`5 min`)** or terminate opaque cookies at a **BFF**, backed by rotating **opaque Refresh Tokens** with family-wide reuse detection.
+- Always use **OAuth 2.0 Authorization Code + PKCE (`S256`)** with strict `state` and OIDC `nonce` checks; never deploy Implicit Grant in modern applications.
+- Never share Redis session instances with evictable product caches (`allkeys-lru`), and always pin expected JWT verification algorithms (`EdDSA`/`RS256`) rather than trusting token headers.
+</KeyTakeaways>

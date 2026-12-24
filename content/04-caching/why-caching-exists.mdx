@@ -1,0 +1,363 @@
+---
+title: "Why Caching Exists"
+description: "Understand the physical memory hierarchy, temporal and spatial locality, working-set math, and how cache hit ratio governs effective latency and origin load."
+module: "04-caching"
+order: 1
+difficulty: "beginner"
+readingTime: 14
+prerequisites: ["latency-vs-throughput", "capacity-estimation", "read-and-write-optimization"]
+tags: ["caching", "memory-hierarchy", "hit-ratio", "working-set", "latency", "locality"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why physical storage hierarchies create a 10x to 100,000x latency gap between DRAM and disk-backed databases.
+- Apply **temporal locality**, **spatial locality**, and **Zipfian skew** to explain why small caches eliminate most backend reads.
+- Calculate **effective read latency** and **origin load reduction** as functions of cache hit ratio.
+- Size a cache's **working-set memory footprint**, accounting for keys, serialized values, engine metadata, and allocator headroom.
+- Distinguish workloads where caching delivers massive leverage from workloads where caching adds cost and staleness without benefit.
+
+## Introduction
+
+A cache is a high-speed, capacity-constrained storage layer placed closer to the consumer than the authoritative system of record. Every layer of computing relies on caching—CPU L1/L2 caches in silicon, operating system page caches in RAM, browser caches on laptops, edge CDNs across cities, and distributed Redis or Memcached clusters sitting in front of relational databases.
+
+In distributed system design, caching exists to solve two tightly coupled physical bottlenecks simultaneously:
+
+1. **Latency reduction:** Serving hot data from memory rather than recomputing queries or traversing disk-backed B-trees drops read latency from tens of milliseconds to sub-millisecond or low-millisecond ranges.
+2. **Load shedding (amplification relief):** Every request satisfied by the cache never touches the authoritative database, freeing scarce CPU cycles, lock bandwidth, and disk IOPS for writes and complex queries.
+
+Those gains are never free. Introducing a cache trades **extra RAM cost**, **operational complexity**, and **potential staleness** for raw read speed and throughput.
+
+## The Problem Before the Solution
+
+Imagine running an e-commerce catalog service backed by PostgreSQL on high-performance NVMe SSDs. Your catalog holds 100 million product records, and steady evening traffic reaches **50,000 product read queries per second (QPS)**.
+
+Even with cleanly indexed tables and generous database buffer pools, every database read still incurs:
+
+- TCP round-trip and connection pool acquisition (`~0.5–1.5 ms`),
+- SQL parsing, query planning, and MVCC visibility snapshot checks (`~1–3 ms`),
+- Index traversal, join assembly, JSON serialization, and occasional NVMe SSD page fetches (`~4–12 ms`).
+
+At an average query latency of `12 ms` and peak concurrency, a single primary PostgreSQL instance saturates CPU and connection slots around `8,000–10,000 QPS`. To handle `50,000 QPS` directly on the database tier, you might provision 6 to 8 large read replicas—paying tens of thousands of dollars per month in database compute and storage licenses.
+
+Worse, real traffic is never uniform. When a flash sale drops or a celebrity shares one product link, **30,000 QPS may hammer the exact same 500 SKUs**. Re-executing the identical SQL join and JSON serialization 30,000 times per second across read replicas wastes massive CPU doing redundant work for unchanging bytes.
+
+## First-Principles Explanation
+
+Caching works because of two foundational truths: **hardware physics** and **human access skew**.
+
+### 1. The Memory Hierarchy and Order-of-Magnitude Gaps
+
+Fast memory is expensive per gigabyte; cheap, durable storage is orders of magnitude slower. Every caching tier bridges a step in this hierarchy:
+
+| Storage / Network Tier | Typical Latency | Relative Scale (vs DRAM) | Primary Role |
+| :--- | :--- | :--- | :--- |
+| **CPU L1 / L2 Cache** | ~1–4 ns | ~25x–100x faster | Tight compute loops inside a single core |
+| **Local Process DRAM** | ~100 ns | 1x baseline | In-process L1 app cache, OS page cache |
+| **NVMe SSD Random Read** | ~100–250 us | ~1,000x–2,500x slower | Local persistent storage pages |
+| **Same-AZ Redis / Memcached (TCP)** | ~0.5–1.2 ms | ~5,000x–12,000x slower | Shared distributed cache cluster |
+| **Indexed Relational DB Query** | ~5–20 ms | ~50,000x–200,000x slower | Transactional storage, joins, durable writes |
+| **Cross-Region WAN Round-Trip** | ~60–150 ms | ~600,000x–1,500,000x slower | Distant origin fetches without edge CDN |
+
+Notice the jump between **Same-AZ Distributed Cache (~0.8 ms)** and **Indexed Relational DB Query (~12 ms)**: roughly **15x faster** per request, and frequently **50x–100x faster** when the database query requires multi-table joins, sorting, or cold disk I/O.
+
+### 2. Temporal and Spatial Locality (Zipfian Working Sets)
+
+If every incoming request targeted a completely random, never-repeated ID, caching would achieve near `0%` hit ratio and strictly *increase* latency (by adding a useless cache check before querying the DB).
+
+Fortunately, real-world traffic exhibits strong **locality of reference**:
+
+- **Temporal locality:** Items accessed recently are highly likely to be accessed again soon (trending posts, active user sessions, popular catalog SKUs).
+- **Spatial locality:** Data adjacent to or associated with a fetched record is likely needed together. Caching a pre-assembled product DTO (price, title, seller rating, stock badge) eliminates 4 separate normalized table lookups.
+
+Empirical web traffic often follows a **Zipfian (power-law) distribution**, where a tiny **working set**—frequently just `1% to 15%` of total stored keys—serves `80% to 99%` of all read requests.
+
+### 3. The Two Governing Cache Equations
+
+To reason quantitatively about any caching proposal, track two formulas:
+
+1. **Effective Read Latency (Average Memory Access Time model):**
+   `L_effective = H × L_hit + (1 - H) × (L_miss_check + L_origin + L_fill)`
+   where `H` is the **hit ratio** (`0 <= H <= 1`), `L_hit` is cache hit RTT, `L_miss_check` is the wasted cache lookup on a miss, `L_origin` is database query time, and `L_fill` is the cost to populate the cache (often overlapped asynchronously or synchronous).
+2. **Origin Load Reduction (Miss Traffic):**
+   `QPS_origin = QPS_total × (1 - H)`
+   Crucially, **miss ratio (`1 - H`) governs backend survival**. Increasing hit ratio from `90%` to `99%` looks like a modest 9-point bump on a dashboard, yet it cuts miss ratio from `10%` down to `1%`—a **10x reduction in database load**!
+
+<Callout type="info" title="Caching Saves Compute as Well as Disk I/O">
+Even if your entire PostgreSQL database fits inside PostgreSQL's own RAM buffer pool, an external Redis cache still provides enormous leverage. PostgreSQL spends CPU parsing SQL, acquiring lightweight locks, scanning tuples, running aggregates, and formatting rows. Caching the final serialized API response skips all of that computation.
+</Callout>
+
+## Practical Worked Examples
+
+Let's quantify both **effective latency / backend relief** and **working-set RAM sizing** for our 100-million-SKU e-commerce catalog handling `50,000 read QPS`.
+
+<Calculation title="Hit Ratio, Effective Latency, and Origin QPS" summary="99% hit rate cuts DB load by 100x">
+
+**Inputs:** Total Read Traffic = `50,000 QPS` · Cache Hit RTT (`L_hit`) = `0.8 ms` · Miss Path (`L_miss_check + L_origin + L_fill`) = `0.8 + 12.0 + 0.8 = 13.6 ms`
+
+- **Case A — 80% Hit Ratio (`H = 0.80`):**
+  - `Effective Latency = (0.80 × 0.8) + (0.20 × 13.6) = 0.64 + 2.72 = 3.36 ms`
+  - `Origin DB Load = 50,000 × (1 - 0.80) = 10,000 QPS`
+- **Case B — 95% Hit Ratio (`H = 0.95`):**
+  - `Effective Latency = (0.95 × 0.8) + (0.05 × 13.6) = 0.76 + 0.68 = 1.44 ms`
+  - `Origin DB Load = 50,000 × (1 - 0.95) = 2,500 QPS`
+- **Case C — 99% Hit Ratio (`H = 0.99`):**
+  - `Effective Latency = (0.99 × 0.8) + (0.01 × 13.6) = 0.792 + 0.136 = 0.928 ms`
+  - `Origin DB Load = 50,000 × (1 - 0.99) = 500 QPS`
+
+</Calculation>
+
+Look carefully at the jump from **Case B (95%)** to **Case C (99%)**: average latency drops by only `0.51 ms`, yet database load drops **5x** (from `2,500 QPS` down to `500 QPS`). A single modest PostgreSQL primary easily absorbs `500 QPS`, removing the need for six expensive read replicas.
+
+Now let's calculate how much RAM we need to hold the hot working set—without caching all 100 million cold items.
+
+<Calculation title="Working-Set Memory Sizing with Overhead" summary="20.25 GB usable RAM (~24-32 GB provisioned)">
+
+- Total Catalog Size = `100,000,000 SKUs × 1,500 bytes/SKU = 150 GB` (no need to cache cold tail!)
+- Hot Working Set (top 10% SKUs driving 99% of reads) = `10,000,000 SKUs`
+- Raw Serialized Value Data = `10,000,000 × 1,500 bytes = 15.0 GB`
+- Key + Engine Metadata (~120 bytes/entry) = `10,000,000 × 120 bytes = 1.2 GB`
+- Subtotal Raw + Metadata = `16.2 GB`
+- Allocator Fragmentation & Safety Headroom (+25%) = `16.2 GB × 1.25 = 20.25 GB` usable RAM
+- **Provisioning Decision:** Two `16 GB` primary cache shards (`32 GB` total primary RAM) plus replicas for high availability.
+
+</Calculation>
+
+<WorkedExample title="Beware Average Latency vs Tail Latency (p99)">
+Suppose your cache achieves a **95% hit ratio**. What is your `p99` (99th-percentile) read latency? Because `5%` of requests miss the cache and execute the `13.6 ms` miss path, the worst `5%` of all requests (including `p95`, `p99`, and `p99.9`) still pay the full database latency! Only when the hit ratio exceeds **99%** does `p99` shift onto the fast memory path—and even then, `p99.9` still reflects origin latency unless cold misses are minimized.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Trace how a single client request travels through a layered caching architecture from user browser down to persistent disk:
+
+1. **Edge / CDN Layer:** Static product images and cacheable public API responses terminate at a nearby Edge Point of Presence (`10–25 ms` over internet). Personalized or real-time stock checks bypass the edge and reach your origin API load balancer.
+2. **In-Process L1 Cache (Optional Hot Guard):** Inside each API server's heap sits a tiny, short-lived in-process cache (e.g., 10,000 ultra-hot keys with a `2-second` TTL). A hit here returns in **microseconds**, protecting even Redis from extreme single-key skew.
+3. **Distributed L2 Cache (Redis / Memcached):** On an L1 miss, the API queries the shared same-AZ cache cluster over persistent TCP connections (`~0.8 ms`). All API servers share this pool, keeping hit ratios high even across stateless auto-scaling fleets.
+4. **Origin Database Buffer Pool:** On an L2 miss, the query hits PostgreSQL. If the required B-tree pages sit in PostgreSQL's shared buffers (`~2–5 ms` query), disk I/O is avoided; otherwise, PostgreSQL reads pages from NVMe SSD (`~10–20 ms`).
+5. **Cache Population:** The API serializes the assembled product payload and writes it back into L2 (and optionally L1) with a bounded TTL so the next `99` requests hit memory.
+
+## Architecture Diagram
+
+The diagram below illustrates the multi-tier caching pyramid and shows how hit amplification filters traffic before it reaches persistent storage.
+
+<ArchitectureDiagram
+  title="Multi-Tier Caching Hierarchy and Read Amplification Filtering"
+  caption="Each tier trades smaller capacity and shorter staleness tolerance for orders-of-magnitude lower latency, shielding the database from 99% of raw request volume."
+>
+```mermaid
+flowchart LR
+  Client["Client Browser or App (100% Traffic)"] --> CDN["CDN Edge Cache (~15 ms RTT)"]
+  CDN -->|Dynamic or Miss| LB["API Load Balancer"]
+  LB --> API["API Server Fleet"]
+  API --> L1["L1 In-Process Cache (~100 ns - 10 us)"]
+  L1 -->|L1 Miss| L2["L2 Distributed Cache Cluster (~0.8 ms)"]
+  L2 -->|L2 Miss (~1% Traffic)| DBBuf["DB Shared Buffer Pool (~3 ms)"]
+  DBBuf -->|Page Miss| Disk["NVMe SSD Storage (~12-20 ms)"]
+```
+</ArchitectureDiagram>
+
+### Architectural Breakdown
+
+- **Component Responsibilities:** The CDN absorbs global static/public traffic; API nodes execute authentication and business rules; L1 captures ultra-hot local repeats; L2 provides a consistent shared cache across all API nodes; the DB buffer pool shields SSDs during cache misses and writes.
+- **Data Flow & Communication:** Clients use HTTPS to the CDN/LB; API nodes communicate with L2 over multiplexed or pooled TCP connections inside the same availability zone; database queries travel over TLS/TCP connection pools (`PgBouncer` or native pool).
+- **Scaling Behavior:** L1 scales automatically with every horizontal API node (but duplicates memory across nodes). L2 scales independently via consistent hashing or hash-slot sharding as the working set grows.
+- **Failure Behavior:** If L1 is flushed on an API deploy, L2 absorbs the traffic effortlessly. If L2 suffers a node loss, the affected fraction of traffic (`1/N` shards without replicas) falls through to the database buffer pool—making origin headroom and miss-storm protection essential.
+
+## Engineering Trade-Offs
+
+Different caching layers serve fundamentally different latency, capacity, and consistency profiles.
+
+<TradeOffTable
+  title="Comparison of Caching Layers Across the Stack"
+  caption="Choose the tier closest to the caller that satisfies your freshness and sharing constraints."
+>
+
+| Caching Tier | Typical Hit Latency | Capacity & Cost | Consistency & Invalidation | Best Workload Fit |
+| :--- | :--- | :--- | :--- | :--- |
+| **Browser / Mobile Client** | `0 ms` (local) | Tiny, free to server | Hardest to invalidate (`Cache-Control`, versioned URLs) | Immutable assets, user preferences, offline views |
+| **CDN Edge Cache** | `10–30 ms` | Vast global storage | Seconds-to-minutes TTL or API purge propagation | Static assets, public catalog pages, media chunks |
+| **Local L1 (In-Process Heap)** | `under 0.05 ms` | Small (hundreds of MB per node) | Weak across fleet (each node drifts independently) | Ultra-hot config flags, hot-key shielding (`1–5 s` TTL) |
+| **Distributed L2 (Redis / Memcached)** | `0.5–1.5 ms` | Tens of GB to multi-TB | Centralized invalidation (`DEL`), shared across all nodes | User profiles, sessions, pre-joined DTOs, counters |
+| **DB Buffer Pool / OS Page Cache** | `2–8 ms` (query path) | Bound to DB instance RAM | Strictly consistent with DB transactions (ACID) | Raw table/index pages; does not skip query parsing |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified production scale — Meta's Memcache paper (Nishtala et al., NSDI 2013):** Meta documented serving billions of requests per second using distributed Memcache clusters shielding sharded MySQL instances. Their architecture explicitly separated regional cache pools and accepted sub-millisecond cache checks so MySQL handled only a tiny fraction of read misses and authoritative writes.
+- **Verified production efficiency — Stack Overflow:** Stack Overflow served hundreds of millions of monthly page views for years on a remarkably small SQL Server cluster by combining **L1 in-process IIS memory caching** with **L2 distributed Redis caching**—proving that avoiding repetitive serialization and query parsing eliminates the need for massive database fleets.
+- **Teaching simplification note:** Real production caches do not automatically yield a static 99% hit ratio. Hit ratio drifts dynamically based on time of day, crawler traffic, eviction policy, and TTL durations, and must be continuously monitored via cache hit/miss telemetry.
+
+## Code / Pseudocode Example
+
+Below is a TypeScript service demonstrating a **two-tier L1 (in-process) + L2 (distributed) read path** with hit/miss metrics tracking, plus explicit TTL boundaries for both tiers.
+
+```ts
+interface CacheEntry<T> {
+  value: T;
+  expiresAtMs: number;
+}
+
+interface DistributedCache {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string, ttlSeconds: number): Promise<void>;
+}
+
+interface ProductDto {
+  sku: string;
+  title: string;
+  priceCents: number;
+}
+
+export class ProductReadService {
+  private readonly l1 = new Map<string, CacheEntry<ProductDto>>();
+  private readonly maxL1Entries = 10_000;
+
+  constructor(
+    private readonly l2: DistributedCache,
+    private readonly dbFetchProduct: (sku: string) => Promise<ProductDto | null>,
+    private readonly metrics: { increment(name: string): void },
+  ) {}
+
+  async getProduct(sku: string, nowMs = Date.now()): Promise<ProductDto | null> {
+    const key = `product:v1:${sku}`;
+
+    // 1. Check L1 in-process cache (short TTL shields L2 from hot-key bursts)
+    const l1Hit = this.l1.get(key);
+    if (l1Hit && l1Hit.expiresAtMs > nowMs) {
+      this.metrics.increment("cache.l1.hit");
+      return l1Hit.value;
+    }
+
+    // 2. Check L2 distributed cache
+    const l2Raw = await this.l2.get(key);
+    if (l2Raw !== null) {
+      this.metrics.increment("cache.l2.hit");
+      const parsed = JSON.parse(l2Raw) as ProductDto;
+      this.putL1(key, parsed, nowMs + 2_000); // 2-second L1 bound
+      return parsed;
+    }
+
+    // 3. Cache miss -> query authoritative database
+    this.metrics.increment("cache.miss");
+    const product = await this.dbFetchProduct(sku);
+    if (!product) {
+      return null;
+    }
+
+    // Populate L2 (5-minute TTL) and L1 (2-second TTL)
+    await this.l2.set(key, JSON.stringify(product), 300);
+    this.putL1(key, product, nowMs + 2_000);
+    return product;
+  }
+
+  private putL1(key: string, value: ProductDto, expiresAtMs: number): void {
+    if (this.l1.size >= this.maxL1Entries && !this.l1.has(key)) {
+      const oldestKey = this.l1.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.l1.delete(oldestKey);
+      }
+    }
+    this.l1.set(key, { value, expiresAtMs });
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `getProduct(sku)` accepts a SKU identifier and returns a `ProductDto` or `null`, returning in microseconds on L1 hits, under a millisecond on L2 hits, and falling back to PostgreSQL on misses.
+- **Why structured this way:** Bounding L1 entries (`10,000`) prevents API process OOM crashes, while keeping L1 TTL short (`2 seconds`) bounds cross-node inconsistency when prices change. Versioned key prefixes (`product:v1:...`) make schema rollouts safe.
+- **Limitations:** First, `l1` eviction here uses insertion-order FIFO rather than true LRU/TinyLFU. Second, concurrent misses for the same cold SKU all query `dbFetchProduct` simultaneously (stampede risk, addressed later in this module). Third, missing SKUs (`null`) are not cached, leaving the DB exposed if bots probe non-existent SKUs.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Caching Cannot Fix a Write-Heavy or Un-Indexed Architecture">
+If 60% of traffic is mutations or unique unrepeated queries (for example, arbitrary multi-filter search permutations or streaming telemetry ingestion), adding a read cache adds an extra network hop and invalidation bugs while achieving a dismal hit ratio. Fix indexing, partitioning, or write batching first.
+</Warning>
+
+- **Confusing dataset size with working-set size:** Engineers routinely overestimate cache hardware by sizing RAM for 100% of historical rows instead of the hot active subset (`5%–15%`) that captures 95%+ of reads.
+- **Ignoring `p99` miss latency:** A 95% hit rate makes *average* latency look stellar while the slowest 5% of users—including `p99`—still endure full database query latency.
+- **Underestimating serialization and overhead:** A 500-byte logical row frequently expands to 1,200+ bytes in memory once wrapped in JSON, Redis object headers, key strings, and allocator alignment padding.
+- **Skipping hit/miss instrumentation:** Deploying a cache without emitting `cache.hit` and `cache.miss` metrics per key prefix leaves you blind to silent hit-ratio collapses until the database falls over.
+
+## Failure Scenarios
+
+1. **Cold-Cache Startup Collapse:** Restarting or deploying an empty cache cluster drops hit ratio from 99% to 0% instantaneously. In our earlier `50,000 QPS` example, origin DB load leaps from `500 QPS` to `50,000 QPS`—a **100x surge** that immediately exhausts database connection pools and triggers cascading timeouts. Mitigation: gradual traffic shifting, pre-warming top keys, and single-flight miss coalescing.
+2. **Working-Set Overflow (Cache Thrashing):** If active hot traffic shifts to `15M` keys (`~24 GB`) while the cache is capped at `12 GB`, newly loaded keys immediately evict keys that will be requested seconds later. Hit ratio plunges, causing continuous cache churn and DB CPU spikes.
+3. **Crawler / Bot Cache Pollution:** An unthrottled scraper systematically requests millions of archived, long-tail records once each. If eviction blindly trusts recency, those one-time reads evict the active working set and degrade latency for real users.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="A read-heavy service handles 40,000 QPS. Moving from a 90% cache hit ratio to a 98% cache hit ratio reduces database read QPS by what factor?"
+  options={[
+    "About 1.09x (an 8.9% reduction)",
+    "2x (cuts database QPS in half)",
+    "5x (from 4,000 QPS down to 800 QPS)",
+    "10x (from 4,000 QPS down to 400 QPS)",
+  ]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: C — 5x (from 4,000 QPS down to 800 QPS).</strong></p>
+    <p>Database load depends on the <strong>miss ratio</strong> (<code>1 - hit_ratio</code>). At 90% hit ratio, the miss ratio is 10%, sending <code>40,000 × 0.10 = 4,000 QPS</code> to the database. At 98% hit ratio, the miss ratio drops to 2%, sending <code>40,000 × 0.02 = 800 QPS</code>. Dividing <code>4,000 ÷ 800</code> gives a <strong>5x reduction</strong> in database read load.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Your dashboard shows an average API response time of 1.5 ms and a 94% cache hit ratio, yet customers still complain about occasional 25 ms p99 latency. Why does p99 remain high despite a 94% hit ratio?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The <code>p99</code> metric measures the 99th percentile—meaning 1% of requests are slower than that threshold. With a <strong>94% hit ratio</strong>, fully <strong>6% of all requests miss the cache</strong> and execute the slow origin database path (plus cache-check and cache-fill network hops).</p>
+    <p>Because 6% exceeds 1%, both <code>p95</code> and <code>p99</code> sit squarely inside the cache-miss population (~25 ms). To bring <code>p99</code> down to memory speed, your hit ratio must exceed <strong>99%</strong> (so under 1% of requests miss).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Estimate the provisioned cache RAM needed for a user-profile working set of 25 million active users if each serialized profile averages 900 bytes, keys plus metadata consume 110 bytes per entry, and you add 25% overhead for allocator fragmentation and headroom."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Step-by-step sizing math:</strong></p>
+    <ul>
+      <li>Per-entry footprint = <code>900 bytes + 110 bytes = 1,010 bytes</code>.</li>
+      <li>Raw working-set memory = <code>25,000,000 × 1,010 bytes = 25,250,000,000 bytes ≈ 25.25 GB</code> (<code>~23.52 GiB</code>).</li>
+      <li>Adding 25% fragmentation and safety headroom = <code>25.25 GB × 1.25 = 31.56 GB</code> (<code>~29.40 GiB</code>).</li>
+    </ul>
+    <p>You should provision at least <strong>32 GB of usable primary cache RAM</strong> (for example, two 16 GB or 24 GB shards, plus replicas if high availability is required).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="An internal search analytics API receives 5,000 QPS of free-text queries with arbitrary date ranges, user filters, and sort orders. A colleague proposes adding Redis in front of Elasticsearch to cut query costs by 80%. How do you evaluate this proposal?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Check whether the workload exhibits <strong>temporal locality</strong> before provisioning Redis. Free-text search with combinatorial filters (date ranges + facets + pagination offsets) often has massive key cardinality and very low repeat frequency.</p>
+    <p>If unique queries exceed working-set reuse—yielding, say, a 10% hit rate—Redis adds serialization overhead, extra network latency, and cache memory cost while sparing Elasticsearch only 10% of queries. Instead, inspect query logs for top repeated queries (Zipf head): if 1,000 popular un-filtered queries drive 50% of traffic, normalize and cache only canonical top queries—or optimize Elasticsearch indexes, filters, and shard routing directly.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- Caching bridges orders-of-magnitude latency gaps between RAM (`sub-millisecond`) and disk-backed SQL queries (`tens of milliseconds`), while skipping redundant query parsing and serialization.
+- Zipfian access skew enables small caches holding `5%–15%` of total records to absorb `85%–99%` of read volume.
+- Origin database load scales with the **miss ratio (`1 - H`)**: improving hit ratio from `90%` to `99%` cuts database read traffic by **10x**.
+- Always size caches for **working set + key/metadata overhead + 20%–30% allocator headroom**, and design for cold-cache fallback before a miss storm hits.
+</KeyTakeaways>

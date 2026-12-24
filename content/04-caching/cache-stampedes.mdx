@@ -1,0 +1,468 @@
+---
+title: "Cache Stampedes and Thundering Herds"
+description: "Prevent nonlinear database collapse on cache expiration using in-process singleflight coalescing, distributed mutex leases, stale-while-revalidate soft TTLs, XFetch probabilistic early expiration, and negative caching."
+module: "04-caching"
+order: 9
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["cache-aside", "ttl", "cache-invalidation"]
+tags: ["caching", "cache-stampede", "thundering-herd", "singleflight", "probabilistic-expiration"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why a single popular cache miss triggers **nonlinear, metastable database collapse** via Little's Law and queueing feedback.
+- Distinguish **cache stampedes (dogpiling)**, **thundering herds**, and **cache penetration (non-existent key floods)**.
+- Apply **request coalescing (`singleflight`)**, **distributed lease locks**, **stale-while-revalidate soft TTLs**, and **XFetch probabilistic early expiration** appropriately.
+- Quantify DB QPS amplification before and after stampede mitigation, and tune XFetch parameters mathematically.
+
+## Introduction
+
+A cache running at a 99% hit ratio feels invulnerable—until one critical key expires under heavy traffic. When a homepage configuration, flash-sale catalog page, or trending feed key disappears from Redis for just fifty milliseconds, thousands of simultaneous user requests experience a cache miss at the exact same instant and hammer the underlying database with identical expensive queries.
+
+This failure mode—known as a **cache stampede** (or **dogpile effect**)—is one of the most frequent causes of total production outages in read-heavy architectures. Ironically, the better your cache normally performs, the more fragile your database becomes if you ever let raw concurrent misses pass through unfiltered.
+
+## The Problem Before the Solution
+
+Imagine a video streaming homepage serving `12,000 requests/second` for `trending:global`. Normally, Redis responds in `0.7 ms`, using under 1% CPU on your primary PostgreSQL server (whose connection pool cap is `max_connections = 200`). The underlying SQL query joins five tables and takes `40 ms` when uncontended.
+
+At `14:00:00.000`, `trending:global`'s 5-minute TTL expires:
+
+1. **Millisecond 0–40:** Before the very first miss finishes its `40 ms` SQL query and writes back to Redis, `12,000 × 0.040 = 480` concurrent API requests also miss Redis and fire the exact same 5-table SQL join.
+2. **Millisecond 40–200:** PostgreSQL has only `200` connections and `32` CPU cores. The `480` identical queries saturate disk/CPU and block waiting for pool slots, pushing query execution time from `40 ms` up to `500 ms`.
+3. **Millisecond 200–1000:** Because the cache is still empty while queries stall at `500 ms`, another `12,000 × 0.500 = 6,000` requests arrive, miss Redis, and pile onto connection wait queues!
+4. **Metastable collapse:** Every API pod runs out of HTTP worker threads waiting on PostgreSQL timeouts (`504 Gateway Timeout`). Even if traffic drops slightly, client retries and already-queued slow queries keep PostgreSQL pinned at 100% CPU—so the cache key *never* finishes repopulating until operators manually shed traffic.
+
+Notice how one expired key turned a healthy `12,000 QPS` service into a self-reinforcing outage in under one second.
+
+## First-Principles Explanation
+
+### Stampedes vs. Thundering Herds vs. Cache Penetration
+
+Precise terminology helps match the right defense to the failure mode:
+
+- **Cache Stampede (Dogpile Effect):** Multiple concurrent readers miss the *same* expired or cold key simultaneously and trigger redundant parallel recomputations against the origin database.
+- **Thundering Herd:** A broader systems pattern where many waiting workers, clients, or retries wake up simultaneously on a shared event (e.g., all mobile clients reconnecting right after an outage, all pods refreshing at `00:00`, or 500 goroutines waking when a mutex releases).
+- **Cache Penetration (Non-Existent Key Flood):** Requests target keys that exist in *neither* the cache *nor* the database (e.g., `/users/999999999` or bot enumeration). Because DB returns `NULL` and naive Cache-Aside skips caching `NULL`, every repeated request hits the database indefinitely!
+
+### Why Amplification Is Nonlinear
+
+In steady state, if query duration is `W` and arrival rate is `λ`, **Little's Law** tells us average concurrent DB queries equals:
+
+`Concurrency = λ × W`
+
+Under a stampede, rising concurrency causes lock/CPU/I/O contention, which increases `W` (`40 ms -> 500 ms`). Higher `W` immediately multiplies `λ × W`, feeding more queries into the saturated database before the first one finishes writing the cache. Stopping a stampede requires breaking the link between **incoming read rate `λ`** and **concurrent origin recomputations**.
+
+### Five Production Defenses
+
+1. **In-Process Request Coalescing (`Singleflight`):** Inside each application server process, maintain an in-flight map `key -> Promise<T>`. If 200 concurrent requests inside Pod A miss `trending:global` at once, only **one** executes the DB query; the other 199 await the exact same shared Promise. Across `P` pods, total origin queries drop from `λ × W` down to at most `P`.
+2. **Distributed Mutex / Lease Lock:** To reduce origin queries across all `P` pods from `P` down to **1**, acquire a short Redis lock (`SET lock:trending:global <token> NX PX 3000`). The single lock-winner queries the DB and fills Redis; peers either jitter-sleep and re-read Redis, or serve a soft-stale fallback immediately.
+3. **Stale-While-Revalidate (Soft TTL + Hard TTL):** Store `{ data, softExpiresAt }` with a much longer hard Redis TTL (`hardTTL = 5 × softTTL`). When `now >= softExpiresAt`, the first caller acquires a non-blocking lock, launches an asynchronous background DB refresh, and **every caller immediately receives the slightly stale value in under `1 ms`**—eliminating blocking waits completely!
+4. **Probabilistic Early Expiration (`XFetch`):** Published by Vattani, Chierichetti, and Lowenstein (VLDB 2015), `XFetch` prevents stampedes *lock-free* by letting one reader probabilistically recompute a key slightly *before* its physical TTL expires:
+   `now - (delta * beta * ln(rand())) >= expiresAt`
+   Here `delta` is the measured time taken to recompute the entry (`deltaMs`), `beta >= 1` (commonly `1.0`) controls refresh aggressiveness, and `rand()` is uniform in `(0, 1]`. Because `-ln(rand())` follows an exponential distribution, the trigger probability rises smoothly toward `1.0` during the last `~delta` milliseconds before expiry—so one lucky request refreshes the cache early while all peers still get valid hits!
+5. **Negative Caching & Bloom Filters (for Cache Penetration):** Cache `"not found"` sentinel markers (`"__NULL__"`) with a short TTL (`30–60s`), or check a compact in-memory / Redis Bloom filter of valid IDs before touching the database.
+
+## Practical Worked Examples
+
+Let's compute exact database QPS amplification during a stampede and verify how `XFetch` behaves numerically.
+
+<Calculation title="Stampede DB Amplification vs. Singleflight & Soft-TTL" summary="6,000 pending DB queries -> 24 (Singleflight) -> 1 (Soft-TTL/Lock)">
+Scenario:
+- Hot key traffic rate (lambda): 12,000 requests/second (12 req/ms)
+- Number of stateless API pods (P): 24 pods (each handling 500 req/s)
+- Uncontended DB query latency (T_db): 40 ms (0.040 s)
+- DB connection pool cap: 200 connections
+
+1. Unprotected Stampede (No Coalescing):
+- Initial burst during first 40 ms = 12,000 * 0.040 = 480 concurrent DB queries!
+- 480 > 200 pool limit -> queueing & CPU contention degrade T_db to 500 ms (0.5 s).
+- Concurrency during stall = 12,000 * 0.500 = 6,000 blocked requests!
+- Amplification vs. normal 1-query refresh = 480x immediately, escalating to 6,000x collapse.
+
+2. In-Process Singleflight Only (24 API Pods):
+- Each pod receives 500 req/s and coalesces all local misses into 1 in-flight Promise.
+- Total DB queries sent across cluster = 24 queries (1 per pod).
+- 24 < 200 pool limit -> T_db stays at 40 ms -> Redis repopulates in 40 ms.
+- Amplification reduction: 6,000 -> 24 queries (250x reduction).
+
+3. Singleflight + Distributed Lock (or Soft-TTL Background Refresh):
+- Total DB queries sent across cluster = 1 query!
+- Under Soft-TTL + SWR: 0 user requests wait 40 ms; p99 remains ~1 ms throughout expiration.
+</Calculation>
+
+Now let's verify the **XFetch Probabilistic Early Expiration** trigger probability as expiration approaches:
+
+<Calculation title="XFetch Early Refresh Probability Curve" summary="0.0045% at 500 ms left -> 13.5% at 100 ms left">
+Formula: trigger recompute if  now - delta * beta * ln(u) >= expiresAt
+Equivalent check: -delta * beta * ln(u) >= remainingTtl
+Or: u ≤ exp(-remainingTtl / (delta * beta))
+
+Suppose:
+- Recompute duration (delta) = 50 ms (0.050 s)
+- Tuning factor (beta) = 1.0
+- Hard TTL expires at 1,000.00 s
+
+Check A: 500 ms remaining (remainingTtl = 0.50 s):
+P(trigger) = exp(-0.50 / (0.050 * 1.0)) = exp(-10) ≈ 0.0000454 (0.0045%)
+At 12,000 QPS (12 req/ms), over 100 ms (1,200 requests), expected early triggers ≈ 0.05.
+
+Check B: 100 ms remaining (remainingTtl = 0.10 s):
+P(trigger) = exp(-0.10 / 0.050) = exp(-2.0) ≈ 0.1353 (13.53%)!
+Within just 10 ms (120 requests), probability that AT LEAST ONE request triggers early refresh:
+1 - (1 - 0.1353)^120 > 99.99999%!
+
+Notice: XFetch guarantees recomputation finishes cleanly BEFORE remainingTtl reaches 0, even without distributed locks! (Note: combining XFetch with Singleflight prevents those ~16 requests inside the final 100 ms from firing redundant refreshes on the same pod.)
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Trace how a multi-layered stampede defense handles `GET /trending` at `12,000 QPS`:
+
+1. **Ingress & Negative Filter:** Requests for invalid IDs (e.g., `/items/unknown-999`) first check a negative sentinel cache (`"__NULL__"`, TTL `45s`) or Bloom filter so bad traffic never reaches DB locks.
+2. **Cache Read & Soft-TTL Inspection:** The pod reads `trending:global` from Redis (`0.7 ms`). Suppose the payload embeds `{ data, softExpiresAt, deltaMs }`.
+3. **Fresh Path:** If `now < softExpiresAt` and `XFetch` does not fire, the pod returns `data` immediately (`<1 ms`).
+4. **Early / Soft-Expired Path (Non-Blocking SWR):** Suppose `now >= softExpiresAt` (or `XFetch` fires early). The caller **immediately returns `data`** to the user so `p99` never stalls, while spawning an asynchronous background refresh task.
+5. **Two-Level Coalescing on Cold Miss (or Background Refresh):**
+   - **Level 1 (In-Process `Singleflight`):** Collapses hundreds of concurrent requests inside the same pod into 1 candidate refresh.
+   - **Level 2 (Distributed Redis Lease Lock):** Attempts `SET lock:trending:global <uuid> NX PX 3000`. The single winning pod queries PostgreSQL, measures `deltaMs`, updates Redis with fresh `softExpiresAt` + `hardTTL`, and safely releases its lock only if `<uuid>` still matches (via Lua check-and-delete).
+   - **Peer Pods on Cold Start:** If the cache was genuinely cold (no stale payload available), losing pods back off briefly (`25 ms + random jitter`) and re-read Redis—or serve a degraded fallback if the DB circuit breaker trips.
+
+## Architecture Diagram
+
+First, compare **Unprotected Stampede Collapse** against **Singleflight + Soft-TTL Revalidation** across concurrent client bursts:
+
+<ArchitectureDiagram
+  title="Unprotected Cache Stampede vs. Coalesced Soft-TTL Protection"
+  caption="Without coalescing, 480+ concurrent misses hit the origin database simultaneously and stall the connection pool. With Soft-TTL + Singleflight + Distributed Lease, users receive sub-millisecond responses while exactly 1 background query refreshes Redis."
+>
+```mermaid
+sequenceDiagram
+  participant C1 as Client Burst (12,000 QPS)
+  participant API as API Pod (Singleflight)
+  participant Redis as Redis Cache
+  participant DB as Primary DB (Max 200 Conns)
+
+  Note over C1,DB: Scenario A - Unprotected Hard Expiry
+  C1->>Redis: GET trending (480 concurrent misses)
+  Redis-->>C1: nil (Expired)
+  C1->>DB: 480 identical SQL joins -> Pool Exhausted (500ms+)
+
+  Note over C1,DB: Scenario B - Soft-TTL + Singleflight + Lease
+  C1->>API: GET trending (480 requests)
+  API->>Redis: GET trending (within Hard TTL, past Soft TTL)
+  Redis-->>API: Returns envelope + stale payload
+  API-->>C1: Immediate 200 OK (0.8 ms stale-while-revalidate)
+  API->>Redis: Singleflight -> SET lock NX PX 3000 (1 Winner)
+  API->>DB: 1 async SQL query (40 ms)
+  DB-->>API: Fresh rows
+  API->>Redis: SET trending fresh + DEL lock
+```
+</ArchitectureDiagram>
+
+Next, look at the end-to-end **Defensive Request Pipeline** handling both cold misses and malicious penetration traffic:
+
+<ArchitectureDiagram
+  title="Multi-Layer Stampede and Penetration Defense Pipeline"
+  caption="Incoming reads pass through Bloom/negative-cache penetration filtering, Soft-TTL / XFetch checks, local Singleflight Promise deduplication, and a distributed Redis lease lock before ever touching the database."
+>
+```mermaid
+flowchart TD
+  Req["Incoming Read Request"] --> CacheGet["Redis GET key"]
+  CacheGet -->|"Hit (Fresh)"| ReturnOk["Return Cached Payload"]
+  CacheGet -->|"Hit (Null Sentinel)"| Return404["Return 404 Fast (Zero DB Load)"]
+  CacheGet -->|"Hit (Soft Expired / XFetch)"| ReturnStale["Return Stale Immediately"]
+  ReturnStale -.->|"Async Background Refresh"| SF["In-Process Singleflight Group"]
+  CacheGet -->|"Cold Miss (nil)"| Bloom{"Exists in Bloom Filter?"}
+  Bloom -->|"No"| WriteNull["Cache Null Sentinel (TTL 45s)"]
+  WriteNull --> Return404
+  Bloom -->|"Maybe Yes"| SF
+  SF -->|"1 Promise per Pod"| Lock{"Acquire Redis Lease Lock?"}
+  Lock -->|"Winner"| QueryDB["Query Origin DB (Measured deltaMs)"]
+  QueryDB --> Populate["SET Cache (Envelope + Soft/Hard TTL) & Release Lock"]
+  Lock -->|"Peer Pod"| JitterWait["Jitter Backoff (20-50ms) & Retry GET"]
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Negative Sentinel / Bloom Filter:** Stops non-existent key scans before entering lock contention or exhausting DB connections.
+- **In-Process `Singleflight` Group:** Guarantees at most 1 concurrent origin attempt per key per API worker process.
+- **Distributed Lease Lock (`SET NX PX`):** Coordinates across multiple stateless API pods so only 1 pod queries the origin database globally.
+- **Soft-TTL / XFetch Evaluator:** Decides when to trigger asynchronous refreshes proactively *before* hard expiration leaves the cache empty.
+
+### Communication Patterns, Scaling, and Failure Behavior
+
+- **Communication patterns:** Warm soft-expired hits complete in 1 synchronous Redis round-trip (`<1 ms`), while refreshes run asynchronously over bounded worker tasks.
+- **Scaling behavior:** As your API tier scales from `10` pods to `200` pods, in-process `singleflight` alone would still grow origin misses `20×` (`10 -> 200`); pairing it with Soft-TTL + distributed lock keeps DB query load pinned at **`O(1)` (`1 query`)** independent of pod count!
+- **Failure behavior:** If the lock-winning pod crashes mid-query, the short `PX 3000` lease TTL automatically expires the lock after 3 seconds so a healthy peer recovers cleanly. Note: always prefer **bounded lock TTLs** and **singleflight timeouts** so one hung DB call does not wedge peers forever.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Cache Stampede Mitigation Trade-Offs"
+  caption="Each mechanism balances origin query amplification, request tail latency during rebuild, staleness tolerance, and cross-node coordination overhead."
+>
+
+| Mitigation Technique | Origin Queries on Miss Burst | Tail Latency (`p99`) on Expiry | Staleness Impact | Multi-Pod Coordination | Complexity |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **No Protection** | `λ × T_db` (Catastrophic collapse) | Extreme (timeouts / 504s) | Fresh once rebuilt | None | Lowest |
+| **In-Process Singleflight** | `P` (1 per API pod) | Callers wait `T_db` once | Fresh | None (pod-local) | Low |
+| **Distributed Mutex (`SET NX`)** | `1` across entire fleet | Peers wait (`T_db + jitter`) | Fresh | Redis lock + release | Medium |
+| **XFetch (Probabilistic Early)** | `~1–P` before expiry (0 spikes) | Near `0 ms` (hits stay warm) | Slightly early refresh | None (lock-free!) | Low–Medium |
+| **Soft TTL + Async SWR + Lock** | `1` async query | Near `0 ms` (serves stale) | Bounded `softTTL` + `T_db` | Redis lock + envelope | Medium |
+| **Negative Cache + Bloom Filter** | `0` for non-existent keys | Near `0 ms` | New keys invisible up to null TTL | Bloom sync / short TTL | Medium |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified research & algorithms:** **XFetch** (*Optimal Probabilistic Cache Stampede Prevention*, Vattani, Chierichetti, Lowenstein, VLDB 2015) is the canonical lock-free algorithm used across distributed caches and SDKs to eliminate expiration spikes without central lock coordinators.
+- **Verified production libraries & systems:** Go's standard ecosystem widely uses `golang.org/x/sync/singleflight` (used inside Kubernetes, CoreDNS, and Go microservices) to coalesce concurrent misses in-process; **Varnish** and **Cloudflare** perform request collapsing at reverse-proxy / CDN edges; **Meta** uses Memcached lease tokens so only one client per missed key fetches from MySQL while peers briefly retry.
+- **Teaching simplification:** In real systems with extreme pod counts (`500+` pods), pure probabilistic `XFetch` without any coalescing can still fire multiple early refreshes during the final milliseconds at `50,000 QPS` (`P(trigger) × QPS`), which is why production teams frequently combine `XFetch` or `Soft TTL` *with* in-process `singleflight` and a lightweight Redis refresh lock.
+
+## Code / Pseudocode Example
+
+Below is production-grade TypeScript implementing:
+1. **`SingleflightGroup`** (in-process Promise coalescing with cleanup in `finally` and caller timeout protection).
+2. **`shouldTriggerXFetch`** (exact VLDB 2015 probabilistic early expiration check).
+3. **A unified `readWithStampedeGuard` flow** combining negative-cache sentinels, `XFetch` / Soft-TTL async background refresh, and singleflight coalescing.
+
+```ts
+export class SingleflightGroup {
+  private readonly inflight = new Map<string, Promise<unknown>>();
+
+  /**
+   * Deduplicates concurrent calls for the same `key` within this process.
+   * All callers share the single underlying Promise and settle together.
+   */
+  async do<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const existing = this.inflight.get(key) as Promise<T> | undefined;
+    if (existing) {
+      return existing;
+    }
+
+    const promise = fn().finally(() => {
+      this.inflight.delete(key);
+    });
+
+    this.inflight.set(key, promise);
+    return promise;
+  }
+}
+
+/**
+ * VLDB 2015 XFetch probabilistic early expiration check.
+ * Triggers early recompute with probability increasing exponentially
+ * as `nowMs` approaches `expiresAtMs`.
+ */
+export function shouldTriggerXFetch(
+  deltaMs: number,
+  beta: number,
+  expiresAtMs: number,
+  nowMs: number = Date.now(),
+  rng: () => number = Math.random,
+): boolean {
+  const safeU = Math.max(1e-12, rng()); // Prevent ln(0) -> -Infinity
+  const randomOffsetMs = -deltaMs * beta * Math.log(safeU);
+  return nowMs + randomOffsetMs >= expiresAtMs;
+}
+
+interface CachedPayload<T> {
+  isNullSentinel: boolean;
+  value: T | null;
+  deltaMs: number;
+  softExpiresAtMs: number;
+}
+
+export async function readWithStampedeGuard<T>(params: {
+  key: string;
+  singleflight: SingleflightGroup;
+  cacheGet: (key: string) => Promise<CachedPayload<T> | null>;
+  cacheSet: (key: string, val: CachedPayload<T>, hardTtlSec: number) => Promise<void>;
+  tryAcquireLock: (lockKey: string, ttlMs: number) => Promise<boolean>;
+  fetchFromOrigin: () => Promise<T | null>;
+  softTtlSec: number;
+  hardTtlSec: number;
+}): Promise<T | null> {
+  const {
+    key,
+    singleflight,
+    cacheGet,
+    cacheSet,
+    tryAcquireLock,
+    fetchFromOrigin,
+    softTtlSec,
+    hardTtlSec,
+  } = params;
+
+  const nowMs = Date.now();
+  const cached = await cacheGet(key);
+
+  const recomputeAndStore = async (): Promise<T | null> => {
+    const start = Date.now();
+    const fresh = await fetchFromOrigin();
+    const deltaMs = Math.max(1, Date.now() - start);
+
+    if (fresh === null) {
+      // Negative cache prevents repeated DB penetration on non-existent keys
+      await cacheSet(
+        key,
+        {
+          isNullSentinel: true,
+          value: null,
+          deltaMs,
+          softExpiresAtMs: Date.now() + 45_000,
+        },
+        45,
+      );
+      return null;
+    }
+
+    await cacheSet(
+      key,
+      {
+        isNullSentinel: false,
+        value: fresh,
+        deltaMs,
+        softExpiresAtMs: Date.now() + softTtlSec * 1000,
+      },
+      hardTtlSec,
+    );
+    return fresh;
+  };
+
+  if (cached) {
+    if (cached.isNullSentinel) return null;
+
+    // Trigger non-blocking background refresh if soft TTL elapsed OR XFetch fired
+    const needsEarlyRefresh =
+      nowMs >= cached.softExpiresAtMs ||
+      shouldTriggerXFetch(cached.deltaMs, 1.0, cached.softExpiresAtMs, nowMs);
+
+    if (needsEarlyRefresh) {
+      void singleflight.do(`refresh:${key}`, async () => {
+        const wonLock = await tryAcquireLock(`lock:${key}`, 3_000);
+        if (wonLock) {
+          await recomputeAndStore();
+        }
+      }).catch(() => {
+        // Swallow background error so stale user response stays unaffected
+      });
+    }
+
+    return cached.value;
+  }
+
+  // Cold miss: coalesce locally via Singleflight, then guard across pods
+  return singleflight.do(`miss:${key}`, async () => {
+    const wonLock = await tryAcquireLock(`lock:${key}`, 3_000);
+    if (wonLock) {
+      return recomputeAndStore();
+    }
+
+    // Peer pod lost distributed lock: jitter-wait briefly and re-read cache
+    await new Promise((r) => setTimeout(r, 25 + Math.random() * 25));
+    const retried = await cacheGet(key);
+    if (retried) return retried.value;
+
+    // Fail-open fallback if lock winner stalled
+    return recomputeAndStore();
+  });
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `SingleflightGroup.do(key, fn)` takes a string key and async loader `fn`, returning a single coalesced Promise shared across concurrent local callers. `readWithStampedeGuard` returns either fresh cached data, negative-cached `null`, or slightly stale data while triggering at most one async refresh under a distributed lock.
+- **Design rationale:** Layering `shouldTriggerXFetch` + `softExpiresAtMs` + `SingleflightGroup` + `tryAcquireLock` addresses both steady-state expiry (`0 ms` stall) and cold-start miss bursts. Negative caching stops penetration attacks automatically.
+- **Limitations:** Note three real-world pitfalls in naive `Singleflight`: (1) if `fn()` shares a mutable JavaScript object reference across 500 callers and one caller mutates `result.items.push(...)`, all 500 callers corrupt each other—always treat cached values as immutable or clone on write; (2) if the first caller cancels via an `AbortSignal` tied to `fn()`, all 500 peers fail unless `fn()` runs under a detached timeout context; and (3) `tryAcquireLock` in production should store a unique owner token and release early via Lua when `recomputeAndStore` finishes cleanly.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Distributed Lock TTL Shorter Than Slow DB Queries Causes Double Stampedes">
+If you set <code>SET lock:key 1 NX PX 1000</code> (1 second) while a degraded PostgreSQL query takes 4 seconds, the lock expires at <code>t = 1s</code> while Pod A is still querying—allowing Pod B to grab the lock, fire a second heavy query, and repeat every second until collapse. Always align lock lease TTL slightly above your bounded DB statement timeout.
+</Warning>
+
+- **Using `singleflight` across processes mentally:** An in-memory `Map` only coalesces requests inside *one* container/VM! If you autoscale to `100` Kubernetes pods, `singleflight` alone still permits `100` simultaneous DB queries per expired key unless paired with a distributed lock, consistent-hashed proxy, or `Soft TTL` background refresh.
+- **Forgetting negative caching on user-controlled IDs:** Attackers or broken mobile clients polling `/profiles/undefined` bypass hit caches completely if you only cache non-null rows.
+- **Blocking every peer on a distributed lock with infinite `while` polling:** Polling Redis every `5 ms` in a tight loop for a failing DB lock turns a DB outage into a Redis CPU storm. Bound retry loops (`max 2–3 retries`) with exponential backoff + jitter and fail gracefully.
+
+## Failure Scenarios
+
+1. **Cold-Start Cache Flush After Redis Restart / Deploy:** Deploying a cache key prefix change (`v1:` -> `v2:`) or losing an un-replicated Redis cluster wipes 100% of warm keys simultaneously—so Soft-TTL has *no* stale entries to serve! **Mitigation:** Pre-warm top N keys via a canary traffic shadow or batch job before cutting over prefixes, and enforce `Singleflight` + distributed locks + DB concurrency semaphores/bulkheads on cold misses.
+2. **Shared Context Timeout Poisoning in `Singleflight`:** Request 1 sets a `50 ms` client timeout, passes that `AbortSignal` into `Singleflight`, cancels at `50 ms`, and crashes the shared DB fetch for 400 peers that had `500 ms` budgets! **Mitigation:** Decouple `Singleflight` execution context from individual caller cancellations using an independent bounded server-side timeout.
+3. **Cache Penetration Bot Flood:** Bots spray `50,000` random non-existent UUIDs/second at `/v1/coupons/{uuid}`. **Mitigation:** Put an in-memory Bloom filter of valid coupon IDs in the API gateway (rejecting invalid UUIDs in microseconds) plus short `30–60s` negative-cache tombstones for missing keys.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An API service running 40 stateless pods serves 20,000 QPS on a single cached key whose DB rebuild takes 100 ms. You implement in-process Singleflight inside each pod (no distributed Redis lock, no Soft-TTL). When the key expires, what happens?"
+  options={[
+    "Exactly 1 query hits the database across the entire fleet",
+    "Up to 40 concurrent queries (1 per pod) hit the database simultaneously, and callers wait ~100 ms during rebuild",
+    "2,000 concurrent queries hit the database simultaneously",
+    "Redis blocks all reads until all 40 pods complete",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Up to 40 concurrent queries (1 per pod) hit the database simultaneously.</strong></p>
+    <p>In-process <code>Singleflight</code> shares an in-memory Promise map locally within each pod, collapsing ~500 local misses per pod down to 1 DB query—dramatically better than 2,000 unprotected queries (<code>20,000 × 0.1s</code>). However, because pods don't share memory, up to all 40 pods can still miss concurrently. To drop to <strong>1 global query</strong> and near-zero wait latency, layer a distributed lease lock or Soft-TTL stale-while-revalidate.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Using the XFetch formula P(trigger) = exp(-remainingTtl / (delta * beta)), suppose a value takes delta = 80 ms to recompute and beta = 1.0. Calculate the per-request trigger probability when remainingTtl is (a) 400 ms and (b) 80 ms."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <ul>
+      <li><strong>(a) At 400 ms remaining:</strong> <code>remainingTtl / (delta * beta) = 400 / 80 = 5.0</code>. Trigger probability = <code>e^(-5) ≈ 0.00674</code> (<strong>0.67%</strong> per request).</li>
+      <li><strong>(b) At 80 ms remaining:</strong> <code>remainingTtl / (delta * beta) = 80 / 80 = 1.0</code>. Trigger probability = <code>e^(-1) ≈ 0.3679</code> (<strong>36.8%</strong> per request).</li>
+    </ul>
+    <p>Notice how XFetch automatically adapts to expensive queries: larger <code>delta</code> makes early refresh kick in sooner so recomputation completes before hard expiration.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why is negative caching alone vulnerable to high-cardinality random key attacks (cache penetration), and how does a Bloom filter solve that limitation?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Negative caching stores a tombstone per queried missing key. If an attacker sends 10 million <em>distinct</em> random IDs (never repeating the same ID twice), negative caching suffers a 0% hit rate and fills cache memory with 10 million garbage sentinels, evicting real hot data.</p>
+    <p>A <strong>Bloom filter</strong> built from existing database keys uses only ~10 bits per valid item (~1.2 MB per million keys for ~1% false positive rate) to reject 99% of non-existent random keys in memory before ever querying Redis or the database.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You enable Soft-TTL + async stale-while-revalidate on a financial news feed. During a sudden 2-minute primary database outage, what happens if your hard Redis TTL is 60 seconds while your soft TTL is 30 seconds? How should you tune those values?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>What happens:</strong> At <code>t = 30s</code>, background refreshes start failing because the DB is down, while users still get stale hits. However, at <code>t = 60s</code>, Redis deletes the key via <strong>hard TTL</strong>—causing the site to go completely dark with 500 errors for the remaining 90 seconds of the DB outage!</p>
+    <p><strong>How to tune:</strong> Set <code>hardTTL</code> significantly larger than both <code>softTTL</code> and your typical DB recovery/failover window (e.g., <code>softTTL = 30s</code>, <code>hardTTL = 30–60 minutes</code> when stale data is safe to serve during outages). That keeps the news feed online seamlessly throughout short DB failovers while normal refreshes still happen every 30 seconds.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- Cache stampedes escalate **nonlinearly** (`λ × T_db`) into metastable DB collapse once concurrent misses exceed DB pool/CPU limits.
+- **In-process `singleflight`** drops per-pod duplicate misses to 1; pair it with a **distributed lease lock** or consistent-hash routing to cap cluster-wide misses at 1.
+- **Soft-TTL stale-while-revalidate** and **XFetch probabilistic early expiration** prevent expiration latency spikes altogether—XFetch lock-free, Soft-TTL with zero blocking wait.
+- Protect against **cache penetration** (non-existent key floods) using short-TTL negative sentinels and Bloom filters.
+</KeyTakeaways>

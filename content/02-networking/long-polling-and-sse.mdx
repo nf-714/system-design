@@ -1,0 +1,359 @@
+---
+title: "Long Polling and Server-Sent Events"
+description: "Push real-time updates over standard HTTP without WebSocket overhead: compare short polling, HTTP long polling, and SSE framing, HTTP/2 multiplexing, and connection sizing."
+module: "02-networking"
+order: 6
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["http-and-https", "stateful-vs-stateless-services", "capacity-estimation"]
+tags: ["networking", "sse", "long-polling", "real-time", "streaming", "http"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Contrast **short polling**, **HTTP long polling**, and **Server-Sent Events (SSE)** across latency, wasted QPS, proxy compatibility, and server memory cost.
+- Size stateful SSE server fleets for **concurrent open TCP/HTTP/2 streams**, RAM per connection, and load balancer heartbeat timeouts.
+- Explain why **HTTP/1.1's 6-connection-per-origin limit** cripples multi-tab SSE while **HTTP/2 multiplexing** solves it seamlessly.
+- Design reliable stream resumption using SSE **`id:` / `Last-Event-ID`** replay buffers and randomized reconnect jitter to prevent **thundering herds**.
+
+## Introduction
+
+Standard HTTP is strictly **client-initiated**: a server cannot wake up a browser tab unprompted to announce that a CI pipeline finished, a ride driver turned the corner, a stock ticked up, or an LLM generated the next three words.
+
+Whenever a product needs near-instant server-to-client updates—yet does not need raw bidirectional binary gaming channels (covered next in WebSockets)—engineers choose among **short polling**, **HTTP long polling**, and **Server-Sent Events (SSE)**. Understanding their exact bandwidth waste, connection memory footprints, and HTTP/1.1 vs. HTTP/2 behaviors prevents subtle production meltdowns when concurrent users scale into the hundreds of thousands.
+
+## The Problem Before the Solution
+
+Suppose you launch a live AI coding assistant and real-time order-status dashboard for 500,000 concurrent online users. On day one, the frontend team reaches for the simplest tool available: `setInterval(() => fetch('/api/status'), 2000)` (**short polling every 2 seconds**).
+
+Almost immediately, three failures hit production:
+
+1. **Massive wasted QPS:** Even when nothing changes for 59 out of 60 seconds, 500,000 browsers fire **250,000 HTTP requests every second**—96%+ returning empty "no new updates" responses while exhausting API CPU, TLS termination, and Redis/DB read capacity.
+2. **Poor worst-case latency:** Updates wait up to a full `2,000 ms` polling tick before appearing on screen, making token streaming or live notifications feel sluggish.
+3. **Header amplification:** Each empty poll burns ~`800–1,200 bytes` of cookies, auth tokens, and HTTP headers twice—turning tiny status checks into gigabits per second of junk traffic.
+
+To deliver instant updates without spinning up full custom WebSocket brokers, engineers turn to **Long Polling** and **Server-Sent Events (SSE)**.
+
+## First-Principles Explanation
+
+### 1. Short Polling vs. HTTP Long Polling
+
+- **Short Polling:** Client polls at a fixed interval `T`. Server responds immediately. Average delivery delay is `T / 2`; wasted request fraction equals `1 - (eventRate × T)` when events are sparse. Completely stateless, trivial to scale, terrible efficiency at high concurrency.
+- **HTTP Long Polling:** Client sends `GET /events?since=41`, and the server deliberately **holds the HTTP request open** until a new event arrives or a timeout (`25–30 s`) expires. Upon response, the client processes the payload and immediately opens the *next* long-poll request.
+  - Eliminates rapid empty polling and works through virtually every legacy HTTP proxy.
+  - However, every delivered event forces a full HTTP request/response teardown and recreation—causing **reconnection churn** under bursty streams and risking missed events during the tiny window between response and next `GET` unless tracked via monotonic `since` cursors.
+
+### 2. Server-Sent Events (SSE)
+
+**SSE** (`Content-Type: text/event-stream`) keeps a **single long-lived HTTP response open**, streaming lightweight UTF-8 text frames over standard HTTP/HTTPS:
+
+- Wire protocol fields:
+  - `id: 42` — sets the client's last seen event cursor.
+  - `event: token` — optional named event type.
+  - `data: {"delta":"hello"}` — payload lines (multi-line payloads repeat `data:`).
+  - `retry: 3000` — instructs native browser `EventSource` how many milliseconds to wait before auto-reconnecting.
+  - `\n\n` — blank line terminates and dispatches the frame; lines starting with `:` (e.g. `: ping\n\n`) act as **keepalive comments** ignored by client event listeners!
+- **Built-in Resumption (`Last-Event-ID`):** If Wi-Fi drops, native `EventSource` reconnects automatically and sends `Last-Event-ID: 42` in the HTTP request header so the server replays missed events cleanly.
+- **Unidirectional Trade-Off:** SSE flows strictly **Server -> Client**. Client actions (sending a chat prompt, canceling a build) use ordinary stateless `POST` requests.
+
+### 3. The HTTP/1.1 6-Connection Trap vs. HTTP/2
+
+Over **HTTP/1.1**, browsers restrict origins to **6 concurrent TCP connections**. Each open SSE stream locks 1 dedicated connection permanently—meaning opening 6 browser tabs completely **freezes** normal `fetch()` API calls in tab 7! Over **HTTP/2**, all SSE streams and normal REST calls multiplex cleanly inside **1 shared TCP socket** (default `MAX_CONCURRENT_STREAMS = 100`), completely eliminating tab exhaustion.
+
+<Callout type="warning" title="Reverse Proxies Buffer Streaming Responses by Default">
+Reverse proxies like Nginx buffer backend responses into `4–8 KB` chunks before flushing to clients—causing SSE updates to sit stuck for seconds! Always disable proxy buffering on SSE routes via `X-Accel-Buffering: no`, `Cache-Control: no-cache`, and explicit socket flushing.
+</Callout>
+
+## Practical Worked Examples
+
+Quantify the QPS collapse from short polling compared to long polling and SSE, then size the memory and file descriptors required for half a million open SSE connections.
+
+<Calculation title="Short Polling Waste vs. Long Polling vs. SSE Bandwidth (500k Users)" summary="250,000 QPS wasted polling shrunk to 8,333 tiny SSE frames/sec">
+Scenario: 500,000 concurrent connected clients; each user receives 1 update every 60 seconds on average.
+Average real event rate = 500,000 ÷ 60 ≈ 8,333 events/sec.
+Assume 1 KB headers+body per HTTP poll; 120 bytes per SSE data frame; 15 bytes per 30 s heartbeat.
+
+1. Short Polling (every 2 seconds):
+   - Total QPS = 500,000 ÷ 2 = 250,000 requests/second!
+   - Wasted empty polls = 250,000 - 8,333 = 241,667 req/s (96.7% pure waste!)
+   - Bandwidth ≈ 250,000 × 1 KB = 250 MB/s (2.0 Gbps) continuously.
+
+2. HTTP Long Polling (30 s timeout):
+   - Timeout re-polls ≈ 500,000 ÷ 30 ≈ 16,667 req/s
+   - Event-triggered re-polls = 8,333 req/s
+   - Total QPS = ~25,000 req/s (10x reduction vs 2 s short polling).
+
+3. Server-Sent Events (SSE over HTTP/2):
+   - Steady-state HTTP request re-establishments = ~0 req/s (only initial connect + rare drops)
+   - Event stream bandwidth = 8,333 × 120 B ≈ 1.0 MB/s (8 Mbps)
+   - Keepalive heartbeats (15 B every 30 s) = (500,000 ÷ 30) × 15 B ≈ 250 KB/s (2 Mbps)
+   - Total steady-state data bandwidth = ~10 Mbps (a 200x reduction vs 2 s short polling!).
+</Calculation>
+
+Unlike stateless REST, **holding 500,000 open SSE streams makes edge nodes stateful in socket memory**:
+
+<Calculation title="SSE Server Fleet Memory, File Descriptors, and ALB Timeout Sizing" summary="12 GB connection RAM · 20–24 edge nodes · < 30 s heartbeat">
+Target concurrency: 500,000 active SSE streams.
+Memory footprint per open TLS/HTTP2 stream + Node/Go subscriber state ≈ 24 KB.
+
+- Total cluster connection memory = 500,000 × 24 KB = 12,000,000 KB ≈ 11.4 GiB (~12 GB)
+- Per-host target capacity = 25,000 concurrent connections
+  (requires tuning Linux `ulimit -n` / `fs.file-max` well above 65,536, e.g., 1,048,576)
+- Minimum active SSE edge nodes = 500,000 ÷ 25,000 = 20 nodes
+- With N+2 / 25% rolling-deploy headroom = 25 nodes (~20,000 conns/node, ~480 MB conn RAM/node).
+- Heartbeat interval: AWS ALB / Cloud proxies drop silent streams at 60 s idle timeout,
+  so SSE servers must emit `: ping\n\n` every 25 seconds to keep sockets alive cleanly.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Follow the lifecycle of a resilient SSE stream with automatic gap recovery:
+
+1. **Stream Opening:** Client opens `GET /v1/streams/jobs/job_77` over HTTP/2 (`Accept: text/event-stream`).
+2. **Header Negotiation & Flush:** Server replies immediately with `200 OK`, `Content-Type: text/event-stream`, `Cache-Control: no-cache`, and `X-Accel-Buffering: no`, flushing headers right away so the browser triggers `EventSource.onopen`.
+3. **Replay Check:** If the request contains `Last-Event-ID: 18`, the SSE server queries its short-term replay ring buffer (for example, a Redis Stream `XREAD` or bounded in-memory log) and pushes missed events `19` and `20` before subscribing to live events.
+4. **Live Push & Heartbeat:** Whenever a worker publishes event `21` to Redis Pub/Sub, every subscribed SSE node writes `id: 21\nevent: log\ndata: {"line":"Build passed"}\n\n`. A `25 s` timer emits `: ping\n\n` during quiet periods.
+5. **Clean Disconnect Cleanup:** If the user closes the tab (`req.on('close')` / `AbortSignal`), the server immediately unregisters the Pub/Sub listener and clears the heartbeat timer to avoid memory leaks.
+
+## Architecture Diagram
+
+The diagram below traces how an HTTP/2 edge proxy terminates TLS and routes persistent SSE streams to stateful push nodes backed by a Pub/Sub fan-out bus and bounded replay store.
+
+<ArchitectureDiagram
+  title="Scalable SSE Real-Time Push Architecture with Replay Recovery"
+  caption="Clients maintain persistent HTTP/2 streams to SSE push nodes; on transient drops, Last-Event-ID replays missed frames from a bounded store before resuming live Pub/Sub delivery."
+>
+```mermaid
+sequenceDiagram
+  participant Client as Browser (HTTP/2 EventSource)
+  participant Edge as Edge Proxy (TLS + No Buffering)
+  participant Push as SSE Push Node (25k Conns)
+  participant Replay as Bounded Event Replay Buffer
+  participant Bus as Redis Pub/Sub or Kafka
+
+  Client->>Edge: 1. GET /stream (Last-Event-ID 18)
+  Edge->>Push: 2. Forward Stream (X-Accel-Buffering no)
+  Push->>Replay: 3. Fetch events > 18
+  Replay-->>Push: 4. Events 19, 20
+  Push-->>Client: 5. Flush id 19 & id 20 frames
+  Bus->>Push: 6. Live event 21 published by worker
+  Push-->>Client: 7. Stream id 21 + 25s ping keepalives
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Edge Reverse Proxy (Envoy / Nginx / ALB):** Terminates TLS and HTTP/2, preserves long idle timeouts, and disables proxy response buffering (`X-Accel-Buffering: no`) so every frame flushes instantaneously.
+- **SSE Push Nodes:** Hold open HTTP/2 streams, map topic subscriptions to active sockets, enforce bounded outbound buffers for slow consumers, and emit keepalive comments (`: ping`).
+- **Replay Buffer + Pub/Sub Bus:** Pub/Sub pushes real-time events with sub-10 ms fan-out, while a short-TTL bounded replay buffer (e.g., Redis Streams `MAXLEN ~ 1000` per channel) covers brief `1–30 s` mobile tunnel drops without losing messages.
+
+### Scaling and Failure Behavior
+
+- Because connections are long-lived, traditional autoscaling based solely on CPU lags behind open-socket saturation—scale SSE tiers on **active connection count** and **memory utilization**.
+- When deploying new code, **drain connections gracefully** over several minutes with staggered disconnect jitter rather than killing 25,000 sockets simultaneously.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Real-Time Server Update Mechanisms Compared"
+  caption="Start with short polling only for low-scale prototypes, choose SSE for unidirectional live feeds/AI streaming over HTTP, and reserve WebSockets for bidirectional low-latency sessions."
+>
+
+| Dimension | Short Polling | HTTP Long Polling | Server-Sent Events (SSE) | WebSockets (Preview) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Directionality** | Client -> Server poll | Server -> Client (1 req/event) | Server -> Client continuous stream | Full-duplex bidirectional |
+| **Protocol & Framing** | Plain HTTP `GET` | Plain HTTP `GET` | Plain HTTP UTF-8 `text/event-stream` | Custom `ws://`/`wss://` binary/text upgrade |
+| **Wasted Requests** | Very high (`1/interval`) | Moderate (on timeouts) | Minimal (persistent stream) | Minimal (persistent socket) |
+| **Auto-Reconnect & Resume** | Manual JS `setInterval` | Manual retry loop + cursor | Built-in `EventSource` + `Last-Event-ID` | Manual ping/pong & reconnect logic |
+| **Binary Payloads** | JSON / Blob | JSON / Blob | UTF-8 text only (must Base64 binary) | Native binary frames |
+| **Corporate Proxy / Firewall** | 100% compatible | ~99% compatible | ~98% compatible (watch buffering!) | Some proxies block HTTP `101 Upgrade` |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified industry adoption:** **OpenAI (ChatGPT), Anthropic (Claude), and virtually every major LLM API** deliver streaming token completions over **Server-Sent Events (`text/event-stream`)** because LLM inference is strictly unidirectional (server streams generated tokens back for one prompt), runs effortlessly over standard HTTP/2, requires zero WebSocket handshake upgrades, and works natively with edge gateways and SDKs.
+- **Verified historical context:** Before WebSockets became universal across browsers and proxies, **early Facebook Web Chat and Gmail notifications** relied heavily on **HTTP Long Polling** (`Comet` architectures) to simulate real-time messaging over standard HTTP/1.1 without Flash plugins.
+- **Teaching simplification note:** Our replay walkthrough assumes a clean per-topic ring buffer; multi-region production push platforms (such as Slack or Figma infrastructure) handle **multi-tenancy fan-out shards**, **backpressure drops**, and **sticky/consistent-hash topic routing** so one push server does not subscribe to millions of unused global Pub/Sub topics.
+
+## Code / Pseudocode Example
+
+Below is a TypeScript SSE stream handler implementing **`Last-Event-ID` replay**, **25-second keepalive heartbeats**, **slow-consumer buffer protection**, and **leak-free disconnect cleanup**.
+
+```ts
+interface StreamEvent {
+  id: number;
+  event: string;
+  data: unknown;
+}
+
+interface WritableSseResponse {
+  writeHead(status: number, headers: Record<string, string>): void;
+  write(chunk: string): boolean; // false indicates kernel socket buffer backpressure
+  end(): void;
+}
+
+export class SseChannelManager {
+  private readonly replayBuffer: StreamEvent[] = [];
+  private readonly subscribers = new Map<
+    string,
+    { res: WritableSseResponse; droppedBackpressure: number }
+  >();
+  private nextEventId = 1;
+  private readonly MAX_REPLAY_HISTORY = 500;
+
+  publish(event: string, data: unknown): void {
+    const item: StreamEvent = { id: this.nextEventId++, event, data };
+    this.replayBuffer.push(item);
+    if (this.replayBuffer.length > this.MAX_REPLAY_HISTORY) {
+      this.replayBuffer.shift();
+    }
+
+    const frame = `id: ${item.id}\nevent: ${item.event}\ndata: ${JSON.stringify(item.data)}\n\n`;
+    for (const [clientId, sub] of this.subscribers.entries()) {
+      const ok = sub.res.write(frame);
+      if (!ok) {
+        sub.droppedBackpressure++;
+        // Protect server RAM from stalled slow consumers; client reconnects via Last-Event-ID
+        if (sub.droppedBackpressure >= 10) {
+          this.disconnect(clientId);
+          sub.res.end();
+        }
+      } else {
+        sub.droppedBackpressure = 0;
+      }
+    }
+  }
+
+  connect(
+    clientId: string,
+    res: WritableSseResponse,
+    lastEventIdHeader: string | undefined,
+    signal: AbortSignal,
+  ): void {
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+
+    // Advise browser reconnect interval with jitter (3,000–5,000 ms)
+    const jitteredRetryMs = 3000 + Math.floor(Math.random() * 2000);
+    res.write(`retry: ${jitteredRetryMs}\n\n`);
+
+    // Replay missed events if client reconnected with Last-Event-ID
+    const lastId = lastEventIdHeader ? Number.parseInt(lastEventIdHeader, 10) : NaN;
+    if (Number.isFinite(lastId)) {
+      for (const item of this.replayBuffer) {
+        if (item.id > lastId) {
+          res.write(`id: ${item.id}\nevent: ${item.event}\ndata: ${JSON.stringify(item.data)}\n\n`);
+        }
+      }
+    }
+
+    this.subscribers.set(clientId, { res, droppedBackpressure: 0 });
+    const heartbeat = setInterval(() => res.write(": ping\n\n"), 25_000);
+
+    signal.addEventListener("abort", () => {
+      clearInterval(heartbeat);
+      this.disconnect(clientId);
+    });
+  }
+
+  private disconnect(clientId: string): void {
+    this.subscribers.delete(clientId);
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `connect()` writes mandatory SSE headers (`X-Accel-Buffering: no`, `Cache-Control: no-cache`), sends a jittered `retry:` directive, replays buffered events newer than `Last-Event-ID`, registers the subscriber, and emits `: ping\n\n` every `25 seconds`. `publish()` formats standard UTF-8 SSE frames and detects socket write backpressure (`res.write() === false`).
+- **Why structured this way:** Jittering `retry:` across `3,000–5,000 ms` spreads reconnection spikes after server restarts; disconnecting hopelessly stalled slow clients prevents one dead mobile TCP socket from bloating Node/V8 heap memory until OOM; `AbortSignal` ensures intervals and map entries clean up deterministically.
+- **Limitations:** An in-memory `replayBuffer` only survives per-node; behind a load balancer where reconnects land on *another* push node, `replayBuffer` must live in a shared external store (such as Redis Streams). Also, browser native `EventSource` cannot send custom HTTP `Authorization: Bearer ...` headers—requiring cookies or `fetch()` `ReadableStream` parsing.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Deploying SSE Without Disabling Proxy Buffering or Adding Keepalives">
+Left at defaults, Nginx and corporate reverse proxies buffer `text/event-stream` output until a 4 KB block fills—making real-time alerts arrive minutes late or all at once—while AWS ALB and NAT gateways silently sever idle TCP connections after 60 seconds without a `: ping\n\n` heartbeat.
+</Warning>
+
+- **Using SSE over HTTP/1.1 in multi-tab web apps:** Because browsers limit HTTP/1.1 to 6 sockets per origin, opening 6 tabs with SSE hangs every normal `GET`/`POST` across the entire domain! Always serve SSE over HTTP/2 (or use a `BroadcastChannel` / `SharedWorker` in the browser to share one SSE tab connection across all tabs).
+- **Omitting `retry` jitter on disconnect:** Setting a fixed `retry: 3000` causes every client disconnected during a deploy or server crash to reconnect on the exact same millisecond—causing a **reconnection thundering herd**.
+- **Choosing SSE when the client sends rapid high-frequency frames back:** In multiplayer games or collaborative mouse cursors sending 30 updates/sec *upstream*, firing 30 HTTP `POST`s/sec adds header overhead and contention; use **WebSockets** instead.
+
+## Failure Scenarios
+
+1. **Reconnection Thundering Herd on Node Restart:** A rolling deploy terminates 4 push nodes holding 100,000 SSE connections simultaneously. All 100,000 browsers reconnect in a single 1-second burst, overwhelming TLS handshakes and replay buffer reads on surviving nodes. **Mitigation:** Drain pods gracefully in small batches (`5–10%` at a time), jitter client `retry` backoffs exponentially, and separate edge TLS from replay queries.
+2. **Slow-Consumer Memory Leak / OOM:** Thousands of mobile users enter subway tunnels without cleanly sending TCP `FIN`. Server writes keep queuing inside outbound socket buffers (`res.write` returns `false`), climbing RAM until the push process crashes with OOM. **Mitigation:** Track bounded per-socket write high-water marks and evict stalled consumers aggressively so they recover cleanly via `Last-Event-ID` once signal returns.
+3. **Long-Polling Missed Event Gap:** Under HTTP long polling, Event #12 arrives 10 milliseconds *after* Event #11 closed the client's previous HTTP request—before the client's new `GET /poll` reconnects. Without a monotonic cursor (`?since=11`), Event #12 vanishes forever. **Mitigation:** Always pass monotonic sequence IDs (`since` / `Last-Event-ID`) paired with a short replay log on the server.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="An application has 200,000 concurrent users receiving an update on average once every 40 seconds. How many HTTP requests per second hit the API servers if the frontend short-polls every 2 seconds?"
+  options={[
+    "5,000 QPS",
+    "10,000 QPS",
+    "100,000 QPS",
+    "400,000 QPS",
+  ]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: C — 100,000 QPS.</strong></p>
+    <p>With <code>200,000</code> users polling every <code>2 seconds</code>, request rate equals <code>200,000 ÷ 2 = 100,000 QPS</code> continuously—even though real data events only occur at <code>200,000 ÷ 40 = 5,000 events/sec</code> (meaning 95% of HTTP requests return wasted empty payloads).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Users report that whenever they open 6 browser tabs of your live dashboard, clicking any Save button or opening a 7th tab spins forever until they close an older tab. However, Postman and curl respond in 15 ms. What networking limit did you hit, and what are two clean fixes?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause: HTTP/1.1's 6-connection-per-origin browser limit.</strong> Each dashboard tab opened a persistent SSE <code>EventSource</code> over HTTP/1.1, occupying all 6 available TCP sockets to <code>app.example.com</code> so subsequent <code>fetch()</code> calls and the 7th tab queued indefinitely.</p>
+    <p><strong>Two fixes:</strong> (1) Enable <strong>HTTP/2</strong> end-to-end between browsers and your edge load balancer so all 6+ SSE streams and API calls multiplex cleanly over 1 TCP connection; (2) use browser <code>SharedWorker</code> or <code>BroadcastChannel</code> so multiple tabs share a single active SSE connection.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why do modern LLM APIs (such as ChatGPT and Claude) prefer Server-Sent Events (SSE) over WebSockets for streaming token generation?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>LLM completion requests follow a strictly <strong>half-duplex / unidirectional</strong> flow: the client sends one JSON prompt via HTTP <code>POST</code>, and the server streams hundreds of UTF-8 text chunks back over the exact same HTTP response (<code>text/event-stream</code>). SSE requires no WebSocket <code>101 Switching Protocols</code> upgrade, works cleanly across standard HTTP/2 proxies and API gateways, needs zero sticky WebSocket state between prompts, and leverages trivial UTF-8 line framing.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="design"
+  difficulty="advanced"
+  prompt="You run an SSE cluster of 10 push servers handling 200,000 concurrent users behind a load balancer. Describe how you prevent a complete outage when rolling out a new server release (restart) or when a mobile client drops offline for 10 seconds."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>1. Handling Rolling Restarts (Preventing Thundering Herd):</strong> Drain and restart only 1–2 nodes at a time, and stagger forced disconnects over 60–120 seconds while sending jittered <code>retry: 3000..8000</code> values so clients spread reconnections smoothly instead of spiking TLS handshakes simultaneously.</p>
+    <p><strong>2. Handling 10-Second Drops Across Any Node:</strong> Tag every emitted event with a monotonic <code>id:</code> and store the last few minutes of events per channel in a <strong>shared replay store</strong> (such as Redis Streams). When the mobile client reconnects to a <em>different</em> push node carrying <code>Last-Event-ID</code>, the new node replays missed events from Redis Streams before attaching to live Pub/Sub.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Long Polling and SSE Architecture Summary">
+- Avoid fixed-interval short polling at scale: its constant empty-response QPS wastes compute, TLS handshakes, and gigabits of header bandwidth.
+- Use **HTTP Long Polling** only when targeting ultra-restrictive legacy proxies, and choose **Server-Sent Events (SSE)** for efficient unidirectional real-time streaming over standard HTTP.
+- Always deploy SSE over **HTTP/2** (to avoid HTTP/1.1's 6-connection-per-origin lockup), disable reverse-proxy buffering (`X-Accel-Buffering: no`), and emit `: ping` heartbeats every `20–30 s`.
+- Size stateful SSE fleets around **open connection RAM and file descriptors**, protect against slow-consumer memory bloat, and pair `Last-Event-ID` replay logs with jittered reconnects to survive restarts cleanly.
+</KeyTakeaways>

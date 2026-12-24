@@ -1,0 +1,360 @@
+---
+title: "Message Queues"
+description: "Decouple producers from consumers using point-to-point message queues, visibility-timeout leases, competing consumers, and Little's Law backlog sizing."
+module: "06-event-driven-architecture"
+order: 1
+difficulty: "beginner"
+readingTime: 15
+prerequisites: ["latency-vs-throughput", "capacity-estimation", "fault-tolerance"]
+tags: ["message-queues", "asynchronous", "decoupling", "littles-law", "visibility-timeout", "competing-consumers"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why synchronous RPC chains cause cascading failures and latency collapse under traffic bursts or slow dependencies.
+- Design point-to-point **message queues** using the **competing consumers** pattern and **lease-based visibility timeouts**.
+- Apply **Little's Law** and arrival-vs-drain rate math to calculate steady-state queue depth, peak burst backlog storage, and drain recovery times.
+- Evaluate when to use a managed message broker versus a relational database `SKIP LOCKED` job table.
+
+## Introduction
+
+In a synchronous architecture, a client request stays open until every downstream step finishes—saving a database record, generating a PDF invoice, sending a confirmation email, and updating search indexes. As soon as any downstream dependency slows down or restarts, upstream threads stall, connection pools fill up, and the entire user-facing API collapses.
+
+A **message queue** breaks this tight coupling by inserting a durable, ordered buffer between the service that accepts work (**producer**) and the workers that process it (**consumers**). Instead of waiting for slow side effects to finish, the producer writes a compact message describing the task, receives a fast acknowledgment from the queue broker, and returns immediately to the user.
+
+## The Problem Before the Solution
+
+Imagine an e-commerce checkout service handling `500 orders/sec` during normal afternoon hours. Each `POST /orders` request runs three steps synchronously before returning `201 Created`:
+
+1. Persist the order inside PostgreSQL (`12 ms`).
+2. Call an external tax-receipt PDF renderer and upload the PDF to object storage (`450 ms` average, `3.2 s` at `p99`).
+3. Send a confirmation email via a third-party SMTP provider (`300 ms` average).
+
+Now suppose a flash sale drives traffic from `500 req/s` to `4,000 req/s` for 10 minutes, or the SMTP provider suffers a 90-second brownout where calls hang for `10 seconds` before timing out:
+
+- **Thread and connection pool exhaustion:** With `1,000` worker threads across the API fleet and `10 s` SMTP hangs, the fleet stalls at `100 req/s` (`1,000 / 10 s`). Every new checkout request blocks waiting for a thread, triggering `504 Gateway Timeout` errors at the load balancer.
+- **Lost revenue on transient faults:** Even though PostgreSQL could easily handle the order writes, a non-critical email slowdown kills checkout availability (**fate-sharing**).
+- **Wasted over-provisioning:** To survive a 10-minute spike synchronously, you would have to pre-provision `8x` the PDF-rendering and email infrastructure, leaving `87.5%` of those servers idle all day.
+
+Inserting a **message queue** turns this synchronous waterfall into two independent stages: fast order persistence (`~15 ms`) followed by asynchronous queue consumption at whatever sustainable pace downstream services allow (**load leveling**).
+
+## First-Principles Explanation
+
+### 1. Point-to-Point Channel and Competing Consumers
+
+A message queue implements **point-to-point** delivery: each enqueued message is processed by **one** consumer instance out of a pool of **competing consumers**, rather than broadcast to all of them.
+
+- **Temporal decoupling:** Producer and consumer do not need to be online at the same moment. If all consumers restart during a deployment, messages wait safely in the broker.
+- **Rate decoupling (load leveling):** Producers can burst at `4,000 msg/s` while consumers drain steadily at `1,500 msg/s`. The queue absorbs the excess volume in memory or on disk.
+- **Horizontal worker scaling:** Adding more consumer processes increases aggregate drain throughput linearly until a downstream database or external API limit is reached.
+
+### 2. Why Destructive Reads Lose Data: Visibility Timeout Leases
+
+A naive queue removes a message from storage the instant a consumer reads it (`pop()`). If that consumer crashes 50 milliseconds later due to an out-of-memory kill or deployment signal, **that message is permanently lost**.
+
+Production message queues solve this with a **two-phase lease protocol** (often called a **visibility timeout**):
+
+1. **Receive / Lease:** A consumer requests a message. The broker delivers it and marks it **in-flight** (invisible to other consumers) for a fixed lease duration, such as `30 seconds`.
+2. **Process & Acknowledge (`ACK`):** Once the consumer finishes the work durably, it sends an explicit `ACK` (delete) request with the message's receipt handle. Only then does the broker permanently delete the message.
+3. **Timeout Requeue:** If the consumer crashes, hangs, or fails to send `ACK` before the visibility timeout expires, the broker automatically flips the message back to **visible** so another healthy consumer can retry it.
+
+<Callout type="important" title="Visibility Timeout Must Exceed p99 Processing Time">
+If a job takes `45 seconds` to finish while the queue's visibility timeout is `30 seconds`, the broker assumes the worker died at `t = 30 s` and delivers the exact same message to a second worker while the first worker is still running. Long-running consumers must either configure a generous timeout or periodically send a **lease heartbeat** to extend the visibility window before expiry.
+</Callout>
+
+### 3. Ordering: FIFO vs Best-Effort Standard Queues
+
+Strict global **FIFO (First-In, First-Out)** ordering across a single distributed queue restricts parallelism: if Message 1 must complete before Message 2 can even start, you cannot run 50 consumers concurrently on the same stream.
+
+To reconcile ordering with scale, modern queues support **keyed ordering groups** (such as SQS FIFO `MessageGroupId` or partitioned logs): messages sharing the same entity key (for example, `order_id` or `account_id`) execute strictly one at a time in order, while messages for different keys execute in parallel across hundreds of workers. When strict ordering is unnecessary (such as transactional emails), **standard queues** distribute messages freely for much higher throughput and lower tail latency.
+
+### 4. Little's Law and Queue Stability
+
+**Little's Law** relates the long-term average number of items in a stable queueing system (`L`), the average arrival rate (`λ`), and the average time a message spends in the system (`W`, which includes queue wait time plus worker execution time):
+
+`L = λ × W`
+
+Stability requires that the effective consumer service rate (`μ`) strictly exceeds the arrival rate (`λ`). Whenever `λ > μ`, queue depth `L` grows linearly without bound until disk fills, memory exhausts, or brokers reject new writes.
+
+## Practical Worked Examples
+
+Let's quantify queue depth, storage footprint, and recovery time using real traffic numbers for our flash-sale checkout scenario.
+
+<Calculation title="Steady-State Little's Law and Flash-Sale Burst Sizing" summary="1.5M peak backlog · 11.25 GB replicated · 25 min drain">
+
+**1. Steady-State Occupancy (Little's Law)**
+- Normal arrival rate (`λ_normal`): `500 msg/s`
+- Average total time in queue + processing (`W`): `0.25 s` (`250 ms`)
+- Steady-state queue depth (`L`): `500 × 0.25 = 125 messages` (trivial memory footprint)
+
+**2. Unstable Burst Accumulation (10-Minute Flash Sale)**
+- Burst arrival rate (`λ_burst`): `4,000 msg/s` for `600 seconds` (10 minutes)
+- Sustained consumer drain rate (`μ`): `1,500 msg/s`
+- Net accumulation rate (`λ_burst - μ`): `4,000 - 1,500 = 2,500 msg/s`
+- Peak queue backlog at `t = 600 s`: `2,500 msg/s × 600 s = 1,500,000 messages`
+
+**3. Broker Storage Footprint During Peak Backlog**
+- Average payload (`2,000 B`) + metadata/headers (`500 B`): `2,500 bytes/message`
+- Single-copy raw backlog size: `1,500,000 × 2,500 B = 3,750,000,000 bytes = 3.75 GB`
+- With `3x` synchronous replication (`RF = 3`): `3.75 GB × 3 = 11.25 GB` cluster storage
+
+**4. Recovery Time & Peak Queue Wait After Burst Ends**
+- Post-burst arrival returns to `500 msg/s` while workers continue draining at `1,500 msg/s`
+- Net drain rate (`μ - λ_normal`): `1,500 - 500 = 1,000 msg/s`
+- Time to drain `1,500,000` queued messages: `1,500,000 ÷ 1,000 = 1,500 seconds` (`25 minutes`)
+- Maximum wait time for the last message of the burst: `1,500,000 ÷ 1,500 = 1,000 seconds` (`16.7 minutes`)
+
+</Calculation>
+
+Look at what these numbers prove: a mere `10-minute` burst leaves messages waiting up to `16.7 minutes` and takes `25 minutes` to fully clear even when workers never crash. If your product promises confirmation emails within `30 seconds`, buffering alone violates the SLA unless you also **autoscale consumers** or isolate urgent notifications into a higher-priority queue.
+
+<WorkedExample title="Why Slow Consumers Flip Little's Law Into Collapse">
+Suppose steady traffic is `600 msg/s` and your worker pool has `300` concurrent worker slots. Normally each job takes `0.20 s`, giving a capacity of `μ = 300 ÷ 0.20 = 1,500 msg/s` (`40%` utilized). If an external SMTP API degrades so each call hangs for `4.0 s` before returning, worker capacity collapses to `μ = 300 ÷ 4.0 = 75 msg/s`. Overnight, `600 - 75 = 525 msg/s` piles up—adding `315,000` messages every 10 minutes even though incoming traffic never increased!
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Trace how a single order fulfillment message moves reliably from checkout to completion:
+
+1. **Order Commit & Enqueue:** Checkout API persists the order to PostgreSQL, then sends `{ "orderId": "ord_9821", "userId": "usr_441", "totalCents": 7900 }` to the `order-fulfillment` queue.
+2. **Broker Durability:** The queue broker writes the message to disk (and replicates it to follower nodes across availability zones) before returning `200 OK` with a `messageId`.
+3. **Consumer Lease Acquisition:** Worker Pod A long-polls the broker (`waitTimeSeconds = 20`), receives `ord_9821` along with a unique `receiptHandle`, and starts a `30-second` visibility timeout clock. Worker Pod B cannot see `ord_9821`.
+4. **Side-Effect Execution:** Worker Pod A generates the PDF invoice, uploads it to S3, and dispatches the confirmation email (`~500 ms` total).
+5. **Explicit ACK or Failure Recovery:**
+   - **Happy path:** Worker Pod A calls `ack(receiptHandle)` and the broker deletes `ord_9821` permanently.
+   - **Crash path:** If Worker Pod A dies mid-upload, the `30-second` visibility timeout expires, the broker increments `receiveCount` to `2`, makes `ord_9821` visible again, and Worker Pod B picks it up and completes the job.
+
+## Architecture Diagram
+
+The diagram below shows how a point-to-point message queue absorbs burst traffic and uses lease-based visibility timeouts across competing workers.
+
+<ArchitectureDiagram
+  title="Point-to-Point Message Queue with Competing Consumers and Visibility Leases"
+  caption="Producers receive fast broker ACKs while competing workers pull messages under time-bounded leases. Crashed workers trigger automatic lease expiry and redelivery without data loss."
+>
+```mermaid
+flowchart LR
+  API1["Checkout API 1"] --> Broker["Message Queue Broker (Durable WAL + Replicas)"]
+  API2["Checkout API 2"] --> Broker
+  Broker -->|"Lease 30s (In-Flight)"| W1["Worker 1 (PDF + Email)"]
+  Broker -->|"Lease 30s (In-Flight)"| W2["Worker 2 (PDF + Email)"]
+  Broker -->|"Lease Expired -> Requeue"| W3["Worker 3 (Retry Consumer)"]
+  W1 -->|"ACK Delete"| Broker
+  W2 -->|"ACK Delete"| Broker
+  W1 --> S3["Object Storage (PDFs)"]
+  W2 --> SMTP["Email Provider API"]
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Checkout APIs (Producers):** Validate user requests, persist authoritative state, and push lightweight task descriptors onto the broker without waiting on slow PDF or email I/O.
+- **Queue Broker:** Stores pending and in-flight messages durably across replicas, manages per-message lease timers, tracks delivery attempt counters, and enforces retention limits.
+- **Competing Worker Pool:** Stateless consumers pulling batches or individual jobs. Every message goes to **exactly one** active worker at a time (barring lease timeouts).
+- **Downstream Sinks (Object Storage / Email API):** Operate at their own sustainable concurrency limits protected by worker pool sizing rather than raw internet traffic spikes.
+
+### Failure Behavior
+
+- If **Worker 1 crashes** after receiving a message, no `ACK` arrives; after the `30 s` visibility timeout expires, the broker re-exposes the message to Worker 3.
+- If the **Email Provider API fails transiently**, Worker 2 either sends an explicit `NACK` (requeue with delay) or lets the lease expire, retrying until success or moving the message to a Dead Letter Queue after max attempts.
+- If a **broker leader node fails**, replicated storage promotes a standby node so queued messages survive host restarts.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Comparing Asynchronous Task Transport Options"
+  caption="Choosing the right queueing mechanism depends on peak throughput, operational budget, retention needs, and existing database load."
+  headers={["Dimension", "Synchronous RPC", "PostgreSQL SKIP LOCKED Table", "Managed Point-to-Point Queue (e.g., SQS)", "Distributed Log Broker (e.g., Kafka)"]}
+  rows={[
+    ["Burst Buffering", "None; callers stall or fail immediately", "Moderate; shares IOPS/WAL with live OLTP queries", "High; virtually elastic burst buffer", "Very high; append-only sequential disk I/O"],
+    ["Latency Profile", "Coupled to slowest downstream call", "Polling jitter (~50-500 ms) unless LISTEN/NOTIFY added", "Fast enqueue (~5-15 ms); long-poll delivery", "Sub-10 ms batched enqueue and low-latency pull"],
+    ["Transactional Atomicity", "N/A", "Native ACID commit with business tables", "Requires outbox pattern for DB + queue atomicity", "Requires outbox/CDC for DB + log atomicity"],
+    ["Operational Complexity", "Lowest (zero extra infra)", "Low; reuses existing database up to ~1k jobs/s", "Very low; fully managed leases and scaling", "High; partition planning, rebalancing, broker ops"],
+    ["Message Replay", "None", "Possible if rows soft-deleted, hurts table bloat", "Deleted upon ACK; no built-in replay", "Retained by time/size; multi-consumer replay"]
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Verified production architecture:** **Amazon SQS** implements standard and FIFO point-to-point queues across distributed storage cells, using configurable **visibility timeouts** (default `30 s`, max `12 h`), up to `14 days` of message retention, and `WaitTimeSeconds` up to `20 s` for long polling to eliminate empty-poll billing and CPU waste.
+- **Database-backed queue pattern:** Many early-stage teams (and frameworks like Graphile Worker or GoodJob) run queues directly inside PostgreSQL using `SELECT ... FOR UPDATE SKIP LOCKED` when throughput is under a few hundred jobs per second, gaining single-transaction atomicity with domain tables. At higher scale, frequent row updates and dead-tuple vacuuming (`MVCC` bloat) degrade OLTP database latency, prompting migration to dedicated brokers like SQS, RabbitMQ, or Redis Streams.
+- **Teaching simplification note:** Single-node broker diagrams above simplify multi-AZ replication; production queues partition or replicate messages across at least two or three availability zones so a rack outage never drops pending tasks.
+
+## Code / Pseudocode Example
+
+Below is TypeScript implementing a visibility-timeout queue broker and worker lease loop, including explicit lease renewal (heartbeat) to prevent duplicate execution on slower jobs.
+
+```ts
+interface QueueMessage<T> {
+  id: string;
+  payload: T;
+  attempts: number;
+  visibleAtMs: number;
+  receiptHandle?: string;
+}
+
+export class LeaseQueue<T> {
+  private readonly messages = new Map<string, QueueMessage<T>>();
+  private readonly receiptToId = new Map<string, string>();
+  private seq = 0;
+
+  enqueue(payload: T, nowMs = Date.now()): string {
+    const id = `msg_${++this.seq}`;
+    this.messages.set(id, { id, payload, attempts: 0, visibleAtMs: nowMs });
+    return id;
+  }
+
+  receive(visibilityTimeoutMs: number, nowMs = Date.now()): QueueMessage<T> | null {
+    for (const msg of this.messages.values()) {
+      if (msg.visibleAtMs <= nowMs) {
+        const receiptHandle = `rcpt_${msg.id}_${++this.seq}`;
+        // Clear any expired receipt handle before issuing a new lease
+        if (msg.receiptHandle) {
+          this.receiptToId.delete(msg.receiptHandle);
+        }
+        msg.attempts += 1;
+        msg.visibleAtMs = nowMs + visibilityTimeoutMs;
+        msg.receiptHandle = receiptHandle;
+        this.receiptToId.set(receiptHandle, msg.id);
+        return { ...msg };
+      }
+    }
+    return null;
+  }
+
+  extendLease(receiptHandle: string, extraMs: number, nowMs = Date.now()): boolean {
+    const id = this.receiptToId.get(receiptHandle);
+    if (!id) return false;
+    const msg = this.messages.get(id);
+    if (!msg || msg.receiptHandle !== receiptHandle) return false;
+    msg.visibleAtMs = nowMs + extraMs;
+    return true;
+  }
+
+  ack(receiptHandle: string): boolean {
+    const id = this.receiptToId.get(receiptHandle);
+    if (!id) return false;
+    const msg = this.messages.get(id);
+    if (!msg || msg.receiptHandle !== receiptHandle) return false;
+    this.receiptToId.delete(receiptHandle);
+    this.messages.delete(id);
+    return true;
+  }
+}
+
+export async function runWorkerStep<T>(
+  queue: LeaseQueue<T>,
+  handler: (payload: T) => Promise<void>,
+  leaseMs = 30_000,
+): Promise<boolean> {
+  const msg = queue.receive(leaseMs);
+  if (!msg || !msg.receiptHandle) return false;
+
+  const receipt = msg.receiptHandle;
+  const heartbeat = setInterval(() => {
+    queue.extendLease(receipt, leaseMs);
+  }, Math.floor(leaseMs / 2));
+
+  try {
+    await handler(msg.payload);
+    queue.ack(receipt);
+    return true;
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `enqueue(payload)` assigns a monotonic ID and makes the message immediately visible (`visibleAtMs = nowMs`), returning `id`. `receive(visibilityTimeoutMs)` leases the first visible message, updates `visibleAtMs` into the future, binds a unique `receiptHandle`, and returns a snapshot. `ack(receiptHandle)` verifies that the caller still holds the active `receiptHandle` before deleting the message.
+- **Design rationale:** Checking `msg.receiptHandle === receiptHandle` prevents a stalled Worker 1 (whose lease expired and was reassigned to Worker 2) from accidentally deleting Worker 2's active message! Pairing `runWorkerStep` with a periodic `extendLease` heartbeat keeps long-running jobs leased safely without forcing huge visibility timeouts on fast crashes.
+- **Limitations:** Scanning a `Map` in `receive()` is `O(N)` over in-flight items (a real broker uses an indexed min-heap or timing wheel keyed by `visibleAtMs` for `O(log N)` lease expiry). Also, an in-memory `Map` loses messages on process restart unless backed by a persistent WAL and replicated storage, and `LeaseQueue` lacks a max-attempts Dead Letter Queue cutoff (covered later in Module 6).
+
+## Common Mistakes and Misconceptions
+
+<Warning title="RPC-Over-Queue Anti-Pattern">
+Enqueueing a message and having the synchronous HTTP API block while polling a response queue for completion defeats the entire purpose of asynchronous decoupling. You inherit both synchronous thread exhaustion and queue broker overhead while increasing tail latency. If the client truly needs the result asynchronously, return `202 Accepted` with a status URL, or push completion via WebSockets / Server-Sent Events.
+</Warning>
+
+- **Setting visibility timeout too short:** Choosing a `5-second` timeout for jobs that occasionally take `12 seconds` causes constant duplicate execution storms and downstream database contention.
+- **Assuming FIFO guarantees global speed:** Demanding strict single-queue FIFO ordering forces serial execution unless partitioned by `MessageGroupId`, throttling total worker concurrency down to a single thread.
+- **Polling in a tight `0 ms` loop:** Empty short-polling hammers broker CPU and runs up request costs; always use **long polling** or push-notification triggers.
+- **Using a queue to transfer multi-megabyte blobs:** Passing `25 MB` PDF payloads directly through a message broker exhausts broker RAM and network bandwidth. Store the payload in object storage (`S3`) and pass only a small pointer (`s3://bucket/key`) in the message (**claim-check pattern**).
+
+## Failure Scenarios
+
+1. **Duplicate Delivery After Slow GC Pause or Lease Expiry:** Worker 1 pauses for `35 seconds` during garbage collection while the visibility timeout is `30 seconds`. Worker 2 receives the redelivered message and charges the customer or sends an email; Worker 1 wakes up and finishes too. **Mitigation:** Combine lease heartbeats with **idempotent consumers** (deduplicating on `orderId` or an `idempotency_key` in the target store).
+2. **Unbounded Backlog During Downstream Outage:** An external API goes down for `2 hours` while producers keep writing `1,000 msg/s`, building `7.2 million` messages. **Mitigation:** Configure queue storage limits, retention TTLs, **queue-depth / oldest-message-age alarms**, and graceful shedding or fallback behavior at the edge.
+3. **Database Queue Table Vacuum Collapse:** Using PostgreSQL as a queue at `3,000 updates/sec` without aggressive autovacuum or partitioning bloats the index and stalls unrelated OLTP queries. **Mitigation:** Switch to a dedicated queue broker or partition time-bounded job tables.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="A message queue receives 800 messages/sec steadily during an event while your consumer fleet drains 500 messages/sec. How large is the accumulated queue backlog after 5 minutes (300 seconds)?"
+  options={[
+    "150,000 messages",
+    "90,000 messages",
+    "240,000 messages",
+    "300 messages, because Little's Law stabilizes the depth",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — 90,000 messages.</strong></p>
+    <p>Net queue growth rate equals arrival rate minus drain rate: <code>800 - 500 = 300 messages/sec</code>. Over <code>300 seconds</code> (5 minutes), the backlog reaches <code>300 × 300 = 90,000 messages</code>. Note that Little's Law (<code>L = λW</code>) only describes a <em>stable</em> system where <code>λ &lt; μ</code>; here <code>λ &gt; μ</code>, so queue depth grows linearly over time.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Why do reliable message queues require both a visibility timeout AND a unique receipt handle for every delivery attempt?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A <strong>visibility timeout</strong> prevents silent data loss when a consumer crashes mid-job: if no <code>ACK</code> returns before the lease expires, the broker automatically re-exposes the message for another consumer.</p>
+    <p>A unique <strong>receipt handle</strong> per delivery attempt prevents stale-ACK corruption: if Consumer A stalls past its lease expiry, Consumer B picks up delivery attempt #2 with a new handle. When Consumer A later wakes up and tries to <code>ACK</code> using attempt #1's handle, the broker rejects or ignores the expired handle so Consumer A cannot accidentally delete Consumer B's active in-flight job.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Users report receiving duplicate order confirmation emails whenever your thumbnail/PDF worker pods experience memory pressure and slow down from 1 second to 40 seconds per job. The queue visibility timeout is set to 20 seconds and no worker pods crashed. What is happening and how do you fix it?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause: Lease expiration during live processing.</strong></p>
+    <p>Because processing slowed to <code>40 s</code> while the visibility timeout remained <code>20 s</code>, the queue broker repeatedly concluded the worker died at <code>t = 20 s</code> and redelivered the exact same message to another worker—causing two workers to process and email the same order concurrently.</p>
+    <p><strong>Fixes:</strong> (1) Raise visibility timeout comfortably above expected tail processing time or implement periodic <strong>lease heartbeats</strong> while work is active; (2) make the email/PDF worker <strong>idempotent</strong> (record <code>email_sent</code> keyed by <code>order_id</code> before dispatching, or pass an idempotency key to the email provider); and (3) diagnose why memory pressure doubled job latency (for example, large PDF buffers or OOM throttling).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A video-processing pipeline currently embeds 12 MB raw video previews directly inside queue messages at 200 messages/sec. How much broker ingress bandwidth does this consume, and how should you redesign the message payload?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Current bandwidth:</strong> <code>200 msg/s × 12 MB = 2,400 MB/s</code> (<code>2.4 GB/s</code> or <code>~19.2 Gbps</code>) just for producer ingestion—plus another <code>2.4 GB/s</code> for consumers and replication traffic (<code>7.2 GB/s</code> with RF=3), instantly saturating standard broker NICs and memory.</p>
+    <p><strong>Redesign (Claim-Check Pattern):</strong> Upload the 12 MB media object directly from the API or client (via presigned URL) to <strong>Object Storage (S3/GCS)</strong>, and enqueue only a tiny metadata pointer (~500 bytes, e.g., <code>{`{"jobId":"...","s3Uri":"s3://media/..."}`}</code>). Broker ingress drops to <code>200 × 500 B = 100 KB/s</code>—a <strong>24,000x bandwidth reduction</strong>.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- **Message queues decouple producers and consumers temporally and by rate**, protecting APIs from slow downstream dependencies and buffering traffic bursts.
+- **Competing consumers** pull from a point-to-point queue so each job is processed by one worker, scaling drain capacity horizontally.
+- **Lease-based visibility timeouts + unique receipt handles** prevent message loss on worker crashes while stopping late workers from deleting active retries.
+- **Apply Little's Law (`L = λW`) and net accumulation math (`(λ - μ) × t`)** to size burst disk capacity, worker concurrency, and recovery SLAs—never assume queues heal instantly after a spike.
+</KeyTakeaways>

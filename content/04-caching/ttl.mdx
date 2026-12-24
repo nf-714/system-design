@@ -1,0 +1,410 @@
+---
+title: "Time-to-Live (TTL) and Expiration"
+description: "Master absolute vs. sliding TTLs, lazy vs. probabilistic active expiration internals, working-set memory sizing, and jittered expiration to prevent synchronized expiry cliffs."
+module: "04-caching"
+order: 7
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["why-caching-exists", "redis-and-memcached", "cache-aside", "cache-eviction-policies"]
+tags: ["caching", "ttl", "expiration", "memory-management", "jitter"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish **TTL expiration** (time-bounded correctness and retention) from **cache eviction** (capacity-bounded memory reclamation).
+- Contrast **fixed (absolute)** and **sliding (idle)** TTL semantics and identify when sliding TTL causes silent indefinite staleness.
+- Explain how production caches combine **lazy (passive)** and **probabilistic active** expiration instead of running expensive global timers.
+- Size cache memory footprints using **Little's Law** (`Active Keys = Key Creation Rate × TTL`) and eliminate synchronized expiry cliffs using **TTL jitter** and **soft-vs-hard TTL layering**.
+
+## Introduction
+
+In earlier lessons, you saw how caching moves hot reads from slow disk-backed databases into sub-millisecond RAM and how eviction algorithms (LRU, LFU, W-TinyLFU) decide which items to drop when memory fills up. Yet capacity eviction alone is never enough for production systems. Even if your cache has plenty of free RAM, data in the backing database changes—prices update, permissions are revoked, sessions time out, and temporary promotional campaigns end.
+
+**Time-to-Live (TTL)** assigns every cached entry an explicit expiration deadline. Once that deadline passes, the cache stops serving the entry as fresh data and reclaims its memory. Properly engineered TTLs give you two essential guarantees simultaneously: a **hard upper bound on silent data staleness** when invalidation events fail, and a **predictable working-set memory footprint** that keeps stale one-off keys from starving active data.
+
+## The Problem Before the Solution
+
+Imagine running a B2B SaaS platform whose API gateway caches user permissions (`perm:user:8812`) and ephemeral password-reset tokens (`reset:tok:9f4a`) in Redis without setting any TTL (`PERSIST` / infinite lifetime). Initially, the system passes every functional test and feels blazing fast.
+
+Within weeks, three distinct failures emerge:
+
+1. **Silent permanent staleness ("zombie permissions"):** An enterprise admin revokes a contractor's access in PostgreSQL, triggering a cache `DEL`. During a brief `400 ms` network blip between the auth service and Redis, that `DEL` fails silently. Without a TTL, the revoked contractor retains cached admin access forever—even months after leaving the company.
+2. **Working-set memory bloat:** Every one-time password-reset token, daily analytics export, and single-visit guest cart stays pinned in RAM long after anyone cares about it. As memory fills toward `maxmemory`, Redis begins evicting keys—and under default `volatile-lru` (evict only keys with TTLs), keys without TTLs can never be evicted at all, causing write errors (`OOM command not allowed`).
+3. **The midnight expiry cliff (if fixed TTLs are set naively):** Suppose an engineer notices the memory bloat and runs a nightly batch job at `00:00:00` that pre-warms `80,000` catalog keys with `EX 3600`. Exactly at `01:00:00`, all `80,000` keys expire during the same second, sending a synchronized wave of cache misses directly into PostgreSQL.
+
+Solving these problems requires understanding TTL semantics, engine expiration mechanics, working-set sizing math, and randomized jitter.
+
+## First-Principles Explanation
+
+### Expiration vs. Eviction
+
+Engineers frequently conflate **expiration** and **eviction**, yet they enforce orthogonal invariants:
+
+- **Eviction** is **space-driven**: it triggers only when memory usage reaches `maxmemory` (or a slab pool runs dry), removing valid keys based on access recency/frequency (LRU/LFU).
+- **Expiration** is **time-driven**: it triggers regardless of how much free RAM remains, invalidating a key once its logical lifetime elapses.
+
+Even on an underutilized `64 GiB` Redis cluster sitting at 15% memory utilization, expired keys must become invisible immediately upon crossing their TTL boundary.
+
+### Fixed (Absolute) vs. Sliding (Idle) TTL
+
+Every TTL mechanism answers a different semantic question:
+
+1. **Fixed (Absolute) TTL:** Expiration is anchored to **write time** (`expiresAt = writtenAt + ttl`). Reading the key does *not* extend its lifetime. Use fixed TTLs for **mutable source-of-truth projections** (product prices, user profiles, feature flags, API responses) because you need a strict upper bound on how long stale data can survive.
+2. **Sliding (Idle) TTL:** Expiration resets on every read (`expiresAt = lastAccessedAt + ttl`, e.g., Redis `GETEX key EX 1800` on read). Use sliding TTLs *only* for **ephemeral access-driven state** like user login sessions or active shopping carts, where inactivity defines lifecycle.
+
+<Warning title="Never Use Sliding TTL for Database Projections">
+If you attach a sliding 15-minute TTL to a cached product price or permission record, any item requested at least once every 14 minutes refreshes its own TTL forever. If an invalidation message is ever missed, that stale record can remain pinned in production indefinitely.
+</Warning>
+
+### How Cache Engines Actually Expire Keys
+
+Suppose your Redis instance holds **50 million keys** with distinct TTLs. Why doesn't Redis spawn 50 million timers or maintain a single global sorted timer queue?
+
+- **Naive Global Timer / Min-Heap:** Inserting or updating a TTL costs `O(log N)` heap operations, and firing millions of expirations simultaneously consumes lock/CPU overhead on the critical path.
+- **Passive (Lazy) Expiration:** Whenever a client runs `GET key` (or any read/write command touching `key`), the engine compares `now >= expiresAt` in `O(1)`. If expired, it deletes the key synchronously and returns a cache miss (`nil`). Passive expiration guarantees **never returning an expired key**, at zero background CPU cost—but unaccessed keys stay in memory forever.
+- **Active (Probabilistic) Expiration:** To reclaim memory from keys nobody reads again, Redis maintains a separate per-database `expires` hash table mapping keys with TTLs to millisecond UNIX timestamps. Periodically (default `hz = 10`, i.e. 10 times per second), Redis runs an active expiration loop:
+  1. Sample a random batch (20 keys) from the `expires` dictionary.
+  2. Delete every expired key in that sample.
+  3. If **more than 25%** of the sampled keys were expired, immediately repeat the loop (bounded by a short CPU time slice so client requests are not starved).
+
+Notice the mathematical elegance: if 5% of TTL keys are expired, background CPU stays near zero; if a huge batch expires at once (`>25%`), Redis aggressively sweeps until expired key density falls back under 25%—capping wasted RAM at roughly `<=25%` of TTL-bearing keys without scanning all 50 million entries.
+
+### Soft TTL vs. Hard TTL Layering
+
+Instead of letting a key vanish completely at `T + 300s`, production caches often split expiration into two deadlines stored in the cached envelope:
+
+- **Soft TTL (`softExpireAt = T + 300s`):** Embedded inside the serialized value. When a reader sees `now > softExpireAt`, it knows the payload needs a background refresh—yet can still return the slightly stale value immediately if a peer is already refreshing it.
+- **Hard TTL (`hardExpireAt = T + 1800s`):** Enforced natively by Redis (`EX 1800`). Acts as the absolute safety net if background refreshers fail or the key stops receiving traffic.
+
+### TTL Jitter
+
+Whenever many keys are created or warmed in a batch (`baseTTL = 3600s`), adding uniform random jitter spreads their expiration times smoothly across a window:
+
+`actualTTL = round(baseTTL + uniform(-jitterFraction, +jitterFraction) * baseTTL)`
+
+For instance, `baseTTL = 3600s` with `±15%` jitter produces deadlines evenly distributed across `[3060s, 4140s]`—eliminating synchronized expiration cliffs completely.
+
+## Practical Worked Examples
+
+Let's quantify both **memory sizing via Little's Law** and **expiration smoothing via jitter**.
+
+<Calculation title="Working-Set Memory Sizing via Little's Law" summary="30m TTL: 1.29 GiB · 24h TTL: 61.8 GiB">
+Suppose an authentication service issues ephemeral guest/session tokens at:
+- Creation rate (lambda): 1,200 new tokens/second
+- Per-entry memory footprint (key + value + Redis dict/allocator overhead): 640 bytes
+
+Case 1: TTL = 30 minutes (1,800 seconds)
+Active keys at steady state = lambda * TTL = 1,200 * 1,800 = 2,160,000 keys
+Active data RAM = 2,160,000 * 640 bytes = 1,382,400,000 bytes ≈ 1.29 GiB (1.38 GB decimal)
+
+Accounting for Redis active-expire steady-state lag (up to 25% of TTL keys awaiting sweep):
+Worst-case RAM before aggressive sweep = 1.29 GiB / 0.75 ≈ 1.72 GiB
+
+Case 2: Engineer changes TTL to 24 hours (86,400 seconds) "for convenience"
+Active keys at steady state = 1,200 * 86,400 = 103,680,000 keys
+Active data RAM = 103,680,000 * 640 bytes = 66,355,200,000 bytes ≈ 61.8 GiB!
+Memory cost increases 48x linearly with TTL (86,400 / 1,800 = 48).
+</Calculation>
+
+Look at how directly **Little's Law (`N = λ × W`)** governs cache capacity: doubling TTL doubles steady-state RAM consumption for write-once or unique-key workloads (sessions, trace IDs, idempotency keys, search query variants).
+
+Now let's calculate the impact of **TTL Jitter** on a nightly catalog pre-warmer:
+
+<Calculation title="Synchronized Expiry Cliff vs. Jittered Expiration" summary="60,000 req/s cliff -> 55.6 req/s steady">
+Suppose a batch warmer populates 60,000 popular product keys at 00:00:00 UTC.
+
+Without jitter (fixed TTL = 3,600 s):
+- All 60,000 keys expire at 01:00:00 UTC in the same 1-second bucket.
+- If active traffic requests those items within a 2-second window:
+  Peak expiration miss wave = 60,000 / 2 = 30,000 DB misses/sec!
+
+With ±15% uniform jitter (baseTTL = 3,600 s, jitter = ±540 s):
+- Expiration window spans [3,060 s, 4,140 s] -> width = 1,080 seconds.
+- Uniform expiration rate = 60,000 keys / 1,080 s ≈ 55.6 expirations/second.
+- Peak miss wave reduction = 30,000 / 55.6 ≈ 540x smoother load on the database!
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Trace how a single cache key moves through its full TTL lifecycle in a dual-path cache engine with soft/hard TTLs and jitter:
+
+1. **Write with Jitter & Envelope:** On a cache miss at `t = 0s`, the API queries PostgreSQL, wraps the payload in `{ data, softExpireAt: now + 300s }`, computes a jittered Redis hard TTL (`1800s ± 10%` -> e.g. `1912s`), and writes `SET item:42 <envelope> EX 1912`.
+2. **Fresh Hit (`0s <= t < 300s`):** Readers call `GET item:42`. Redis checks its `expires` dict (`now < 1912s`), returns the envelope in `0.6 ms`. The application sees `now < softExpireAt` and returns `data` directly.
+3. **Soft-Expired Hit (`300s <= t < 1912s`):** At `t = 305s`, a reader retrieves the envelope from Redis (`now < 1912s`, so Redis still returns it). The app detects `now >= softExpireAt`, acquires a short non-blocking refresh lease, schedules an asynchronous DB reload in the background, and immediately returns the slightly stale `data` to the user without blocking.
+4. **Hard Expiration — Passive Path (`t >= 1912s`):** Suppose traffic stopped at `t = 400s`, so no soft refresh occurred. At `t = 2500s`, a user finally requests `item:42`. Redis checks `expires` on `GET`, sees `2500 >= 1912`, deletes `item:42` synchronously, and returns `nil`.
+5. **Hard Expiration — Active Path (if never read again):** If nobody requests `item:42` after `t = 400s`, Redis's background `activeExpireCycle` randomly samples `item:42` from `expires` after `1912s`, sees it expired, deletes both the data entry and its `expires` entry, and frees the RAM back to `jemalloc`.
+
+## Architecture Diagram
+
+The diagram below illustrates how passive read checks, probabilistic active sweeping, and soft-vs-hard TTL envelopes work together inside a modern caching tier.
+
+<ArchitectureDiagram
+  title="Dual-Path Expiration and Soft/Hard TTL Lifecycle"
+  caption="Reads verify expiration lazily in O(1) on the request path while a bounded random sampler reclaims unaccessed expired keys in the background; soft TTL metadata triggers non-blocking refreshes before hard expiration."
+>
+```mermaid
+flowchart LR
+  Client["Application Client"] -->|"1. GET key"| Engine["Cache Engine (Dict + Expires Table)"]
+  Engine -->|"2. Passive Check: now >= hardTTL?"| Lazy{"Hard Expired?"}
+  Lazy -->|"Yes: Delete & Return nil"| DB["Origin Database"]
+  Lazy -->|"No: Return Envelope"| SoftCheck{"now >= softTTL?"}
+  SoftCheck -->|"No (Fresh)"| Client
+  SoftCheck -->|"Yes (Serve Stale + Async Refresh)"| Client
+  SoftCheck -.->|"Async Recompute (Non-Blocking)"| DB
+  DB -->|"3. SET EX (HardTTL + Jitter)"| Engine
+  Reaper["Background Active Reaper (10 Hz)"] -->|"Sample 20 TTL Keys"| Engine
+  Reaper -->|"If >25% Expired: Repeat Cycle"| Engine
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Cache Engine (Main Dict + Expires Table):** Stores key-value entries alongside a dedicated `expires` hash index holding absolute UNIX millisecond timestamps. Keeping absolute timestamps ensures keys continue aging out accurately even across snapshot reloads or clock restarts.
+- **Passive Check Gate:** Intercepts every read/mutation command and lazily deletes expired keys in `O(1)` before returning `nil`, guaranteeing strong time-bound visibility without scanning other keys.
+- **Background Active Reaper:** Periodically samples small random batches from the `expires` table rather than performing an expensive full scan. Adapts effort dynamically whenever expired key density crosses 25%.
+- **Soft-TTL Application Handler:** Decouples user latency from hard expiration by serving acceptable slightly-stale data while refreshing asynchronously.
+
+### Data Flow, Scaling, and Failure Behavior
+
+- **Communication patterns:** All hot-path reads are single synchronous round-trips (`~0.5–1 ms` over persistent TCP). Soft-TTL refreshes happen out-of-band without adding tail latency.
+- **Scaling behavior:** Because active sampling inspects a fixed sample size (`20` keys per cycle) regardless of total keyspace size, active expiration CPU cost remains `O(1)` per tick even as keys scale from `100,000` to `100,000,000`.
+- **Failure behavior:** If background soft-TTL refreshes fail while PostgreSQL recovers from a 2-minute outage, the hard TTL buffer (`1800s`) keeps the cache serving slightly stale values instead of collapsing into 100% miss traffic. If Redis crashes and restarts from an RDB snapshot, absolute expiry timestamps mean stale snapshots automatically discard expired keys on reload.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="TTL Strategy Comparison"
+  caption="Choosing a TTL model trades off worst-case data staleness, working-set RAM cost, hit ratio, and operational protection against expiry spikes."
+>
+
+| Strategy | Staleness Bound | Memory Footprint | Cache Hit Rate | Expiry Spike Risk | Best Use Case |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Short Fixed TTL (e.g. 30–60s)** | Tight (`<=60s`) | Lowest (`λ × 60s`) | Lower (frequent cold misses) | High if keys batch-warmed | Fast-changing leaderboards, availability checks |
+| **Long Fixed TTL (e.g. 24h) + Invalidation** | Bounded only by 24h if `DEL` fails | High (`λ × 86,400s`) | Very high (`99%+`) | Low unless batch-loaded | User profiles, catalog metadata with CDC/events |
+| **Sliding (Idle) TTL** | Unbounded for hot keys! | Variable (`active × idleTTL`) | High for active sessions | Low (naturally staggered) | Auth sessions, rate-limit sliding windows, ephemeral carts |
+| **Jittered Fixed TTL (`base ± 15%`)** | Bounded by `base × 1.15` | Same average as fixed | High, predictable | Very low (smooth decay) | Batch-warmed caches, periodic config syncs |
+| **Soft TTL + Hard TTL** | `softTTL` typical, `hardTTL` max | Higher (`hardTTL` retention) | Near 100% for hot keys | Near zero (async refresh) | High-QPS read views, homepages, resilient APIs |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified Redis internals:** Redis stores key expirations in a dedicated per-DB dictionary (`expires`) as **absolute millisecond UNIX timestamps** (`PEXPIREAT` internally). As documented in Redis internals, passive checks happen in `expireIfNeeded()`, and `activeExpireCycle()` samples `20` keys per DB per cycle (repeating immediately if >25% were expired, capped by a CPU time budget tuned by `active-expire-effort`). Note an important operational quirk: plain `SET key value` **removes** any existing TTL unless `KEEPTTL` is explicitly passed! Also, Redis only supported per-top-level-key TTLs for years until Redis 7.4 added hash-field expiration (`HEXPIRE`).
+- **Verified Memcached internals:** Memcached allocates fixed slab classes, checks expiration lazily on `get`, and runs a background **LRU crawler** (`lru_crawler`) that walks slab tails to reclaim expired items without keeping a secondary hash index.
+- **Teaching simplification:** In single-process examples (like the TypeScript store below), engineers sometimes reach for `setTimeout` per key. In real servers with millions of keys, creating millions of OS/runtime timer handles exhausts memory and stalls the event loop—always prefer stored timestamps with lazy checks plus bounded random sampling, or hierarchical timing wheels.
+
+## Code / Pseudocode Example
+
+Below is a self-contained TypeScript cache engine module illustrating **jittered TTL computation**, **passive expiration**, **Redis-style bounded probabilistic active sweeping**, and **soft-vs-hard TTL retrieval**.
+
+```ts
+export interface SoftEnvelope<T> {
+  value: T;
+  softExpiresAtMs: number;
+}
+
+interface CacheRecord<T> {
+  envelope: SoftEnvelope<T>;
+  hardExpiresAtMs: number;
+}
+
+/**
+ * Adds symmetric uniform jitter around baseTtlSec (clamped to >= 1 second)
+ * so batch-populated keys do not expire simultaneously.
+ */
+export function computeJitteredTtlSec(
+  baseTtlSec: number,
+  jitterRatio = 0.15,
+  rng: () => number = Math.random,
+): number {
+  const clampedRatio = Math.max(0, Math.min(0.5, jitterRatio));
+  const delta = (rng() * 2 - 1) * clampedRatio * baseTtlSec;
+  return Math.max(1, Math.round(baseTtlSec + delta));
+}
+
+export class TtlCacheStore<T> {
+  private readonly store = new Map<string, CacheRecord<T>>();
+  private readonly expiresIndex = new Map<string, number>();
+
+  setWithSoftAndHardTtl(
+    key: string,
+    value: T,
+    softTtlSec: number,
+    hardTtlSec: number,
+    nowMs: number = Date.now(),
+  ): void {
+    const jitteredHardSec = computeJitteredTtlSec(hardTtlSec, 0.15);
+    const effectiveHardSec = Math.max(softTtlSec + 1, jitteredHardSec);
+
+    const softExpiresAtMs = nowMs + softTtlSec * 1000;
+    const hardExpiresAtMs = nowMs + effectiveHardSec * 1000;
+
+    this.store.set(key, {
+      envelope: { value, softExpiresAtMs },
+      hardExpiresAtMs,
+    });
+    this.expiresIndex.set(key, hardExpiresAtMs);
+  }
+
+  /**
+   * Passive (lazy) expiration check on read + soft-expiration signal.
+   */
+  get(
+    key: string,
+    nowMs: number = Date.now(),
+  ): { value: T; needsBackgroundRefresh: boolean } | null {
+    const record = this.store.get(key);
+    if (!record) return null;
+
+    // Passive hard-TTL enforcement in O(1)
+    if (nowMs >= record.hardExpiresAtMs) {
+      this.store.delete(key);
+      this.expiresIndex.delete(key);
+      return null;
+    }
+
+    return {
+      value: record.envelope.value,
+      needsBackgroundRefresh: nowMs >= record.envelope.softExpiresAtMs,
+    };
+  }
+
+  /**
+   * Redis-style probabilistic active expiration cycle.
+   * Samples `sampleSize` keys; repeats up to `maxRounds` if >25% were expired.
+   */
+  runActiveExpireCycle(
+    sampleSize = 20,
+    maxRounds = 8,
+    nowMs: number = Date.now(),
+  ): number {
+    let totalDeleted = 0;
+
+    for (let round = 0; round < maxRounds; round++) {
+      const keys = Array.from(this.expiresIndex.keys());
+      if (keys.length === 0) break;
+
+      const batchCount = Math.min(sampleSize, keys.length);
+      let expiredInBatch = 0;
+
+      for (let i = 0; i < batchCount; i++) {
+        const randomKey = keys[Math.floor(Math.random() * keys.length)];
+        const expMs = this.expiresIndex.get(randomKey);
+        if (expMs !== undefined && nowMs >= expMs) {
+          this.store.delete(randomKey);
+          this.expiresIndex.delete(randomKey);
+          expiredInBatch++;
+          totalDeleted++;
+        }
+      }
+
+      // Stop sweeping once expired density drops at or below 25%
+      if (expiredInBatch / batchCount <= 0.25) {
+        break;
+      }
+    }
+
+    return totalDeleted;
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `setWithSoftAndHardTtl` accepts a key, payload, soft TTL, and hard TTL, returning nothing while jittering the hard TTL around ±15%. `get` returns `{ value, needsBackgroundRefresh }` if still valid under `hardExpiresAtMs`, or `null` if missing/expired. `runActiveExpireCycle` returns the count of deleted keys.
+- **Design rationale:** Separating `expiresIndex` mirrors Redis's dedicated expiry dictionary so keys without TTLs don't waste sampling cycles, while the 25% threshold adapts CPU usage automatically to expiration bursts.
+- **Limitations:** Calling `Array.from(this.expiresIndex.keys())` is `O(N)` in JavaScript's `Map`; production C implementations (like Redis `dictGetSomeKeys`) index directly into hash-table buckets in `O(1)` per sample. Additionally, `needsBackgroundRefresh` here requires a singleflight/lock guard in the caller so only one async refresh runs per soft-expired key.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Overwriting Keys Without KEEPTTL Silently Creates Immortal Keys">
+In Redis, executing <code>SET session:123 payload</code> on a key that previously had a 30-minute TTL <strong>strips the TTL completely</strong>, turning it into a permanent key (<code>TTL = -1</code>). Always pass <code>EX</code>, <code>PX</code>, or <code>KEEPTTL</code> on updates.
+</Warning>
+
+- **Mixing clock sources across hosts (`EXPIREAT` drift):** If App Server A's clock lags NTP by 45 seconds and sets `EXPIREAT` using local wall-clock time, keys expire 45 seconds early or late relative to Redis. Prefer relative durations (`EX` / `PX`) unless synchronized epoch deadlines are mandatory.
+- **Assuming `TTL` prevents OOM under high write bursts:** TTL only bounds memory at *steady state* (`λ × TTL`). If a sudden bot attack pushes creation rate `λ` from `1,000/s` to `50,000/s`, memory still spikes `50×` before TTLs expire—always configure `maxmemory` and a safe eviction policy (`allkeys-lru` or `volatile-lru`) alongside TTLs.
+- **Using identical TTLs across dependent objects:** Caching a parent index for 10 minutes and child objects for 1 minute creates broken references or redundant misses; align dependent TTL tiers deliberately.
+
+## Failure Scenarios
+
+1. **Clock Jump / NTP Step on `EXPIREAT` Keys:** If a Redis server's system clock jumps forward by 1 hour due to misconfigured NTP or VM resume, millions of keys storing absolute UNIX expiry timestamps suddenly appear expired simultaneously, triggering massive active sweeps and cache misses. **Mitigation:** Run monotonic NTP slewing (`chrony`), jitter TTLs, and protect the database with stampede guards.
+2. **Zombie Keys Under `volatile-lru`:** Engineers write `80%` of keys without TTLs and `20%` with TTLs under `maxmemory-policy volatile-lru`. When memory fills up, Redis can only evict the 20% TTL-bearing keys—and once those are gone, writes fail with `OOM`. **Mitigation:** Default to `allkeys-lru` / `allkeys-lfu` unless non-TTL keys are genuinely critical state, or enforce mandatory TTLs at the cache client wrapper.
+3. **High Active-Expire CPU Stall:** If 10 million keys expire at the exact same second and active expiration sweeps aggressively, single-threaded Redis latency spikes briefly. **Mitigation:** Always apply ±10–20% TTL jitter on batch writes.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An e-commerce API caches product pricing data in Redis with a 10-minute sliding TTL (resetting the TTL on every read). Invalidations are sent on price updates via fire-and-forget cache DEL. What hidden risk does this design introduce?"
+  options={[
+    "Redis will reject reads after 10 minutes if memory reaches 50%",
+    "Popular products read every few minutes never expire, so a single dropped DEL leaves stale pricing indefinitely",
+    "Sliding TTL causes O(log N) latency on every GET command",
+    "Memcached slab allocators cannot store fixed-size integers with sliding TTLs",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Popular products read every few minutes never expire, so a single dropped DEL leaves stale pricing indefinitely.</strong></p>
+    <p>Sliding (idle) TTL resets the expiration timer on every access. For hot items (which are precisely the items where wrong prices hurt the business most!), the key never sits idle for 10 minutes. Any transient network failure or crash that drops an invalidation <code>DEL</code> leaves the wrong price cached permanently. Mutable database projections must always use a <strong>fixed (absolute) TTL</strong> so staleness remains strictly bounded.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A URL-shortening analytics cache logs 2,500 unique link-click tokens per second. Each entry takes 512 bytes in Redis (including key and allocator overhead). How much steady-state data RAM is required if TTL is 1 hour (3,600 s) versus 12 hours (43,200 s)? Ignore replication."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Apply <strong>Little's Law</strong> (<code>Active Keys = Arrival Rate × TTL</code>):</p>
+    <ul>
+      <li><strong>At 1-hour TTL (3,600 s):</strong> <code>2,500 × 3,600 = 9,000,000</code> active keys. Memory = <code>9,000,000 × 512 B = 4,608,000,000 bytes ≈ 4.29 GiB</code> (4.61 GB decimal).</li>
+      <li><strong>At 12-hour TTL (43,200 s):</strong> <code>2,500 × 43,200 = 108,000,000</code> active keys. Memory = <code>108,000,000 × 512 B = 55,296,000,000 bytes ≈ 51.50 GiB</code> (55.30 GB decimal).</li>
+    </ul>
+    <p>Note that in Redis, you should also budget up to ~25–33% extra headroom for keys awaiting probabilistic active expiration plus fragmentation overhead before hitting <code>maxmemory</code>.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why does Redis combine passive expiration on key lookup with periodic random 20-key sampling instead of scanning the entire keyspace or maintaining a global priority queue of timers?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Scanning millions of keys on a single-threaded event loop would block client traffic for hundreds of milliseconds, violating sub-millisecond latency SLOs. Maintaining a global min-heap adds <code>O(log N)</code> memory and CPU overhead to every TTL mutation.</p>
+    <p>Instead, <strong>passive checks</strong> guarantee correctness in <code>O(1)</code> whenever an expired key is actually read, while <strong>bounded random sampling</strong> (20 keys per cycle, repeating only if more than 25% are expired) bounds stale unaccessed RAM to ~25% of TTL keys using constant <code>O(1)</code> work per tick regardless of database size.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Every Monday at 06:00 UTC, your cron job pre-populates 120,000 homepage recommendation keys with a 2-hour TTL. At 08:00 UTC, database CPU spikes to 98% and API latency jumps 15x for 90 seconds. Explain the root cause and propose two complementary fixes."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause:</strong> All 120,000 keys received the exact same 7,200-second TTL during the 06:00 batch run, creating a <strong>synchronized expiration cliff</strong> at 08:00 UTC. Thousands of concurrent user requests missed the cache simultaneously and flooded the database.</p>
+    <p><strong>Complementary fixes:</strong></p>
+    <ul>
+      <li><strong>Add ±15–20% TTL jitter:</strong> Randomize TTLs between 6,120 s and 8,280 s (a 2,160-second spread), flattening expiration load from 120,000 keys in seconds to ~55 keys/sec.</li>
+      <li><strong>Layer Soft TTL + Hard TTL (or pre-warm before expiry):</strong> Keep a 2-hour soft TTL inside the payload with a 4-hour hard Redis TTL (or re-run the warmer at 07:45 UTC before expiry), so reads never block waiting on synchronous database rebuilds.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- TTL expiration enforces time-bounded staleness and memory retention independently of capacity-based eviction (LRU/LFU).
+- Use **fixed (absolute) TTLs** for mutable database projections; reserve **sliding (idle) TTLs** strictly for session-like ephemeral state.
+- Production engines combine **passive O(1) read checks** with **bounded probabilistic active sweeping** (sampling random TTL keys and repeating when more than 25% are expired).
+- Size cache RAM directly via **Little's Law** (`Creation Rate × TTL`), always add **±10–20% TTL jitter** on batch loads, and consider **Soft + Hard TTL** envelopes for zero-stall refreshes.
+</KeyTakeaways>

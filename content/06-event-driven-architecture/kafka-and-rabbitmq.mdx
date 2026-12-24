@@ -1,0 +1,343 @@
+---
+title: "Kafka and RabbitMQ"
+description: "Compare RabbitMQ's smart-broker AMQP queue architecture against Apache Kafka's distributed commit log, covering zero-copy I/O, offsets, ISR replication, retention disk math, and partition sizing."
+module: "06-event-driven-architecture"
+order: 4
+difficulty: "intermediate"
+readingTime: 19
+prerequisites: ["message-queues", "producers-and-consumers", "pub-sub", "replication", "partitioning-and-sharding"]
+tags: ["kafka", "rabbitmq", "commit-log", "amqp", "partitions", "retention", "isr"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Contrast RabbitMQ's **"smart broker, dumb consumer"** routing queue model with Apache Kafka's **"dumb broker, smart consumer"** append-only commit log.
+- Explain how Kafka achieves massive sustained throughput using **sequential disk I/O**, **OS page cache**, and **zero-copy `sendfile()`**, and why messages remain **replayable**.
+- Calculate **Kafka partition counts** from peak ingress throughput and consumer parallelism, and estimate **multi-day retention disk storage** with compression and replication.
+- Understand RabbitMQ **exchange routing** (`direct`, `fanout`, `topic`, `headers`), **Quorum Queues (Raft)**, and why large backlogs hurt traditional queue brokers differently than log brokers.
+
+## Introduction
+
+In technical interviews and production architecture reviews, **Kafka** and **RabbitMQ** are frequently lumped together as "message brokers." Yet under the hood, they represent two radically different system architectures optimized for different workloads.
+
+**RabbitMQ** is a general-purpose **message queue broker** built around AMQP 0-9-1: it performs sophisticated message routing inside the broker, tracks every message's acknowledgment state individually, pushes messages to consumers, and **deletes messages once acknowledged**. **Apache Kafka** is a **distributed, partitioned, append-only commit log**: it keeps routing minimal, writes immutable segments sequentially to disk, retains data for configurable time or size windows *even after consumers read it*, and delegates offset tracking to consumers.
+
+Choosing the wrong one—such as using RabbitMQ for `500,000 events/sec` multi-day event replay or using Kafka for complex per-message priority routing across `50,000` ephemeral reply queues—creates painful operational bottlenecks.
+
+## The Problem Before the Solution
+
+Consider two real engineering systems built with the wrong broker:
+
+1. **System A (Analytics Firehose on Classic Queue Broker):** A clickstream platform pushes `100,000 events/sec` into a single queue broker while a downstream ETL batch job goes down for `4 hours` (`1.44 billion` queued messages, `~1.7 TB`). In a traditional memory-first queue tracking per-message state, paging hundreds of millions of messages to disk destroys broker throughput, stalls unrelated queues, and crashes nodes under memory pressure—and even after recovery, a newly launched ML feature pipeline **cannot replay** yesterday's events because acknowledged messages were deleted!
+2. **System B (Complex Multi-Criteria Task Routing on a Partitioned Log):** A logistics engine needs per-task priority queues, arbitrary routing on 4 dynamic header predicates (`region`, `carrier`, `hazmat`, `sla_tier`), per-message delayed retries (`30 s`, `5 min`, `1 h`), and `20,000` tenant-specific worker queues. Modeling `20,000` independent queues as `20,000` Kafka topics/partitions fragments disk writes, bloats controller metadata, and lacks native per-message priority or arbitrary routing keys without running extra broker proxies.
+
+Understanding each broker's internal storage and coordination model prevents both mismatches.
+
+## First-Principles Explanation
+
+### 1. RabbitMQ Architecture: Smart Broker, Stateful Queues
+
+RabbitMQ follows the **exchange -> binding -> queue -> consumer** pipeline:
+
+- **Exchanges:** Producers never publish directly to a queue; they publish to an **Exchange**, which evaluates routing rules:
+  - **Direct Exchange:** Exact match on `routing_key` (task dispatch).
+  - **Fanout Exchange:** Broadcasts every message to all bound queues (Pub/Sub).
+  - **Topic Exchange:** Wildcard pattern match (`orders.*.eu`, `payments.#`) on dot-delimited routing keys.
+  - **Headers Exchange:** Matches arbitrary message header key-value predicates.
+- **Per-Message Lifecycle Tracking:** The queue tracks whether each message is `ready` or `unacked`. Upon receiving `basic.ack`, RabbitMQ deletes the message; on `basic.nack` or consumer disconnect, it requeues immediately.
+- **Push + Credit Flow Control:** RabbitMQ pushes messages to consumers bounded by `basic.qos` (`prefetch_count`), keeping latency sub-millisecond to low-millisecond when queues stay shallow.
+- **High Availability (`Quorum Queues`):** Modern RabbitMQ uses **Quorum Queues** backed by the **Raft consensus algorithm** across broker nodes so committed queue entries survive node crashes without split-brain data loss (replacing older, error-prone Classic Mirrored Queues).
+
+### 2. Apache Kafka Architecture: Partitioned Commit Log
+
+Kafka strips routing complexity out of the broker and optimizes ruthlessly for high-throughput sequential I/O:
+
+- **Topics and Partitions:** A **Topic** is split into `P` ordered, immutable **Partitions**. Each partition is an append-only sequence of fixed-size **log segments** on disk (e.g., `1 GB` `.log` files plus sparse `.index` and `.timeindex` files).
+- **Sequential I/O and OS Page Cache:** Appending to the end of a file is `O(1)` sequential disk I/O—bypassing random B-tree seeks. Instead of maintaining an application-level JVM object heap cache per message (which triggers garbage-collection pauses), Kafka relies directly on the **Linux OS page cache** and uses **`sendfile()` zero-copy** system calls to transfer bytes straight from kernel page cache to the network socket NIC without copying into user-space memory!
+- **Consumer Offsets & Replayability:** Kafka does **not** delete messages when a consumer reads them. Each consumer group simply stores a single integer **offset** (e.g., `offset = 94,812,004`) inside an internal compacted topic (`__consumer_offsets`). Reading old data is just seeking an offset back in time—allowing multiple independent consumer groups (`Fraud`, `Search`, `Data Lake`, `Replay Debugger`) to read the exact same log concurrently at completely different speeds.
+- **Replication (`ISR`) and Consensus (`KRaft`):** Each partition has 1 **Leader** and `RF - 1` **Followers**. Followers continuously pull from the leader; followers caught up within `replica.lag.time.max.ms` belong to the **In-Sync Replicas (`ISR`)** set. Combined with `acks=all` and `min.insync.replicas=2` (for `RF=3`), writes survive broker failures cleanly. Modern Kafka replaces ZooKeeper with **KRaft** (embedded Raft metadata quorum) to manage cluster leadership and metadata.
+
+<Callout type="info" title="Why Keeping Queues Shallow Matters in RabbitMQ vs Kafka">
+In RabbitMQ, large multi-gigabyte backlogs degrade performance because the broker maintains per-message state indexes and eventually pages messages between RAM and disk under memory alarms. In Kafka, storing `10 TB` of backlog across 7 days costs virtually zero extra RAM—healthy real-time consumers read straight from hot OS page cache while a lagging backfill consumer reads sequentially from NVMe SSD without disturbing active producers.
+</Callout>
+
+## Practical Worked Examples
+
+Let's size a production **Apache Kafka cluster** for a high-throughput event pipeline from first principles—calculating **disk retention capacity** and **minimum partition count**.
+
+<Calculation title="Kafka Retention Disk Sizing and Partition Count Estimation" summary="54.43 TB cluster NVMe · 120 partitions across 6 brokers">
+
+**Workload Requirements:**
+- Average ingestion rate: `50,000 events/sec` · Peak ingestion rate: `150,000 events/sec`
+- Uncompressed event size: `1,200 bytes` · Producer `zstd` compression (`2.5x` ratio) -> `480 bytes` stored/event
+- Retention period: `7 days` (`604,800 seconds`) · Replication Factor (`RF`): `3`
+
+**1. 7-Day Cluster Disk Sizing:**
+- Daily event count (avg): `50,000 × 86,400 = 4,320,000,000 events/day`
+- Daily uncompressed volume: `4.32 × 10^9 × 1,200 B = 5.184 TB/day`
+- Daily compressed volume: `5.184 TB ÷ 2.5 = 2.0736 TB/day`
+- 7-day single-replica volume: `2.0736 TB × 7 = 14.5152 TB`
+- With `RF = 3` (1 leader + 2 followers): `14.5152 TB × 3 = 43.5456 TB`
+- Adding `25%` headroom (sparse `.index` files, segment roll slack, spike safety): `43.5456 × 1.25 = 54.43 TB` cluster NVMe storage!
+
+**2. Minimum Partition Count (`max(write_bound, consumer_bound)`):**
+- Peak compressed ingress: `150,000 × 480 B = 72 MB/s` (`180 MB/s` uncompressed)
+- Write-throughput bound (target `10 MB/s` compressed per partition): `ceil(72 ÷ 10) = 8 partitions`
+- Consumer-parallelism bound: suppose each consumer pod sustains `1,500 events/sec` (including downstream DB/HTTP work). Peak drain requires `ceil(150,000 ÷ 1,500) = 100 concurrent consumers` -> **at least `100` partitions!**
+- **Provisioning Choice:** `120` partitions across `6` brokers (`10 TB` NVMe each = `60 TB` usable disk). Each broker leads `20` partitions (`12 MB/s` compressed ingress/broker) and holds `60` total partition replicas (`~9.07 TB` disk/broker), staying well below partition-per-broker limits.
+
+</Calculation>
+
+<WorkedExample title="Why RabbitMQ Still Wins When Per-Message Routing or Priority Matters">
+Suppose you build a customer support SLA router that handles `3,000 tasks/sec` across `500` dynamic priority/skill queues (`vip-billing`, `eu-legal`, `tier1-chat`), where urgent tickets must jump ahead of bulk background audits and completed tasks should vanish immediately after acknowledgment. In RabbitMQ, a single Topic Exchange routes messages across `500` native priority queues cleanly with sub-millisecond push dispatch (`basic.qos`), taking `~2–4` modest nodes. Trying to emulate dynamic priority jumping and `500` tiny sparse queues across Kafka partitions is awkward and wastes file descriptors and batching efficiency.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Compare what happens internally to **one message** in RabbitMQ versus Kafka:
+
+1. **RabbitMQ Flow:**
+   - Producer publishes message with `routing_key = "orders.eu.paid"` to exchange `orders_tx` (`topic` type).
+   - Exchange inspects binding table: matches `eu-fulfillment-q` (`orders.eu.*`) and `audit-q` (`orders.#`). Copies reference into both queues.
+   - `eu-fulfillment-q` pushes message down an open AMQP channel to Worker 1 (only if Worker 1 has unacked count under `prefetch = 20`).
+   - Worker 1 executes fulfillment and sends `basic.ack(deliveryTag)`. RabbitMQ **deletes** the reference from `eu-fulfillment-q`. Another service joining tomorrow **cannot** read yesterday's orders.
+2. **Kafka Flow:**
+   - Producer hashes `key = "ord_5512"` (`murmur2(key) % 120 = partition 47`), compresses a batch of 80 records, and sends it to the Leader of Partition 47 on Broker 3 (`acks=all`).
+   - Broker 3 writes the compressed batch sequentially to the active segment file (`00000000000094810000.log`) in OS page cache. Followers on Brokers 1 and 5 pull and append the batch, then ACK to Broker 3 (`min.insync.replicas=2`).
+   - Broker 3 returns base offset `94810080` to Producer.
+   - Consumer Group `fulfillment` polls Partition 47 at offset `94810080` (`sendfile()` streams directly from kernel page cache to socket!). Later, a brand-new `ml-training` group starts at offset `0` and replays all 7 days of retained segments independently without impacting `fulfillment`.
+
+## Architecture Diagram
+
+The diagram below contrasts RabbitMQ's exchange-driven deletion queue model against Kafka's partitioned, offset-tracked commit log.
+
+<ArchitectureDiagram
+  title="RabbitMQ Exchange-Queue Model vs Kafka Partitioned Commit Log"
+  caption="RabbitMQ routes flexibly inside the broker and deletes messages on ACK; Kafka appends sequentially to replicated partition logs and lets multiple independent consumer groups read at separate offsets."
+>
+```mermaid
+flowchart LR
+  subgraph RMQ["RabbitMQ (Smart Broker / Delete on ACK)"]
+    RP["Producer"] --> EX["Topic Exchange (Routing Keys)"]
+    EX -->|"orders.eu.*"| RQ1["EU Quorum Queue (Raft)"]
+    EX -->|"orders.#"| RQ2["Audit Quorum Queue (Raft)"]
+    RQ1 -->|"Push (prefetch=20)"| RW1["Worker Pool A"]
+    RW1 -->|"basic.ack -> Delete"| RQ1
+  end
+
+  subgraph KFK["Apache Kafka (Partitioned Commit Log / Retain & Replay)"]
+    KP["Producer (Batch + Key Hash)"] --> KL0["Partition 0 Leader (Append Log + Page Cache)"]
+    KL0 -->|"ISR Replicate"| KF0["Partition 0 Followers"]
+    KL0 -->|"Zero-Copy Pull (Offset 950)"| KG1["Consumer Group A (Realtime)"]
+    KL0 -->|"Zero-Copy Pull (Offset 120)"| KG2["Consumer Group B (Replay / ETL)"]
+  end
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **RabbitMQ Exchanges & Quorum Queues:** Centralize routing predicates and track explicit per-message delivery state across Raft consensus replicas.
+- **RabbitMQ Workers:** Stay lightweight ("dumb consumer")—simply receive pushed deliveries up to `prefetch` and reply `ack` or `nack`.
+- **Kafka Partition Leaders & ISR Followers:** Append immutable compressed record batches sequentially, serve reads via kernel page cache (`sendfile`), and retain segments for time/size TTLs regardless of consumption.
+- **Kafka Consumer Groups (`Group A`, `Group B`):** Track their own offsets independently, enabling concurrent real-time processing and historical backfill/replay on the same data stream.
+
+### Failure Behavior
+
+- If a **Kafka Consumer Group** hits a bug that corrupts downstream state, engineers fix the bug, reset that group's committed offset back `6 hours`, and replay clean events from the retained log—impossible in a destructive queue.
+- If a **Kafka Broker** dies, the KRaft controller promotes an **ISR follower** to partition leader in milliseconds; with `acks=all` and `min.insync.replicas=2`, zero acknowledged messages are lost.
+- If a **RabbitMQ Quorum Queue Leader** fails, Raft elects a new leader from the remaining majority quorum (`2 of 3` nodes) and automatically re-delivers any unacknowledged messages.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Kafka vs RabbitMQ Architectural Comparison"
+  caption="Select based on routing flexibility vs sustained log throughput, replay requirements, and operational complexity."
+  headers={["Architectural Dimension", "Apache Kafka", "RabbitMQ (with Quorum Queues)"]}
+  rows={[
+    ["Storage & Retention Model", "Append-only partitioned log retained by time/size; replayable", "Queue state per message; deleted on ACK (RabbitMQ Streams adds log mode)"],
+    ["Throughput Ceiling", "Hundreds of thousands to millions of msgs/sec via sequential I/O & zero-copy", "Tens of thousands of msgs/sec; higher per-message tracking & Raft/routing cost"],
+    ["Routing Flexibility", "Topic + partition key only; filtering pushed to consumers or stream processors", "Rich broker routing: direct, fanout, topic wildcards, headers, per-message TTL/DLX"],
+    ["Ordering Scope", "Strict ordering within each partition (bounded by partition count)", "FIFO per queue; breaks if competing consumers NACK/requeue out of order"],
+    ["Priority & Delayed Jobs", "No native per-message priority jumping inside a partition", "Native priority queues and dead-letter TTL delay queues"],
+    ["Consumer Scaling Model", "Pull model; max active consumers per group equals partition count", "Push with prefetch credit; any number of competing workers can share 1 queue"],
+    ["Large Backlog Behavior", "Minimal impact; reads spill cleanly to sequential disk without heap bloat", "Backlogs increase index overhead and memory paging risk if unbounded"]
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Apache Kafka in production:** Born at LinkedIn to unify high-volume activity logging and real-time analytics, Kafka now powers massive streaming backbones at Netflix, Uber, and Stripe. Modern Kafka deployments use **KRaft** (removing ZooKeeper dependencies) and increasingly **Tiered Storage** (offloading older `.log` segments transparently to S3/GCS so clusters hold weeks or months of replayable history without buying massive local NVMe clusters).
+- **RabbitMQ in production:** Widely deployed across enterprise order processing, financial clearing workflows, and Celery/Rails/Node task fleets where flexible AMQP routing, native request-reply correlation, and moderate volumes (`1k–50k msg/s`) shine. Note that RabbitMQ `3.9+` added **RabbitMQ Streams** (an append-only log queue type for replay and high fan-out), narrowing the gap for teams already running RabbitMQ, while **Quorum Queues** (Raft-based) are now mandatory over deprecated Classic Mirrored Queues for durable HA.
+- **Teaching simplification note:** Our capacity calculation treats all `120` partitions uniformly. In production, skewed partition keys can push `30%` of load onto 5 hot partitions—requiring extra headroom on individual broker NICs and disk IOPS.
+
+## Code / Pseudocode Example
+
+Below is TypeScript implementing the core storage primitive behind Kafka: an **append-only segmented commit log partition** with sequential offset assignment, sparse offset indexing for fast `O(log N)` historical seeks, and multi-consumer offset tracking without message deletion.
+
+```ts
+interface LogRecord<T> {
+  offset: number;
+  timestampMs: number;
+  key: string | null;
+  value: T;
+}
+
+interface IndexEntry {
+  offset: number;
+  position: number; // array/byte position inside segment
+}
+
+export class PartitionCommitLog<T> {
+  private readonly records: LogRecord<T>[] = [];
+  private readonly sparseIndex: IndexEntry[] = [];
+  private readonly consumerOffsets = new Map<string, number>();
+
+  constructor(private readonly indexInterval = 4) {}
+
+  append(key: string | null, value: T, timestampMs = Date.now()): number {
+    const offset = this.records.length;
+    if (offset % this.indexInterval === 0) {
+      this.sparseIndex.push({ offset, position: offset });
+    }
+    this.records.push({ offset, timestampMs, key, value });
+    return offset;
+  }
+
+  // Binary search sparse index, then scan at most indexInterval steps
+  readFrom(startOffset: number, maxRecords: number): LogRecord<T>[] {
+    if (startOffset < 0 || startOffset >= this.records.length) return [];
+
+    let lo = 0;
+    let hi = this.sparseIndex.length - 1;
+    let basePos = 0;
+
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.sparseIndex[mid].offset <= startOffset) {
+        basePos = this.sparseIndex[mid].position;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    // Scan forward sequentially from sparse checkpoint
+    let pos = basePos;
+    while (pos < this.records.length && this.records[pos].offset < startOffset) {
+      pos++;
+    }
+    return this.records.slice(pos, pos + maxRecords);
+  }
+
+  commitGroupOffset(groupId: string, nextOffset: number): void {
+    this.consumerOffsets.set(groupId, nextOffset);
+  }
+
+  pollGroup(groupId: string, maxRecords: number): LogRecord<T>[] {
+    const nextOffset = this.consumerOffsets.get(groupId) ?? 0;
+    return this.readFrom(nextOffset, maxRecords);
+  }
+
+  // Replay historical events simply by rewinding the group's offset pointer!
+  seekGroupToOffset(groupId: string, offset: number): void {
+    if (offset < 0 || offset > this.records.length) {
+      throw new Error(`Offset ${offset} out of bounds [0, ${this.records.length}]`);
+    }
+    this.consumerOffsets.set(groupId, offset);
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `append(key, value)` writes sequentially to the tail of `records` (`O(1)`), emitting a sparse index marker every `indexInterval` entries and returning the monotonic `offset`. `readFrom(startOffset, maxRecords)` binary-searches `sparseIndex` (`O(log(N / indexInterval))`) and scans sequentially (`<= indexInterval` steps) to return a slice without mutating or deleting stored records. `pollGroup()` and `seekGroupToOffset()` let separate consumer groups track and rewind positions independently.
+- **Design rationale:** Recording a sparse index (matching Kafka's `.index` file mapped per ~4 KB of `.log` bytes) keeps index RAM tiny even across billions of records while preserving fast random seeks for backfills and consumer group restarts.
+- **Limitations:** This single-process simulation stores records in an in-memory array instead of segmented disk files, omits time-based log compaction/retention eviction (`delete` vs `compact` cleanup policies), and does not implement leader-follower ISR replication or CRC checksum validation.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Over-Partitioning Kafka 'Just in Case'">
+Creating 5,000 partitions for a tiny 3-broker cluster running 200 events/sec degrades latency and availability: each partition opens separate `.log`/`.index`/`.timeindex` file descriptors, fragments producer batch sizes (shrinking compression ratios), expands replication metadata, and slows leader election during broker restarts. Size partitions from measured peak throughput and required consumer concurrency, keeping total partition replicas per broker conservatively bounded (typically under a few thousand).
+</Warning>
+
+- **Using `RF = 3` with `acks = 1` or `min.insync.replicas = 1`:** Even with 3 replicas configured, `acks=1` lets the leader acknowledge before followers copy the write; if the leader's disk dies next millisecond, acknowledged data vanishes! Durability requires `acks=all` + `min.insync.replicas >= 2` with `RF = 3`.
+- **Treating Kafka as a task queue with 1-hour blocking jobs:** If one partition contains a `45-minute` video encode job followed by 10,000 fast notifications, consumer offset commits stall behind that slow record (**head-of-line blocking**), or `max.poll.interval.ms` expires and triggers infinite retries. Long heterogeneous jobs fit **RabbitMQ / SQS / worker queues** better than Kafka partitions.
+- **Running RabbitMQ Classic Queues with zero memory limits or unbounded queues:** Unchecked RabbitMQ queues can trigger cluster-wide `vm_memory_high_watermark` alarms that block **all producers** across the entire broker!
+
+## Failure Scenarios
+
+1. **Silent Data Loss Under Unclean Leader Election (`Kafka`):** With `RF=3`, `min.insync.replicas=2`, and `acks=all`, two brokers fail simultaneously; if `unclean.leader.election.enable=true`, Kafka elects an out-of-sync replica as leader, silently truncating committed offsets that never reached it. **Mitigation:** Keep `unclean.leader.election.enable=false` for durable business topics (prefer temporary write unavailability over silent data corruption, aligned with CP trade-offs in Module 5).
+2. **RabbitMQ Memory Alarm Producer Freeze:** A downstream worker dies overnight, backing up `30 million` unacked messages in a shared RabbitMQ node until RAM hits `40%` watermark. RabbitMQ blocks TCP flow from **all** publishers—freezing completely unrelated checkout queues! **Mitigation:** Use **Quorum Queues** (which spill safely using Raft logs + lazy disk caching), set explicit `max-length` / `x-overflow` policies, and isolate critical workloads onto dedicated clusters.
+3. **Consumer Lag Outpacing Kafka Retention TTL:** A broken analytics consumer stops for `8 days` on a topic with `7-day` retention (`retention.ms = 604800000`). On Day 8, Kafka deletes Day 1's log segments to reclaim disk; when the consumer recovers, its committed offset no longer exists (`OffsetOutOfRangeException`), silently losing Day 1's data! **Mitigation:** Alert aggressively on `ConsumerLag` and `OldestUnconsumedMessageAge` long before approaching `retention.ms`, and pair retention with cold archival / Tiered Storage.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Your Kafka topic sustains 120,000 events/sec peak. Each uncompressed event is 1 KB, producer zstd compression achieves 2x compression, retention is 5 days, and Replication Factor is 3. Roughly how much raw compressed cluster disk (before filesystem overhead) is required for 5 days at an average rate of 60,000 events/sec?"
+  options={[
+    "~25.9 TB",
+    "~38.9 TB",
+    "~77.8 TB",
+    "~12.9 TB",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — ~38.9 TB.</strong></p>
+    <p>Compute daily events using the average ingestion rate: <code>60,000 events/sec × 86,400 sec/day = 5,184,000,000 events/day</code>. Compressed size per event is <code>1,000 bytes ÷ 2 = 500 bytes</code> (or <code>1,024 ÷ 2 = 512 bytes</code>). Daily compressed bytes = <code>5.184 × 10^9 × 500 B ≈ 2.592 TB/day</code>. Across 5 days = <code>12.96 TB</code> single copy. Multiply by <code>RF = 3</code>: <code>12.96 TB × 3 = 38.88 TB</code> (~38.9 TB) before adding ~20-25% filesystem/index headroom.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain why Kafka can serve 5 different downstream consumer groups reading the same topic with near-zero extra disk writes, whereas traditional AMQP fan-out queues multiply broker storage writes as subscribers grow."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>In AMQP/RabbitMQ fan-out, the broker copies the message reference (and for durable persistent queues, writes state tracking) into <strong>each bound queue separately</strong>. Five subscribers mean five separate queue state lifecycles and independent deletions.</p>
+    <p>In Kafka, producers append each message <strong>exactly once</strong> to the partition's immutable log (plus ISR replication). Consumer groups do not mutate or copy the log; each group merely stores a tiny 8-byte integer offset in <code>__consumer_offsets</code>. All 5 groups stream sequentially from the shared OS page cache, adding zero duplicate data-log writes.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="You are building a multi-tenant job scheduler handling 4,000 jobs/sec where urgent VIP jobs must preempt bulk low-priority jobs, failed jobs retry with per-job exponential delays (10s, 60s, 10m), and each completed job is discarded immediately. Should you choose RabbitMQ or Kafka?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Choose RabbitMQ (with Quorum Queues) or a dedicated task queue—not Kafka.</strong></p>
+    <p>This workload demands <strong>per-message priority preemption</strong>, <strong>heterogeneous per-job retry delays</strong>, and <strong>destructive completion without multi-day replay</strong>. Kafka partitions enforce strict offset order—one slow bulk job or delayed retry would head-of-line block thousands of urgent VIP jobs behind it unless you build complex multi-topic schedulers yourself. RabbitMQ supports native priority queues, flexible exchange routing, and delayed retry dead-letter exchanges cleanly at <code>4,000 jobs/sec</code>.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="advanced"
+  prompt="A Kafka topic has RF=3, min.insync.replicas=2, and producer acks=all. Two of the three replicas hosting Partition 9 suddenly crash. What happens to producers writing to Partition 9 versus consumers reading Partition 9?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <ul>
+      <li><strong>Producers fail/retry with <code>NotEnoughReplicasException</code>:</strong> Only 1 replica remains alive in the ISR, which is less than <code>min.insync.replicas=2</code>. Because <code>acks=all</code> requires at least 2 ISR confirmations, Kafka rejects new writes to Partition 9 rather than accepting un-replicated data that could vanish if the sole survivor crashes.</li>
+      <li><strong>Consumers keep reading committed data:</strong> As long as the 1 surviving replica is the leader (an ISR member holding the high-watermark offset), consumers can continue reading all already-committed records up to the high watermark without interruption.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- **RabbitMQ** optimizes for flexible AMQP routing, per-message ACKs, priorities, and push dispatch with shallow queues; **Kafka** optimizes for massive sustained sequential throughput, zero-copy page cache reads, multi-consumer replay, and durable multi-day retention.
+- **Size Kafka partitions** by taking `max(peak_ingress / per_partition_write_limit, peak_rate / per_consumer_drain_rate)` while keeping broker replica counts safely bounded.
+- **Protect durability explicitly:** Pair `RF = 3` with `min.insync.replicas = 2`, `acks = all`, and `unclean.leader.election.enable = false` in Kafka—or use Raft-backed **Quorum Queues** in RabbitMQ.
+- **Never treat a log partition as a heterogeneous slow-task queue**, and never allow RabbitMQ backlogs to grow unbounded into broker memory alarms.
+</KeyTakeaways>

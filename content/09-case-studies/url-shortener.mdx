@@ -1,0 +1,531 @@
+---
+title: "Design a URL Shortener"
+description: "Architect a globally distributed, low-latency URL shortening and redirection service handling 100M new URLs/month and 100:1 read-heavy traffic using Key Generation Services, Base62 encoding, multi-tier caching, and sharded storage."
+module: "09-case-studies"
+order: 1
+difficulty: "beginner"
+readingTime: 25
+prerequisites: ["capacity-estimation", "load-balancers", "sql-vs-nosql", "partitioning-and-sharding", "cache-aside", "rate-limiting"]
+tags: ["case-study", "url-shortener", "base62", "kgs", "caching", "sharding", "read-heavy"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+A **URL shortener** (such as Bitly, TinyURL, or internal enterprise link-routing platforms like `g.co`) transforms arbitrarily long, unwieldy URLs—often hundreds of characters packed with query parameters and UTM tags—into compact, memorable, shareable aliases (for example, `https://sho.rt/aB9x2Kq`) that transparently redirect visitors to the original destination.
+
+While the product surface appears deceptively simple, designing it at global scale forces engineers to solve classic distributed systems problems: **collision-free short-code generation without centralized write bottlenecks**, **single-digit-millisecond read latency under extreme Zipfian skew**, **cache stampede protection**, **asynchronous analytics decoupled from redirects**, and **abuse/phishing defenses** at the edge.
+
+## 2. Clarifying Assumptions
+
+Before sketching components, establish explicit product and operational boundaries:
+
+- **Scale:** `100 million` (`100M`) new shortened URLs created per month.
+- **Traffic profile:** Strongly read-heavy with a `100:1` read-to-write ratio (`10 billion` redirects per month).
+- **Retention:** Default link lifetime is `5 years` (`60 months`) unless a creator sets an earlier expiration timestamp or explicitly deletes a link.
+- **Short code alphabet & format:** Case-sensitive alphanumeric Base62 (`[0-9a-zA-Z]`), avoiding visually ambiguous formatting issues while staying strictly URL-safe without percent encoding.
+- **Custom aliases:** Supported up to `32` alphanumeric/hyphen characters, subject to profanity/reserved-path validation and uniqueness checks.
+- **Analytics scope:** Track aggregate click counts plus anonymized click events (timestamp, country, device family, referrer) asynchronously—exact real-time count precision on the redirect path is *not* required.
+- **Multi-tenancy & auth:** Anonymous link creation is rate-limited strictly; authenticated API accounts receive higher quotas, custom domains/aliases, and analytics dashboards.
+
+## 3. Functional Requirements
+
+1. **Create Short Link:** Given a valid `longUrl`, optional `customAlias`, and optional `expiresAt` timestamp, return a globally unique `shortUrl` within our domain.
+2. **Redirect Short Link:** Given a valid `shortCode`, immediately redirect the caller to the stored `longUrl` via HTTP `301` or `302` (`Location` header). Reject expired, disabled, or non-existent codes cleanly (`404` / `410`).
+3. **Custom Alias Reservation:** Allow users to request a human-readable alias (e.g., `sho.rt/spring-sale`) if unused and not on a reserved system deny-list (`/api`, `/health`, `/admin`).
+4. **Link Expiration & Management:** Support automatic TTL expiration and authenticated deactivation/deletion of previously created links.
+5. **Click Analytics:** Record click telemetry asynchronously and expose summary metrics via an authenticated read endpoint (`GET /v1/urls/{shortCode}/stats`).
+
+## 4. Non-Functional Requirements
+
+- **Ultra-low read latency:** Redirect resolution (`GET /{shortCode}`) must achieve `p99 <= 20 ms` server-side processing (and `p50` under `5 ms` on cache hit), keeping total user-perceived redirect hops fast across regions.
+- **Write latency:** Link creation (`POST /v1/urls`) must complete in `p99 <= 100 ms`.
+- **High availability:** `99.99%` availability (`<= 52.6 minutes` unplanned downtime/year) on the redirect path; temporary degradation of analytics ingestion must **never** block redirects.
+- **Uniqueness & durability:** Zero duplicate active short-code assignments (strict uniqueness). Once a `POST /v1/urls` returns `201 Created`, the mapping must survive single-node and single-AZ failures.
+- **Scale elasticity:** Sustain `5×` burst spikes during viral social-media drops or bulk marketing campaigns without cascading origin database overload.
+- **Security:** Prevent open-redirect phishing loops, enumeration attacks, and denial-of-service floods.
+
+## 5. Capacity Estimation
+
+Let's size all five engineering pillars—traffic (QPS), short-code namespace, persistent storage, cache RAM, and network bandwidth—using exact numbers.
+
+<Calculation title="URL Shortener 5-Pillar Capacity Estimation" summary="39 Write QPS · 11.6k Peak Read QPS · 4.5 TB DB/Replica · 18 GB Active Cache">
+1. Time Window Normalization:
+   1 month (30 days) = 30 × 86,400 = 2,592,000 seconds
+
+2. Traffic (QPS):
+   Monthly writes = 100,000,000 new URLs
+   Avg write QPS  = 100,000,000 ÷ 2,592,000 ≈ 38.6 writes/sec
+   Peak write QPS (5× campaign burst) ≈ 193 writes/sec (~200 writes/sec)
+
+   Monthly reads  = 100 × 100,000,000 = 10,000,000,000 redirects/month (~333.3M/day)
+   Avg read QPS   = 10,000,000,000 ÷ 2,592,000 ≈ 3,858 reads/sec
+   Diurnal peak read QPS (3×) ≈ 11,574 reads/sec (~11.6k QPS)
+   Viral burst read QPS (5×)  ≈ 19,290 reads/sec (~19.3k QPS)
+
+3. Short-Code Namespace Sizing (Base62 = 62 chars: 0-9, a-z, A-Z):
+   Total links over 5 years (60 months) = 100M × 60 = 6,000,000,000 (6 Billion URLs)
+   6 characters: 62^6 = 56,800,235,584 (~56.8 Billion) -> 10.6% occupied in 5 years
+   7 characters: 62^7 = 3,521,614,606,208 (~3.52 Trillion) -> 0.17% occupied in 5 years
+   Decision: Use 7-character Base62 codes for near-zero collision/exhaustion pressure for decades.
+
+4. Persistent Storage (5 Years = 6 Billion Records):
+   Avg record payload = 500 bytes (7B shortCode + ~200B longUrl + timestamps + userId + flags)
+   Raw data (5 years) = 6,000,000,000 × 500 B = 3,000,000,000,000 B = 3.0 TB
+   Add 30% B-tree/secondary indexes + 20% page/operational headroom (× 1.5) = 4.5 TB per replica
+   Cluster footprint with 3× replication = 13.5 TB total SSD storage
+
+5. Cache Memory Sizing (Hot Working Set):
+   Daily redirects ≈ 333.3M across ~100M distinct active short links accessed per day.
+   Applying Zipfian 80/20 locality: caching the top 20% daily working set = 20,000,000 hot links.
+   Cached entry payload + key metadata ≈ 600 bytes
+   Raw cache data = 20,000,000 × 600 B = 12 GB
+   Apply 1.5× Redis dictionary/allocator overhead = 18 GB active cache RAM
+   With 1 replica per shard (2× HA) -> 36 GB cluster RAM (provision e.g. 3 shards × 16 GB primary+replica = 96 GB total RAM for safe bursts)
+
+6. Network Bandwidth:
+   Write ingress avg = 38.6/s × 500 B ≈ 19.3 KB/s (~154 Kbps; ~772 Kbps at 5× peak)
+   Read egress avg   = 3,858/s × 500 B (HTTP 302 + headers) ≈ 1.93 MB/s (~15.4 Mbps)
+   Read egress peak  = 11,574/s × 500 B ≈ 5.79 MB/s (~46.3 Mbps; ~77.2 Mbps at 5× burst)
+</Calculation>
+
+Look at what these numbers prove immediately:
+- **Network bandwidth is modest** (`~46–77 Mbps` peak), because redirects send only small HTTP header responses rather than heavy media payloads.
+- **Database read QPS (`11.6k–19.3k QPS`) is the primary Stage 1 threat:** A single uncached relational database node servicing `11.6k` point lookups per second plus analytics writes would exhaust connections and IOPS under viral spikes.
+- **Total storage (`4.5 TB` per replica over 5 years) is clean to shard:** Partitioning by `short_code` across 4–8 shards keeps each shard around `~0.6–1.1 TB`, comfortably fitting working indexes in RAM.
+
+## 6. Core Entities
+
+1. **`ShortLink`:** The authoritative mapping between a unique `short_code` and `long_url`, carrying `owner_id`, `created_at`, `expires_at`, `is_custom`, and `status` (`ACTIVE`, `EXPIRED`, `DISABLED`).
+2. **`KeyBlock` (in KGS):** A pre-generated, unused range or randomized batch of unique 7-character Base62 codes leased atomically to API servers (`block_id`, `status`: `AVAILABLE` / `LEASED` / `EXHAUSTED`, `leased_to`, `leased_at`).
+3. **`UserAccount`:** Registered API consumers (`user_id`, `email`, `api_key_hash`, `tier`, `rate_limit_rpm`).
+4. **`ClickEvent`:** Append-only telemetry record (`short_code`, `clicked_at`, `country_code`, `device_type`, `referrer_domain`, `ip_hash`).
+
+## 7. Database Schema Design
+
+Because our core query pattern is strict key-value lookup by `short_code` (with occasional user-scoped listing by `owner_id`), we can model the primary table cleanly in PostgreSQL (or Vitess/MySQL) for single-shard/sharded relational integrity, or in a wide-column/KV store like DynamoDB/Cassandra. Below is the sharded relational schema optimized for `short_code` point lookups and clean KGS coordination:
+
+```sql
+-- Authoritative URL mapping table (partitioned / sharded by hash(short_code))
+CREATE TABLE short_links (
+    short_code    VARCHAR(32)  PRIMARY KEY,
+    long_url      TEXT         NOT NULL,
+    owner_id      BIGINT       NULL,
+    is_custom     BOOLEAN      NOT NULL DEFAULT FALSE,
+    status        SMALLINT     NOT NULL DEFAULT 1, -- 1=ACTIVE, 2=DISABLED
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    expires_at    TIMESTAMPTZ  NULL
+);
+
+-- Separate secondary index or user-lookup table (sharded by owner_id) for dashboard pagination
+CREATE TABLE user_links_index (
+    owner_id      BIGINT       NOT NULL,
+    created_at    TIMESTAMPTZ  NOT NULL,
+    short_code    VARCHAR(32)  NOT NULL,
+    PRIMARY KEY (owner_id, created_at DESC, short_code)
+);
+
+-- Key Generation Service (KGS) pre-allocated pool table (isolated metadata DB)
+CREATE TABLE unused_keys (
+    short_code    CHAR(7)      PRIMARY KEY,
+    batch_id      BIGINT       NOT NULL,
+    leased_at     TIMESTAMPTZ  NULL
+);
+CREATE INDEX idx_unused_keys_batch ON unused_keys (batch_id) WHERE leased_at IS NULL;
+```
+
+### Schema Design Rationale
+
+- **`short_code` as Primary Key:** Eliminates secondary index hops on the critical redirect path (`SELECT long_url, expires_at, status FROM short_links WHERE short_code = $1`).
+- **Separated `user_links_index`:** When `short_links` is sharded by `short_code`, listing all links for `owner_id = 42` would otherwise require a scatter-gather across every shard. Maintaining a secondary projection sharded by `owner_id` keeps user dashboard queries single-shard.
+- **No `click_count` column in `short_links`:** Updating a row on every redirect converts a pure read workload into `11.6k–19.3k writes/sec` of row-level lock contention and WAL churn. Clicks go strictly to an asynchronous analytics pipeline.
+
+## 8. API Design
+
+### Create Short URL — `POST /v1/urls`
+
+**Request:**
+```json
+{
+  "longUrl": "https://engineering.example.com/articles/distributed-consensus-2026?utm_source=newsletter",
+  "customAlias": "raft-guide",
+  "expiresAt": "2027-01-01T00:00:00Z"
+}
+```
+
+**Response (`201 Created`):**
+```json
+{
+  "shortCode": "raft-guide",
+  "shortUrl": "https://sho.rt/raft-guide",
+  "longUrl": "https://engineering.example.com/articles/distributed-consensus-2026?utm_source=newsletter",
+  "createdAt": "2026-12-24T10:15:30Z",
+  "expiresAt": "2027-01-01T00:00:00Z"
+}
+```
+- **Error responses:** `400 Bad Request` (malformed URL or non-HTTP/HTTPS scheme), `409 Conflict` (`customAlias` already taken), `422 Unprocessable Entity` (reserved keyword or phishing blocklist hit), `429 Too Many Requests` (rate limit exceeded).
+
+### Resolve & Redirect — `GET /{shortCode}`
+
+- **Response (`302 Found` or `301 Moved Permanently`):**
+  - Header: `Location: https://engineering.example.com/articles/distributed-consensus-2026?utm_source=newsletter`
+  - Header: `Cache-Control: private, max-age=60` (for `302` when analytics or dynamic link revocation are required)
+- **Error responses:** `404 Not Found` (unknown code), `410 Gone` (explicitly expired or disabled link).
+
+<Callout type="important" title="HTTP 301 vs. 302 Redirects">
+An HTTP <strong>301 (Moved Permanently)</strong> instructs browsers and intermediary proxies to cache the redirect aggressively, dropping origin load—but it also blinds your analytics pipeline to repeat visits and prevents instant link revocation or destination edits. An HTTP <strong>302 (Found)</strong> forces browsers to re-query your service (or CDN edge) on every click, preserving accurate click tracking and instant kill-switches at the cost of higher read QPS. Production shorteners typically default to <code>302</code> (or <code>307</code>) and optionally serve <code>301</code> for static links without per-click tracking.
+</Callout>
+
+### Deactivate & Fetch Stats
+
+- **`DELETE /v1/urls/{shortCode}`** (Authenticated owner) -> Returns `204 No Content`, sets `status = DISABLED`, and immediately invalidates cache keys.
+- **`GET /v1/urls/{shortCode}/stats?window=7d`** -> Returns `200 OK` with aggregated click totals and top referrers/countries queried from the OLAP analytics store.
+
+## 9. Initial Naive Architecture
+
+On day one, an engineer builds the simplest working deployment: one stateless web application instance connected directly to one primary PostgreSQL server.
+
+<ArchitectureDiagram
+  title="Stage 1: Initial Naive URL Shortener Architecture"
+  caption="A single application host generates codes inline and queries one primary database directly for every redirect, create request, and synchronous click counter update."
+>
+```mermaid
+flowchart LR
+  Clients["Web & Mobile Clients"] -->|"HTTPS POST & GET"| App["Single API Server"]
+  App -->|"Insert ShortLink + Retry Collisions"| DB["Single PostgreSQL Instance"]
+  App -->|"SELECT + UPDATE click_count"| DB
+```
+</ArchitectureDiagram>
+
+### Stage 1 Component Responsibilities
+
+- **Single API Server:** Validates input URLs, generates a random 7-character string (or computes an MD5 prefix) in-process, executes `INSERT`, retries if a collision occurs, and increments `click_count` synchronously inside `GET /{shortCode}`.
+- **Single PostgreSQL Instance:** Holds `short_links` and serves both reads and writes from one disk and buffer pool.
+
+## 10. End-to-End Request Flow
+
+Tracing both paths in Stage 1 clarifies exactly where time and locks go:
+
+1. **Write Flow (`POST /v1/urls`):** Client submits `longUrl` -> API validates URL format -> API generates candidate `shortCode` -> DB checks uniqueness/inserts row -> API returns `201 Created`.
+2. **Read Flow (`GET /{shortCode}`):** Client requests `GET /aB9x2Kq` -> API runs `SELECT long_url, expires_at FROM short_links WHERE short_code = 'aB9x2Kq'` -> API executes `UPDATE short_links SET clicks = clicks + 1` (if tracked inline) -> API responds with `302 Found` and `Location`.
+
+## 11. Bottlenecks in the Initial Design
+
+Testing Stage 1 against our Step 5 capacity numbers exposes four severe failure points:
+
+1. **Database Read & Lock Saturation (`11.6k–19.3k QPS`):** Routing `19k` peak redirects/sec directly to a single database exhausts PostgreSQL connection pools (`max_connections ~ 200–500`), saturates random disk IOPS for uncached cold rows, and—worst of all—any synchronous `UPDATE click_count` serializes concurrent clicks on viral links behind row locks.
+2. **Single Points of Failure (SPOFs):** A kernel panic, deploy restart, or AZ outage on either the single API server or single DB drops availability to `0%`, violating our `99.99%` SLO.
+3. **Inline Key Generation Contention & Retry Loops:**
+   - Using an `AUTO_INCREMENT` DB counter plus Base62 creates a single-writer bottleneck across regions and leaks total link volume sequentially (`/1`, `/2`, `/3`—trivial to scrape/enumerate).
+   - Hashing `MD5(longUrl)` and taking the first 7 Base62 chars breaks idempotency or triggers collisions as volume grows, forcing round-trip DB existence checks and retry loops on the critical write path.
+4. **Uncapped Latency Variance on Analytics & Abuse Checks:** Calling synchronous malware/phishing URL scanners or writing detailed click analytics inline pushes `p99` latency far above our `20 ms` read and `100 ms` write targets.
+
+## 12. Incremental Architectural Evolution
+
+Instead of jumping blindly to dozens of microservices, let's solve each bottleneck sequentially and verify what changes.
+
+### Stage 2: Load-Balanced API Fleet + Redis Cache-Aside + Primary/Replica DB
+
+To fix **read saturation** and **compute SPOFs**, we make the API tier stateless behind an L7 Load Balancer, introduce **Redis Cache-Aside** to absorb the `80%+` Zipfian hot working set in sub-millisecond RAM, and add read replicas to isolate dashboard queries from primary writes.
+
+<ArchitectureDiagram
+  title="Stage 2: Load-Balanced Stateless APIs, Redis Cache-Aside, and DB Replication"
+  caption="Redis absorbs hot redirect lookups while stateless API replicas and database read replicas remove single-server read bottlenecks."
+>
+```mermaid
+flowchart LR
+  Clients["Clients"] -->|"HTTPS"| LB["L7 Load Balancer"]
+  LB --> API1["API Node 1"]
+  LB --> API2["API Node 2"]
+  API1 -->|"1. Cache Lookup (Sub-ms)"| Redis["Redis Cache Cluster"]
+  API2 -->|"1. Cache Lookup (Sub-ms)"| Redis
+  API1 -->|"2. Write / Cache Miss"| PrimaryDB["Primary DB"]
+  API2 -->|"2. Write / Cache Miss"| PrimaryDB
+  PrimaryDB -->|"Async WAL Stream"| ReplicaDB["Read Replica"]
+  API1 -.->|"Miss Fallback / Reads"| ReplicaDB
+```
+</ArchitectureDiagram>
+
+**What Stage 2 solves and what still breaks:** Redirect `p99` drops under `10 ms` for cached links and API crashes self-heal behind the load balancer. However, two issues remain: (1) inline collision-check writes still hit the DB twice on create and cannot easily scale writes horizontally across shards; (2) click analytics still lack a decoupled, non-blocking home; and (3) a single Primary DB will eventually saturate disk/write IOPS as we scale past `4.5 TB` or add multi-region writers.
+
+### Stage 3: Key Generation Service (KGS) + Sharded DB + Async Kafka Analytics
+
+To eliminate write-path collision checks and decouple telemetry completely, we introduce two dedicated subsystems:
+
+1. **Key Generation Service (KGS):** An offline background generator populates `unused_keys` with pre-randomized, collision-free 7-character Base62 codes (for example, shuffling batches of a counter or Feistel-cipher-permuted sequence so codes look random and non-enumerable). KGS hands out disjoint **blocks of `1,000` keys** to each API node's in-memory pool using atomic DB claims (`DELETE ... RETURNING` or `UPDATE ... RETURNING` inside a transaction). Creating a random short link now takes **zero key-generation DB round trips** (`O(1)` pop from local RAM) and guarantees zero collisions!
+2. **Asynchronous Analytics Stream (Kafka):** On every redirect, the API node emits a lightweight fire-and-forget click event into a local non-blocking ring buffer that flushes asynchronously in batches to Kafka, feeding ClickHouse/OLAP workers without ever slowing down the `302` response.
+3. **Database Hash Sharding:** Partition `short_links` across shards keyed by `hash(short_code)` so both storage (`4.5 TB` per replica) and write/miss-read QPS scale linearly.
+
+<ArchitectureDiagram
+  title="Stage 3: KGS Key Pools, Sharded Storage, and Async Analytics Pipeline"
+  caption="Pre-allocated KGS key blocks eliminate write-time collision checks, sharded databases scale storage horizontally, and Kafka isolates click telemetry from the redirect path."
+>
+```mermaid
+flowchart LR
+  LB["L7 Load Balancer"] --> API["Stateless API Fleet (In-Memory Key Pool)"]
+  KGS["Key Generation Service"] -->|"Pre-fill Unused Keys"| KeyDB["KGS Key DB"]
+  KGS -->|"Lease 1k-Key Batches"| API
+  API -->|"GET / SET Cache-Aside"| Redis["Sharded Redis Cluster"]
+  API -->|"Read / Write by hash(shortCode)"| Shards["Sharded DB (Shard 1..N)"]
+  API -.->|"Non-blocking Click Batch"| Kafka["Kafka Click Events"]
+  Kafka --> Consumers["Analytics Workers"]
+  Consumers --> OLAP["ClickHouse / OLAP Store"]
+```
+</ArchitectureDiagram>
+
+## 13. Caching Strategy
+
+- **Pattern — Cache-Aside (Lazy Loading):** On `GET /{shortCode}`, the API checks Redis first (`GET link:{shortCode}`). On a hit, it validates `expiresAt` in memory and returns `302` immediately. On a miss, it fetches from the owning DB shard, writes `{longUrl, expiresAt, status}` into Redis, and returns `302`.
+- **Negative Caching (Cache Penetration Defense):** If attackers spam random nonexistent codes (`/zzzzzzz`), every miss would pierce Redis and hammer the DB. Cache misses as a lightweight tombstone (`__NULL__`) with a short TTL (`60 seconds`) and/or place a compact **Counting Bloom Filter** in API memory/Redis for extreme protection.
+- **Eviction & TTL:** Configure Redis with `maxmemory-policy allkeys-lru` (or `allkeys-lfu` to retain perpetually popular evergreen links) and set per-key TTL = `min(24 hours, link.expiresAt - now)`.
+- **Stampede & Hot-Key Protection:** If a celebrity tweets `sho.rt/launch` right as its Redis key expires, `10,000` concurrent requests miss simultaneously. Mitigate with **single-flight request coalescing** inside each API pod (only one goroutine/promise per pod queries the DB on a miss) plus **short local L1 in-process LRU caching (`5–15 seconds`)** inside API pods so ultra-hot keys resolve from local RAM in microseconds without even crossing the network to Redis!
+- **Invalidation on Update/Delete:** When a creator invokes `DELETE /v1/urls/{shortCode}`, write `status = DISABLED` to the DB and immediately issue `DEL link:{shortCode}` (and publish a short pub/sub invalidation message so API pods drop any 5-second L1 cache copy).
+
+### Core Algorithm: Base62 Encoder + Atomic KGS Batch Pool
+
+Notice how using a **64-bit Feistel permutation** (or offline pre-shuffled generator) paired with Base62 encoding guarantees zero collisions, zero sequential predictability, and deterministic 7-character length without expensive retry loops:
+
+```ts
+const BASE62_ALPHABET =
+  "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+export function encodeBase62(num: bigint, minLength = 7): string {
+  if (num < 0n) throw new Error("Input must be non-negative");
+  let value = num;
+  const chars: string[] = [];
+
+  do {
+    const rem = Number(value % 62n);
+    chars.push(BASE62_ALPHABET[rem]);
+    value = value / 62n;
+  } while (value > 0n);
+
+  while (chars.length < minLength) {
+    chars.push("0");
+  }
+  return chars.reverse().join("");
+}
+
+export interface KgsClient {
+  leaseKeyBatch(instanceId: string, batchSize: number): Promise<string[]>;
+}
+
+/**
+ * Per-API-instance thread-safe in-memory key pool.
+ * Fetches disjoint key batches from KGS so link creation does zero DB collision checks.
+ */
+export class LocalKeyPool {
+  private buffer: string[] = [];
+  private inflightRefill: Promise<void> | null = null;
+
+  constructor(
+    private readonly instanceId: string,
+    private readonly kgsClient: KgsClient,
+    private readonly batchSize = 1000,
+    private readonly lowWatermark = 200,
+  ) {}
+
+  async nextKey(): Promise<string> {
+    if (this.buffer.length <= this.lowWatermark && !this.inflightRefill) {
+      // Background prefetch before local pool hits zero
+      this.inflightRefill = this.refill().finally(() => {
+        this.inflightRefill = null;
+      });
+    }
+
+    if (this.buffer.length === 0) {
+      await (this.inflightRefill ?? this.refill());
+    }
+
+    const key = this.buffer.pop();
+    if (!key) {
+      throw new Error("KGS key pool exhausted");
+    }
+    return key;
+  }
+
+  private async refill(): Promise<void> {
+    const batch = await this.kgsClient.leaseKeyBatch(this.instanceId, this.batchSize);
+    this.buffer.push(...batch);
+  }
+}
+```
+
+**Algorithm Design Rationale & Limitations:**
+- **Inputs/outputs:** `encodeBase62` converts any non-negative `bigint` sequence ID into a fixed-width 7-character Base62 string (`62^7` keyspace). `LocalKeyPool.nextKey()` returns a guaranteed-unique key in `O(1)` amortized memory time, proactively triggering background batch replenishment once remaining keys drop below `lowWatermark`.
+- **Crash semantics:** If an API server crashes while holding `800` unused keys in memory, those `800` keys are permanently skipped—an acceptable trade-off given a `3.52 trillion` keyspace (`0.00000002%` loss per crash). To prevent two KGS instances from handing out the same key, KGS moves leased rows from `unused_keys` into `used_keys` inside an atomic `DELETE FROM unused_keys WHERE ctid IN (...) RETURNING short_code` transaction!
+
+## 14. Asynchronous Processing & Queues
+
+1. **Click Telemetry Pipeline:** API servers enqueue click records into a bounded non-blocking in-memory buffer and flush batches every `500 ms` or `500 events` to Kafka (partitioned by `short_code`). Analytics consumers aggregate counts into minute/hour/day rollups in ClickHouse. If the local buffer fills during a Kafka brownout, drop non-critical telemetry rather than stalling `302` redirects.
+2. **Malware & Phishing Scanning:** When a user creates a link, synchronous fast heuristics check local domain allow/deny lists (`~0.2 ms`), while an async Kafka event (`url.created`) triggers deeper Safe Browsing / Google Web Risk / sandbox inspections. Flagged links get automatically flipped to `status = DISABLED` and evicted from cache.
+3. **Expired Link Reclamation:** Lazy deletion enforces expiration immediately at read time (`if (link.expiresAt && now > link.expiresAt) return 410`). A nightly low-priority background sweeper archives or deletes long-expired records (`expires_at < now - 30 days`) in bounded batches to reclaim SSD space without vacuum spikes.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Partitioning Strategy:** Hash-partition `short_links` on `hash(short_code)` across `8` logical/physical shards (e.g., PostgreSQL + Citus, Vitess, or DynamoDB hash partition key `short_code`). Unlike range partitioning (`a-d`, `e-h`), hash partitioning distributes custom aliases and random Base62 codes evenly—avoiding hot shards on popular prefixes like `go-*` or `sale-*`.
+- **Replication:** Each database shard deploys **1 Primary + 2 Replicas across 3 Availability Zones** (semi-synchronous replication to at least 1 replica for RPO = `0` on failover). Each Redis shard runs `1 Primary + 1 Replica` in separate AZs.
+- **Why No Range-Partitioning by `created_at`?** Time-range partitioning puts 100% of new writes onto the newest shard and concentrates recent viral reads onto that same shard. Hash partitioning by `short_code` keeps write and read load uniform across all shards.
+
+## 16. Consistency Model
+
+- **Strong Consistency on Write Creation & Custom Alias Claim:** Two concurrent users trying to register `customAlias = "launch"` must never both succeed. Because `short_code` is the shard routing key and Primary Key on its owning shard, a single-shard `INSERT ... ON CONFLICT DO NOTHING` (or DynamoDB `ConditionExpression: attribute_not_exists(short_code)`) guarantees linearizable uniqueness per `short_code` without distributed two-phase commit.
+- **Eventual Consistency on Cache Invalidation & Analytics:** Updating/disabling a link can leave stale copies in L1 pod caches for up to `5–15 seconds` (or CDN edge if `301` was sent) and click counters may lag by `5–30 seconds`. This matches our CAP/PACELC trade-off: prioritizing ultra-low latency (`PA/EL` for reads) while preserving strong single-key uniqueness (`PC/EC` for alias creation).
+
+## 17. Failure Handling and Recovery
+
+- **API Pod Failure:** Health checks (`/healthz`) remove dead instances within `5–10 seconds`; surviving stateless pods serve traffic immediately. Unconsumed in-memory KGS keys on the crashed pod are discarded safely.
+- **KGS Unavailability:** Because every API pod maintains a local `1,000`-key pool (plus emergency fallback to a secondary KGS replica or direct Snowflake-style ID + Feistel permutation), `POST /v1/urls` continues seamlessly even during a 5-minute KGS outage.
+- **Redis Shard Outage:** Replica promotes automatically; if an entire Redis shard is temporarily unreachable, a **circuit breaker** trips after consecutive timeouts (`> 5 ms`), API pods bypass Redis for that shard, and single-flight coalescing + rate limiting shield the underlying DB shard from meltdowns.
+- **Database Primary Shard Failure:** Semi-synchronous replica promotes in `10–30 seconds`. Read traffic on cached keys remains `100%` unaffected via Redis and L1 caches while writes to that shard retry briefly with jittered exponential backoff.
+
+## 18. Security Considerations
+
+1. **Open-Redirect & Phishing Defense:** Strictly allow only `http://` and `https://` schemes (reject `javascript:`, `data:`, `file:` schemes to prevent XSS). Validate `longUrl` against known phishing/malware blocklists synchronously via an in-memory/Redis bloom + prefix trie, and scan asynchronously via external threat feeds.
+2. **Preventing Infinite Redirect Loops:** Reject any `longUrl` whose host matches our own shortener domains (`sho.rt`, `*.sho.rt`).
+3. **Enumeration & Scraping Mitigation:** Because KGS shuffles/permutes 7-character Base62 codes across `3.52 trillion` possibilities, attackers guessing random codes face a `~0.17%` hit probability even after 5 years (`6B / 3.52T`). Pair this with edge WAF rate limiting (`429`) and negative caching.
+4. **Abuse Rate Limiting:** Apply tiered token-bucket rate limits at the API Gateway by IP (for anonymous shortening, e.g., `10 req/min`) and API key (for paid tiers).
+
+## 19. Observability
+
+- **Golden Signals & SLIs:**
+  - `redirect_latency_ms` (`p50`, `p95`, `p99`) split by cache tier (`L1`, `Redis`, `DB`).
+  - `shorten_latency_ms` and error rates (`4xx` vs `5xx`) per endpoint.
+  - `cache_hit_ratio` (alert if Redis hit rate drops below `85%`—early indicator of eviction pressure or enumeration attack).
+  - `kgs_pool_remaining` per instance and `kgs_unused_keys_total` (alert if total pool falls below `48 hours` of runway).
+  - `kafka_click_consumer_lag` (warning alert if analytics lag exceeds `60 seconds`).
+- **Distributed Tracing & Structured Logs:** Propagate a trace ID (`traceparent`) across Edge -> API -> Redis -> DB Shard; log `short_code`, shard ID, cache hit tier (`HIT_L1`, `HIT_REDIS`, `HIT_DB`), and response status as structured JSON (never log raw user IP addresses—hash with rotating daily salt for privacy compliance).
+
+## 20. Trade-Offs and Alternatives
+
+<TradeOffTable
+  title="URL Shortener Key Architectural Trade-Offs"
+  caption="Comparing primary design choices across uniqueness generation, redirect semantics, and storage engines."
+>
+| Design Dimension | Chosen Approach | Alternative Considered | Trade-Off & Justification |
+| :--- | :--- | :--- | :--- |
+| **Short-Code Generation** | Pre-generated KGS batches (`7`-char Base62) | Inline MD5 truncation + collision retry OR DB `AUTO_INCREMENT` | KGS gives `O(1)` local-RAM allocation, zero write-time DB collision retries, non-predictable codes, and effortless multi-region sharding—at the cost of small wasted key batches on pod crashes. |
+| **Redirect Status Code** | `302 Found` (default) + optional `301` | `301 Moved Permanently` everywhere | `302` preserves click analytics and instant revocation/destination updates; `301` offloads browser repeats but surrenders control after first visit. |
+| **Primary Storage** | Hash-sharded SQL (Postgres/Vitess) or DynamoDB by `short_code` | Single unsharded RDBMS OR Range-sharded by `created_at` | Hash sharding by `short_code` eliminates write/read hotspots and scales past `4.5 TB` smoothly, requiring a separate `owner_id` projection table for user dashboards. |
+| **Analytics Ingestion** | Non-blocking buffered Kafka -> ClickHouse | Synchronous `UPDATE clicks = clicks + 1` in DB | Eliminates lock contention on viral links and protects the `p99 <= 20 ms` redirect SLO, accepting `5–30 s` eventual visibility in dashboards. |
+</TradeOffTable>
+
+## 21. Final Architecture
+
+Combining GeoDNS/Anycast edge routing, edge rate limiting, stateless API fleets with L1 micro-caches and KGS key pools, sharded Redis, hash-sharded storage, and decoupled async pipelines yields our complete production topology:
+
+<ArchitectureDiagram
+  title="Final Production URL Shortener Architecture"
+  caption="Global anycast edge absorbs TLS and abuse, L1 + Redis + single-flight protect sharded databases, KGS eliminates write collisions, and Kafka isolates analytics and threat scanning."
+>
+```mermaid
+flowchart LR
+  Users["Global Users"] -->|"Anycast HTTPS"| Edge["Edge CDN & WAF (Rate Limit + DDoS)"]
+  Edge -->|"GET /shortCode & POST /v1/urls"| LB["Regional L7 Load Balancers"]
+  LB --> API["Stateless API Fleet (L1 Cache + Local Key Pool)"]
+  KGS["Key Generation Service"] -->|"Lease 1k-Key Batches"| API
+  KGS --> KeyDB["KGS Unused/Used Key DB"]
+  API -->|"Sub-ms Lookup & Negative Cache"| Redis["Sharded Redis Cluster (Primary + Replica)"]
+  API -->|"Hash-Sharded by short_code"| DB["Sharded Persistent DB (8 Shards × 3 Replicas)"]
+  API -.->|"Async Click Events"| Kafka["Kafka Event Bus"]
+  API -.->|"url.created Scan Events"| Kafka
+  Kafka --> Analytics["ClickHouse Analytics Workers"]
+  Kafka --> ThreatScan["Phishing & Safe-Browsing Scanner"]
+  ThreatScan -->|"Disable Malicious Links"| DB
+  ThreatScan -->|"Evict Cache"| Redis
+```
+</ArchitectureDiagram>
+
+### Final Topology Walkthrough
+
+- **Edge CDN & WAF:** Terminates TLS close to users, blocks DDoS and high-volume IP scrapers, and optionally caches immutable `301` public links directly at PoPs.
+- **Stateless API Fleet:** Runs single-flight miss protection, checks a 5-second L1 local LRU for celebrity hot keys, serves writes instantaneously from leased KGS key pools, and flushes telemetry asynchronously.
+- **Sharded Redis & Persistent DB:** Partitioned cleanly by `short_code`, maintaining `3×` durability on disk and `2×` HA in memory across availability zones.
+- **Kafka Consumers:** Scale independently for real-time analytics aggregation and asynchronous threat remediation without touching the redirect latency budget.
+
+## 22. Requirement Verification
+
+| Requirement | Target / Constraint | How Final Design Satisfies It |
+| :--- | :--- | :--- |
+| **Create & Custom Alias** | Unique `shortCode`, `p99 <= 100 ms` | KGS local RAM pool removes random collision checks; single-shard `INSERT PK` ensures linearizable uniqueness for custom aliases in `~5–15 ms`. |
+| **Redirect Latency** | `p99 <= 20 ms` server-side | L1 hot-key cache (`< 0.1 ms`) + sharded Redis (`~1 ms`) serve `80%+` of traffic without touching disk; single-flight guards cold misses. |
+| **Scale & Burst (`19.3k QPS`)** | `5×` viral bursts without DB crash | Edge rate limiting + L1/Redis absorb viral spikes; `8` DB shards handle even extreme cache-miss storms comfortably. |
+| **Availability (`99.99%`)** | No single points of failure | Multi-AZ stateless APIs, replicated Redis, 3-replica DB shards, local KGS pool buffer, and async non-blocking analytics. |
+| **Durability & Security** | Zero lost committed links; phishing blocked | Semi-sync DB replication (`RPO=0`); scheme validation, domain loop rejection, async threat scanner, and negative caching. |
+
+## 23. Interview Follow-Up Questions
+
+1. **How would you handle multi-region active-active writes without cross-region KGS collisions?**
+   Assign each region a disjoint prefix or disjoint KGS keyspace partition (for instance, Region A's offline key generator exclusively produces keys whose numeric ID mod `R` equals `0`, Region B uses `1`, and so on—or prepend a 1-character Base62 region identifier). Each region can allocate keys locally with zero cross-region locking while replicating link records asynchronously globally via CDC/multi-region replication.
+2. **What happens if a link is deleted right after a celebrity shares it and caches hold it for 24 hours?**
+   Set Redis TTL to `24h` for eviction safety, *not* because we rely solely on TTL for deletes. Explicit `DELETE` triggers immediate `DEL` in Redis plus a lightweight Redis Pub/Sub broadcast instructing all API pods to purge that key from their 5-second L1 cache. Even during a pub/sub hiccup, L1 caps worst-case staleness to `5 seconds`.
+3. **Why not just generate a random 7-character string with `crypto.randomBytes` and retry on DB `UNIQUE` violation?**
+   At `6B` existing keys out of `3.52T`, a random collision occurs only `0.17%` of the time—so random generation *can* work early on! However, every write still performs a random index probe across a huge primary key tree on disk, and as you add custom aliases or scale across decades, KGS guarantees `O(1)` memory-pool allocation, zero wasted failed inserts, and clean separation of key lifecycle management from the primary DB.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="Suppose your URL shortener needs to store 200 million new URLs per month for 10 years, using Base62 short codes. What is the minimum short-code length required so that total occupied codes remain safely under 5% of the keyspace?"
+  options={[
+    "5 characters (62^5 ≈ 916 million)",
+    "6 characters (62^6 ≈ 56.8 billion)",
+    "7 characters (62^7 ≈ 3.52 trillion)",
+    "8 characters (62^8 ≈ 218 trillion)",
+  ]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: C — 7 characters (62^7 ≈ 3.52 trillion).</strong></p>
+    <p>Total URLs over 10 years (120 months) = <code>200,000,000 × 120 = 24,000,000,000</code> (24 billion).</p>
+    <ul>
+      <li>5 characters (<code>916M</code>): Completely exhausted in under 5 months.</li>
+      <li>6 characters (<code>56.8B</code>): <code>24B / 56.8B ≈ 42.3%</code> occupancy—well above the 5% target (and causing high random collision pressure).</li>
+      <li>7 characters (<code>3.52T</code>): <code>24B / 3.52T ≈ 0.68%</code> occupancy—comfortably under 5% with massive headroom for custom aliases and lost KGS crash batches.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="At 9:00 AM, a viral marketing campaign sends 50,000 concurrent users to a single newly shortened link whose TTL just expired in Redis. Your Stage 2 system does not have single-flight or L1 caching yet. Describe what happens and propose the minimal fix."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Failure Mode (Cache Stampede / Thundering Herd):</strong> Because all 50,000 requests miss Redis in the same few milliseconds before the first DB response populates Redis, all 50,000 requests forward simultaneously to the database shard owning that <code>short_code</code>. Connection pools exhaust, DB CPU spikes to 100%, and <code>GET</code> latency across unrelated links sharing that shard collapses.</p>
+    <p><strong>Minimal Production Fix:</strong></p>
+    <ol>
+      <li>Add <strong>per-pod single-flight coalescing</strong> so at most 1 request per API instance queries the DB shard for a given missing <code>short_code</code> while concurrent callers await the same in-flight promise.</li>
+      <li>Add a tiny <strong>L1 in-process LRU cache (5–15 s TTL)</strong> inside each API pod for ultra-hot keys, and pre-warm newly created campaign links into Redis right after <code>POST /v1/urls</code>.</li>
+    </ol>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Design a clean strategy to prevent attackers from crashing your database by spamming 20,000 requests/sec to random nonexistent short codes like GET /notReal1, GET /notReal2, ..."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>This attack exploits <strong>cache penetration</strong>: nonexistent keys never hit Redis and repeatedly hit the database.</p>
+    <p><strong>Layered Mitigation:</strong></p>
+    <ul>
+      <li><strong>Format validation at the edge/API:</strong> Immediately reject codes that violate length or Base62 character rules with <code>404</code> before touching Redis or DB.</li>
+      <li><strong>Negative caching:</strong> Store missing keys in Redis as a compact sentinel value (e.g., <code>"__NULL__"</code>) with a short TTL (<code>60 seconds</code>) so repeated requests for the same invalid code stop at Redis.</li>
+      <li><strong>Edge/L1 Bloom Filter:</strong> Maintain a compact Bloom filter (updated via CDC/stream or periodic rebuild; ~1.2 bytes/key for 1% false-positive rate -> ~7.2 GB for 6B keys, or partitioned per shard in Redis/proxy) to drop 99% of random bogus lookups before any database query executes.</li>
+      <li><strong>Per-IP 404 rate limiting:</strong> Throttle IPs generating high consecutive <code>404</code> ratios at the edge WAF.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- A URL shortener is an extreme **100:1 read-heavy** system where database read protection and cache-stampede defense matter far more than write throughput.
+- Using a **Key Generation Service (KGS)** with pre-allocated Base62 batches gives `O(1)` collision-free link creation without sequential predictability or write-time lock contention.
+- Never update click counters synchronously inside the redirect path; emit buffered events asynchronously to Kafka/OLAP so analytics outages never degrade `302` latency.
+- Hash-sharding by `short_code` distributes hot links evenly, while a separate `owner_id` index supports user management dashboards without scatter-gather queries.
+</KeyTakeaways>

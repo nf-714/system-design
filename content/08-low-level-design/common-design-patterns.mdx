@@ -1,0 +1,436 @@
+---
+title: "Common Design Patterns"
+description: "Apply Strategy, Factory, Observer, and Decorator patterns in modern TypeScript services—and avoid Singleton globals, misplaced decorator order, and pattern over-engineering."
+module: "08-low-level-design"
+order: 5
+difficulty: "intermediate"
+readingTime: 18
+prerequisites: ["solid-principles", "composition-vs-inheritance"]
+tags: ["design-patterns", "strategy", "factory", "observer", "decorator", "singleton"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Select and combine **Strategy**, **Factory**, **Observer**, and **Decorator** to solve recurring extensibility and cross-cutting concerns.
+- Analyze **Decorator stacking order** mathematically (for example, `Timeout` vs. `Retry`) to prevent runaway tail latency.
+- Replace global mutable **Singletons** with explicit **Dependency Injection scoping** so tests and multi-tenant workloads stay isolated.
+- Recognize **pattern over-engineering ("patternitis")** when simple functions or discriminated unions are cleaner.
+
+## Introduction
+
+Design patterns are not templates to force into every pull request; they are **shared engineering vocabulary** for recurring structural tensions. When a senior architect says "let's use a Strategy behind a Factory registry, wrap the transport in a Retry Decorator, and publish completion events to Observers," an entire engineering team immediately understands the class boundaries, failure isolation, and extensibility seams.
+
+While the classic 1994 Gang of Four book cataloged 23 patterns (many compensating for limitations in 1990s C++ and Smalltalk), a small core set dominates modern distributed backends and TypeScript/Go/Java services: **Strategy**, **Factory**, **Decorator**, **Observer**, and **Adapter**—alongside knowing why classic mutable **Singletons** usually hurt production systems.
+
+## The Problem Before the Solution
+
+Imagine maintaining a multi-region shipping & fulfillment engine that initially launched with flat `$5.00` shipping. Within a year, business expansion forces four simultaneous changes:
+
+1. **Algorithm proliferation:** Pricing must switch dynamically among `FlatRate`, `WeightTiered`, `ExpressZone`, and `PartnerCarrierApi` rules—currently hardcoded inside a 250-line `if/else` chain duplicated across checkout and quote preview endpoints.
+2. **Cross-cutting pollution:** Engineers paste caching checks, structured latency timers, and retry loops directly into `PartnerCarrierApi.quote()`, obscuring core business formulas inside 120 lines of error-handling noise.
+3. **Tight side-effect coupling:** Completing a shipment directly invokes `analytics.track()`, `warehouseWebhook.send()`, and `loyaltyPoints.credit()` inside the core `confirmShipment()` function—so an analytics outage crashes customer checkouts!
+4. **Global Singleton corruption:** A shared `ShippingConfig.getInstance()` singleton holds mutable currency rates in global RAM, causing concurrent integration tests and multi-tenant requests to overwrite each other's settings unpredictably.
+
+## First-Principles Explanation
+
+### 1. Strategy Pattern (Behavioral Interchangeability)
+
+**Intent:** Encapsulate a family of interchangeable algorithms behind a single interface (`ShippingQuoteStrategy`), allowing callers to swap implementations cleanly without conditional branching.
+
+- **Modern note:** In TypeScript or Go, simple stateless strategies can be pure functions (`type QuoteFn = (pkg: Package) => Money`), while stateful or dependency-backed strategies (calling carrier APIs or rate tables) use small classes implementing an interface.
+
+### 2. Factory Pattern / Registry (Encapsulated Construction)
+
+**Intent:** Centralize object creation and dependency wiring (`ShippingStrategyFactory.resolve(region, tier)`) so callers never scatter `switch` statements or `new PartnerCarrierClient(apiKey, cache, http)` across 15 endpoints.
+
+- **Registry vs. `switch`:** Storing strategies in a `Map<ShippingTier, () => ShippingQuoteStrategy>` makes adding a new tier an `O(1)` registration instead of editing a growing switch block (OCP).
+
+### 3. Decorator Pattern (Dynamic Cross-Cutting Layering)
+
+**Intent:** Wrap an object implementing interface `T` inside another object implementing `T` that adds behavior before/after delegation—such as caching, retries, circuit breaking, timeouts, or metrics.
+
+- **Why order matters critically:** Decorators are *not* commutative! `Timeout(Retry(Client))` caps the **total** duration across all attempts (protecting upstream SLA), whereas `Retry(Timeout(Client))` caps **each individual attempt** while allowing total runtime to multiply by `attempts`.
+
+### 4. Observer / In-Process Event Bus (Decoupled Side Effects)
+
+**Intent:** Allow a subject (`ShipmentService`) to emit domain events (`shipment.confirmed`) to zero or more independent subscribers (metrics, audit log, loyalty) without knowing who listens.
+
+- **Production guardrails:** Unlike naive textbook Observers that call `listener(event)` synchronously in a raw loop, production observers must isolate subscriber errors (`Promise.allSettled` or try/catch per listener) and keep slow external I/O off the synchronous request path (typically handing off to a durable queue/outbox from Module 6).
+
+### 5. Why Global Singletons Hurt (and How DI Scoping Fixes Them)
+
+The classic **Singleton** pattern guarantees a class has one global instance via `MyConfig.getInstance()`. In modern services, global singletons create hidden coupling, impossible-to-isolate unit tests, and silent data leaks across tenants. Instead, construct **one instance cleanly at the application's Composition Root** and inject it via constructors—achieving single-instance resource reuse (like a `pg.Pool`) *without* global mutable state.
+
+<Callout type="tip" title="Match Pattern Weight to Language Features">
+In Java 8+ or TypeScript, a Strategy with a single method doesn't always need five boilerplate files—a function signature or small `Map<Key, Strategy>` works cleanly. Use full pattern classes when strategies hold private configuration, state, or injected I/O ports.
+</Callout>
+
+## Practical Worked Examples
+
+Let's examine a crucial production engineering nuance: how **Decorator stacking order** governs worst-case request latency and upstream load amplification.
+
+<WorkedExample title="Decorator Order: Timeout(Retry(Client)) vs. Retry(Timeout(Client))">
+Suppose a `ShippingQuoteClient` wraps an external FedEx HTTP call whose `p50 = 90 ms` and stalled hang time is `10,000 ms`. Your API gateway SLA requires checkout responses under `1,000 ms`. You compose three decorators: **Timeout**, **Retry (max 3 attempts + 50 ms backoff)**, and **Metrics**.
+
+- **Order A — `Retry(max=3) -> Timeout(300 ms) -> Client`:** Each individual attempt has a `300 ms` timeout, and backoff adds `50 ms` between retries. Worst-case duration when upstream hangs = `(3 × 300 ms) + (2 × 50 ms) = 1,000 ms` (barely hitting gateway SLA, no headroom!). If someone increases `maxAttempts` to `4`, checkout silently breaches the gateway SLA (`1,350 ms -> 504 Gateway Timeout`).
+- **Order B — `Timeout(800 ms) -> Retry(max=3) -> Timeout(300 ms) -> Client`:** An **outer total-deadline timeout (`800 ms`)** bounds total user wait time regardless of retry count, while an **inner per-attempt timeout (`300 ms`)** fails hung sockets fast so retries actually get a chance to succeed!
+</WorkedExample>
+
+<Calculation title="Decorator Latency Budget & Observer Blast Radius" summary="Outer 800 ms cap · 3x max retry amplification · 0% checkout failure on analytics crash">
+1. Worst-Case Latency Under Stacked Decorators:
+- Per-attempt timeout (inner) = 300 ms
+- Retry count = 3 total attempts (1 initial + 2 retries)
+- Fixed/jittered backoff between attempts = 50 ms, 100 ms (total 150 ms)
+- Unbounded outer worst case = (3 * 300 ms) + 150 ms = 1,050 ms (> 1,000 ms API Gateway cap!)
+- With outer total-request TimeoutDecorator(800 ms) + AbortSignal propagation:
+  Guaranteed ceiling <= 800 ms, leaving 200 ms headroom for DB + JSON serialization!
+
+2. Observer Error Isolation Math:
+- Suppose 4 Observer listeners subscribe to `shipment.confirmed` (Audit, Loyalty, Analytics, Email).
+- Analytics third-party API fails 2% of requests.
+- Naive synchronous loop without isolation: 2% of ALL customer checkouts fail with HTTP 500 even though payment & shipment succeeded!
+- Error-isolated async dispatch (`Promise.allSettled` / dead-letter metric): 0.00% checkout failure rate from analytics outages.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Follow these steps to introduce patterns cleanly into a growing backend module:
+
+1. **Isolate Varying Business Logic (Strategy):** Extract conditional branches (`if/else` or `switch` on tier/provider) into classes implementing a shared `ShippingQuoteStrategy` contract.
+2. **Centralize Creation & Lookup (Factory):** Build a `ShippingStrategyFactory` backed by a `Map` registry so controllers ask for `"EXPRESS"` without knowing concrete class dependencies.
+3. **Layer Operational Cross-Cutting Concerns (Decorator):** Wrap the resolved strategy with `TimeoutDecorator`, `RetryDecorator`, `CachingDecorator`, and `MetricsDecorator` in explicit, documented order.
+4. **Decouple Secondary Effects (Observer):** Emit typed domain events through an `EventBus` that wraps each handler in `try/catch` (or `Promise.allSettled`) so a failing analytics listener never aborts a confirmed order.
+5. **Eliminate Global Singletons:** Instantiate the factory, cache, and event bus once inside `buildApp()` and pass them via constructors.
+
+## Architecture Diagram
+
+The class diagram below shows how **Factory**, **Strategy**, **Decorator**, and **Observer** interlock cleanly inside a shipping quotation and confirmation service.
+
+<ArchitectureDiagram
+  title="Composed Patterns: Factory + Strategy + Decorator + Observer"
+  caption="ShippingStrategyFactory resolves concrete QuoteStrategy variants and wraps them in ordered Decorators (Timeout, Retry, Cache). ShipmentService delegates pricing and notifies isolated Observers upon confirmation."
+>
+
+```mermaid
+classDiagram
+  class QuoteStrategy {
+    <<interface>>
+    +quote(pkg: PackageSpec, signal?: AbortSignal) Promise~Money~
+  }
+
+  class FlatRateStrategy {
+    +quote(pkg: PackageSpec, signal?: AbortSignal) Promise~Money~
+  }
+
+  class CarrierApiStrategy {
+    -httpClient: CarrierHttpClient
+    +quote(pkg: PackageSpec, signal?: AbortSignal) Promise~Money~
+  }
+
+  class CachingQuoteDecorator {
+    -inner: QuoteStrategy
+    -cache: QuoteCache
+    +quote(pkg: PackageSpec, signal?: AbortSignal) Promise~Money~
+  }
+
+  class RetryQuoteDecorator {
+    -inner: QuoteStrategy
+    -maxAttempts: number
+    +quote(pkg: PackageSpec, signal?: AbortSignal) Promise~Money~
+  }
+
+  class ShippingStrategyFactory {
+    -registry: Map~string, QuoteStrategy~
+    +register(tier: string, strategy: QuoteStrategy) void
+    +getStrategy(tier: string) QuoteStrategy
+  }
+
+  class DomainEventBus {
+    -listeners: Map~string, EventListener[]~
+    +subscribe(event: string, fn: EventListener) void
+    +publishIsolated(event: string, payload: unknown) Promise~PublishReport~
+  }
+
+  class ShipmentService {
+    -factory: ShippingStrategyFactory
+    -events: DomainEventBus
+    +confirmShipment(tier: string, pkg: PackageSpec) Promise~ShipmentReceipt~
+  }
+
+  QuoteStrategy <|.. FlatRateStrategy
+  QuoteStrategy <|.. CarrierApiStrategy
+  QuoteStrategy <|.. CachingQuoteDecorator
+  QuoteStrategy <|.. RetryQuoteDecorator
+  CachingQuoteDecorator o-- QuoteStrategy : wraps
+  RetryQuoteDecorator o-- QuoteStrategy : wraps
+  ShippingStrategyFactory --> QuoteStrategy : resolves wrapped strategy
+  ShipmentService --> ShippingStrategyFactory : fetches strategy
+  ShipmentService --> DomainEventBus : emits shipment.confirmed
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities, Flow, and Failure Behavior
+
+- **Component Responsibilities:** `ShippingStrategyFactory` owns strategy lookup and validation for unknown shipping tiers. `QuoteStrategy` variants compute prices; `CachingQuoteDecorator` and `RetryQuoteDecorator` add caching and bounded retries orthogonally. `DomainEventBus` fans out confirmation events safely to independent observers.
+- **Data Flow & Communication:** `ShipmentService.confirmShipment` asks the factory for the tier's decorated `QuoteStrategy`, awaits `quote(pkg, signal)`, persists confirmation, and calls `events.publishIsolated("shipment.confirmed", receipt)`.
+- **Scaling & Failure Behavior:** Pure strategies (`FlatRateStrategy`) execute in memory with zero external state. When `CarrierApiStrategy` faces transient timeouts, `RetryQuoteDecorator` absorbs brief blips while `CachingQuoteDecorator` caches recent carrier responses to cut external QPS. If one analytics observer throws, `publishIsolated` logs the failure and still succeeds for remaining observers and the customer request.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Core Design Patterns: Strengths, Risks, and Modern Alternatives"
+  caption="Every pattern trades direct simplicity for flexibility along a specific axis."
+>
+
+| Pattern | Core Benefit | Overuse / Production Hazard | Simpler Modern Alternative |
+| :--- | :--- | :--- | :--- |
+| **Strategy** | Eliminates branching; clean OCP extensibility | Overkill for 2 static branches that never grow | Higher-order function / record lookup table |
+| **Factory** | Hides multi-dependency construction & registry mapping | `AbstractFactoryFactory` bloat for plain objects | Simple factory function `createX(deps)` |
+| **Decorator** | Composable runtime layering (retry, metrics, cache) | Wrong stacking order breaks timeouts or double-counts; deep stack traces | Explicit middleware pipeline array (`compose([m1, m2])`) |
+| **Observer** | Decouples core workflow from secondary side effects | Unhandled listener errors crash caller; slow I/O blocks response; memory leaks if unsubscribed | Durable message queue / transactional outbox for critical effects |
+| **Singleton** | Shared resource handle (config/pool) | Global mutable state breaks parallel tests & multi-tenancy | Composition Root DI scoping (1 instance passed via constructor) |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified industry practice:** **Express/Fastify/Hono** HTTP middlewares and **gRPC interceptors** are production evolutions of the **Decorator / Chain of Responsibility** pattern, wrapping core handlers with auth, compression, rate limiting, and tracing. **Go's `database/sql`** package uses a **Factory Registry** (`sql.Register("postgres", driver)`) so applications switch database drivers via configuration rather than modifying core query callers.
+- **Teaching simplification vs. production reality:** Textbook **Observer** examples call every subscriber synchronously in-process (`subject.notify()`). In production distributed backends, critical side effects (sending order confirmation emails, updating search indexes, crediting loyalty ledgers) should *not* rely purely on in-memory `EventEmitter` observers—because if the pod crashes 5 ms after committing the database write, in-memory observers vanish! Production systems reserve in-process Observers for local telemetry/metrics and use a **transactional outbox + durable message queue** for cross-service side effects.
+
+## Code / Pseudocode Example
+
+Below is a cohesive TypeScript implementation combining **Strategy**, **Factory**, **Decorator**, and error-isolated **Observer** patterns for a shipping quote and confirmation service.
+
+```ts
+export interface PackageSpec {
+  readonly weightKg: number;
+  readonly zone: "DOMESTIC" | "INTERNATIONAL";
+}
+
+// 1. STRATEGY: Uniform algorithm contract
+export interface QuoteStrategy {
+  quoteCents(pkg: PackageSpec, signal?: AbortSignal): Promise<number>;
+}
+
+export class FlatRateStrategy implements QuoteStrategy {
+  constructor(private readonly flatCents: number) {}
+
+  async quoteCents(_pkg: PackageSpec): Promise<number> {
+    return this.flatCents;
+  }
+}
+
+export class WeightTierStrategy implements QuoteStrategy {
+  constructor(private readonly perKgCents: number, private readonly baseCents: number) {}
+
+  async quoteCents(pkg: PackageSpec): Promise<number> {
+    if (pkg.weightKg <= 0) throw new Error("Weight must be positive");
+    const zoneMultiplier = pkg.zone === "INTERNATIONAL" ? 2 : 1;
+    return Math.round((this.baseCents + pkg.weightKg * this.perKgCents) * zoneMultiplier);
+  }
+}
+
+// 2. DECORATORS: Orthogonal retry, timeout, and caching layers
+export class RetryQuoteDecorator implements QuoteStrategy {
+  constructor(
+    private readonly inner: QuoteStrategy,
+    private readonly maxAttempts: number,
+  ) {}
+
+  async quoteCents(pkg: PackageSpec, signal?: AbortSignal): Promise<number> {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      if (signal?.aborted) throw new Error("Quote request aborted before retry");
+      try {
+        return await this.inner.quoteCents(pkg, signal);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr;
+  }
+}
+
+export class CachingQuoteDecorator implements QuoteStrategy {
+  private readonly cache = new Map<string, { cents: number; expiresAt: number }>();
+
+  constructor(
+    private readonly inner: QuoteStrategy,
+    private readonly ttlMs: number,
+    private readonly nowMs: () => number = () => Date.now(),
+  ) {}
+
+  async quoteCents(pkg: PackageSpec, signal?: AbortSignal): Promise<number> {
+    const key = `${pkg.zone}:${pkg.weightKg}`;
+    const now = this.nowMs();
+    const hit = this.cache.get(key);
+    if (hit && hit.expiresAt > now) {
+      return hit.cents;
+    }
+
+    const cents = await this.inner.quoteCents(pkg, signal);
+    this.cache.set(key, { cents, expiresAt: now + this.ttlMs });
+    return cents;
+  }
+}
+
+// 3. FACTORY: Registry mapping tier keys to decorated strategies
+export class ShippingStrategyFactory {
+  private readonly strategies = new Map<string, QuoteStrategy>();
+
+  register(tier: string, strategy: QuoteStrategy): void {
+    this.strategies.set(tier, strategy);
+  }
+
+  resolve(tier: string): QuoteStrategy {
+    const strategy = this.strategies.get(tier);
+    if (!strategy) {
+      throw new Error(`Unsupported shipping tier: ${tier}`);
+    }
+    return strategy;
+  }
+}
+
+// 4. OBSERVER: Error-isolated event bus (prevents listener crashes from aborting checkout)
+export type EventHandler<T> = (payload: T) => Promise<void> | void;
+
+export class IsolatedEventBus<Events extends Record<string, unknown>> {
+  private readonly handlers = new Map<keyof Events, Set<EventHandler<never>>>();
+
+  subscribe<K extends keyof Events>(event: K, handler: EventHandler<Events[K]>): () => void {
+    const set = this.handlers.get(event) ?? new Set();
+    set.add(handler as EventHandler<never>);
+    this.handlers.set(event, set);
+    return () => set.delete(handler as EventHandler<never>);
+  }
+
+  async publish<K extends keyof Events>(
+    event: K,
+    payload: Events[K],
+  ): Promise<{ delivered: number; failed: number }> {
+    const listeners = Array.from(this.handlers.get(event) ?? []);
+    const outcomes = await Promise.allSettled(
+      listeners.map((fn) => Promise.resolve((fn as EventHandler<Events[K]>)(payload))),
+    );
+    const failed = outcomes.filter((o) => o.status === "rejected").length;
+    return { delivered: outcomes.length - failed, failed };
+  }
+}
+
+// Wiring at Composition Root (replaces global Singletons)
+export function createShippingService() {
+  const factory = new ShippingStrategyFactory();
+  factory.register("STANDARD", new FlatRateStrategy(500));
+  factory.register(
+    "EXPRESS",
+    new CachingQuoteDecorator(
+      new RetryQuoteDecorator(new WeightTierStrategy(350, 1200), 3),
+      60_000,
+    ),
+  );
+
+  const bus = new IsolatedEventBus<{ "shipment.quoted": { tier: string; cents: number } }>();
+
+  return {
+    async createQuote(tier: string, pkg: PackageSpec, signal?: AbortSignal) {
+      const strategy = factory.resolve(tier);
+      const cents = await strategy.quoteCents(pkg, signal);
+      await bus.publish("shipment.quoted", { tier, cents });
+      return cents;
+    },
+    events: bus,
+  };
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `createShippingService()` returns a scoped service wired via a `ShippingStrategyFactory` and `IsolatedEventBus`. `createQuote(tier, pkg, signal)` resolves the tier's decorated strategy, computes cents, notifies observers safely, and returns the integer quote.
+- **Design rationale:** Notice how `CachingQuoteDecorator` wraps *outside* `RetryQuoteDecorator` so cache hits never trigger retries, while cache misses benefit from automatic retries against the underlying strategy. `IsolatedEventBus.subscribe` returns an explicit unsubscribe closure to avoid listener memory leaks, and `publish` uses `Promise.allSettled` so one failing observer cannot crash the quote response.
+- **Limitations:** `CachingQuoteDecorator`'s local `Map` is bounded neither by entry count (risking unbounded memory growth if `weightKg` has arbitrary floats) nor shared across multiple Kubernetes pods. Production decorators add LRU eviction limits or back the cache with Redis, and enforce an explicit overall timeout (`AbortSignal.timeout(800)`).
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Global Mutable Singletons in Backend Services">
+Exporting `export const config = new AppConfig()` mutated during tests or per-tenant requests creates invisible cross-request corruption and makes parallel test suites flaky. Instantiate shared dependencies once in a Composition Root and inject them explicitly.
+</Warning>
+
+- **Stacking Retry outside an unguarded Timeout (or vice versa carelessly):** Wrapping `Retry(Timeout(300ms))` without an outer total budget causes worst-case request times to explode linearly with retry count.
+- **Forgetting to unsubscribe Observers on transient objects:** Registering callbacks per HTTP request onto a long-lived singleton `EventEmitter` leaks memory until the Node/JVM process hits OOM.
+- **Patternitis (Patterns for the sake of patterns):** Creating `AbstractStrategyFactoryBuilder` for two simple static rules hurts readability far more than a clear 10-line function.
+
+## Failure Scenarios
+
+1. **Unisolated Observer Brings Down Checkout:** An analytics listener throws `TypeError` inside a synchronous `emit("order.paid")` loop, unwinding the call stack and returning HTTP `500` to a paying user after their card was already charged. Mitigation: isolate listeners with `Promise.allSettled` / `try-catch`, and offload critical durable reactions to an outbox queue.
+2. **Cache-Retry Decorator Inversion:** Wrapping `Retry(Caching(Client))` instead of `Caching(Retry(Client))` causes a cache error to retry the cache read rather than protecting origin calls cleanly—or caching a fallback sentinel unintentionally. Mitigation: verify decorator order with targeted unit tests injecting failing mocks.
+3. **Unbounded In-Memory Cache Decorator Leak:** Using continuous float inputs (`weightKg = 1.2345`) as unbounded `Map` keys inside `CachingQuoteDecorator` gradually fills heap RAM over weeks. Mitigation: quantize cache keys or enforce an LRU capacity limit (`maxEntries`).
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="You have three decorators for an external payment gateway client: `TimeoutDecorator(500ms)`, `RetryDecorator(maxAttempts=3)`, and `MetricsDecorator`. You want each individual network attempt capped at 500 ms, an overall SLA cap of 1,200 ms across retries, and metrics measuring logical user latency (including retries). What wrapping order (outermost -> innermost) achieves this?"
+  options={[
+    "RetryDecorator -> MetricsDecorator -> TimeoutDecorator(500ms) -> Client",
+    "TimeoutDecorator(1200ms) -> MetricsDecorator -> RetryDecorator(3) -> TimeoutDecorator(500ms) -> Client",
+    "TimeoutDecorator(500ms) -> RetryDecorator(3) -> MetricsDecorator -> Client",
+    "MetricsDecorator -> Client -> RetryDecorator(3) -> TimeoutDecorator(1200ms)",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — <code>TimeoutDecorator(1200ms) -&gt; MetricsDecorator -&gt; RetryDecorator(3) -&gt; TimeoutDecorator(500ms) -&gt; Client</code>.</strong></p>
+    <p>The innermost <code>TimeoutDecorator(500ms)</code> stops a hung upstream socket quickly so retries can still execute. <code>RetryDecorator(3)</code> retries failed attempts. <code>MetricsDecorator</code> outside Retry measures total user-perceived duration and final success/failure status. The outermost <code>TimeoutDecorator(1200ms)</code> guarantees the entire retry sequence never breaches your API SLA.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Why is creating a single database connection pool inside a Composition Root and passing it via constructor injection superior to calling `DatabasePool.getInstance()` inside domain classes?"
+  >
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Both share one physical connection pool at runtime, so resource efficiency is identical. However, <code>DatabasePool.getInstance()</code> creates a <strong>hidden global dependency</strong>: callers cannot inspect dependencies from constructor signatures, unit tests cannot easily inject isolated test doubles or separate DB schemas in parallel, and multi-tenant or multi-region configurations become painful to override.</p>
+    <p>Explicit constructor injection keeps the dependency graph transparent, deterministic, and trivially testable.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="In a live ecommerce service, `OrderService` notifies 3 Observers on order completion: `FraudTelemetryObserver`, `EmailReceiptObserver`, and `SearchIndexObserver`. When the third-party search cluster goes down for 10 minutes, `OrderService.placeOrder()` starts returning 500 errors to shoppers. Why did this happen and how do you fix both the LLD and HLD boundary?"
+  >
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause:</strong> The in-process Observer bus ran listeners synchronously or propagated exceptions directly back into <code>placeOrder()</code>, coupling checkout availability to search cluster availability.</p>
+    <p><strong>Fix:</strong> At the LLD boundary, isolate observer invocations (<code>try/catch</code> or <code>Promise.allSettled</code>) with non-blocking failure logging/metrics so secondary failures never abort primary checkout. At the HLD boundary, replace direct HTTP calls inside <code>EmailReceiptObserver</code> and <code>SearchIndexObserver</code> with a transactional outbox / durable queue so events survive cluster outages and replay automatically once search recovers.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="You are reviewing a PR that introduces an `AbstractFormatterFactory`, `FormatterFactoryBuilder`, and `FormatterStrategy` interface to format either `'CSV'` or `'JSON'` across 15 lines of export code. What feedback would you give?"
+  >
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Flag this as <strong>over-engineering ("patternitis")</strong>. With only two pure stateless formats and zero complex dependency wiring, a <code>Record&lt;"CSV" | "JSON", (rows: Row[]) =&gt; string&gt;</code> lookup map or a concise 2-branch factory function preserves full OCP extensibility in 10 lines instead of 5 boilerplate files. Save full Abstract Factories and Builders for genuinely multi-part families or deeply configurable objects.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways>
+- **Strategy** isolates varying algorithms; **Factory** registries centralize construction and eliminate scattered `switch` blocks.
+- **Decorator** layers cross-cutting concerns (`Cache`, `Retry`, `Timeout`, `Metrics`) cleanly—always design **wrapping order** explicitly against your latency SLA.
+- **Observer** decouples side effects from core workflows, provided failures are **error-isolated** and critical durability moves onto queues/outboxes.
+- Replace global mutable **Singletons** with explicit **Composition Root constructor injection**, and skip heavy pattern hierarchies whenever simple functions or lookup maps suffice.
+</KeyTakeaways>

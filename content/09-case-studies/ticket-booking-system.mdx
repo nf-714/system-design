@@ -1,0 +1,670 @@
+---
+title: "Design a Ticket Booking System"
+description: "Design a high-concurrency event ticketing platform capable of absorbing flash-sale traffic spikes, guaranteeing zero double-booking via fenced seat holds and TTL expiration, managing virtual waiting rooms, and orchestrating payment sagas."
+module: "09-case-studies"
+order: 17
+difficulty: "advanced"
+readingTime: 32
+prerequisites: ["transactions-and-acid", "distributed-locks", "rate-limiting", "message-queues", "state-machines"]
+tags: ["ticket-booking", "concurrency", "virtual-waiting-room", "seat-locks", "fencing-tokens", "saga"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Event ticketing platforms (such as Ticketmaster, SeatGeek, or global cinema networks) face one of the most adversarial traffic distributions in distributed systems: **extreme hot-key contention**. On normal days, users browse thousands of venues smoothly. At 10:00:00 AM on a major concert launch, **millions of simultaneous buyers compete for the exact same 80,000 stadium seats**—often targeting the best 2,000 front-row seats inside the first 5 seconds.
+
+The core engineering goal is to design a ticket booking platform that absorbs extreme flash-sale traffic bursts gracefully via edge admission control, renders crisp near-real-time seat availability, guarantees **strictly zero double-sold seats** under concurrent races and partial failures, and completes checkout holds cleanly within bounded payment windows.
+
+## 2. Clarifying Assumptions
+
+Establish concrete product and traffic boundaries before sizing infrastructure:
+
+- **Catalog & Venue Scale:** **50,000 active events/year** across concerts, sports, and theaters; typical venues range from `500` to **`80,000` reserved seats** (largest stadium event).
+- **Normal Daily Traffic:** **5 million DAU** browsing `50 million` event/seat-map views per day and purchasing `300,000` tickets on an average day.
+- **Flash-Sale Spike:** During a Tier-1 stadium on-sale drop, **2,000,000 concurrent fans and automated bots** hit the waiting room and seat selection flow at `T = 0`.
+- **Seat Hold TTL:** When a user selects `1–6` seats, the system holds those seats exclusively for **10 minutes (`600 seconds`)** while the buyer enters payment details.
+- **Correctness Invariant:** **Zero double-booking** under all failure modes—including payment gateway latency spikes, browser refreshes, expired Redis TTLs, or concurrent sweeps.
+- **Scope:** Reserved seat selection, virtual waiting room admission, atomic temporary seat holds, payment saga integration, and digital QR ticket issuance. Excluded: secondary resale bidding marketplaces and general-admission unseated standing tickets (though count-based inventory uses a simpler atomic counter subset of the same design).
+
+## 3. Functional Requirements
+
+1. **Event Discovery & Venue Seat-Map Viewing:** Users search events, inspect venue geometry, and view real-time availability (`AVAILABLE`, `HELD`, `SOLD`) by section and seat.
+2. **Virtual Waiting Room (On-Sale Queue):** For high-demand drops, incoming traffic enters an ordered FIFO/lottery virtual queue before entering the seat-selection funnel.
+3. **Atomic Temporary Seat Hold:** Admitted shoppers lock up to 6 chosen seats for 10 minutes; locked seats immediately appear unavailable to all other shoppers.
+4. **Checkout & Payment Confirmation:** Users submit payment within the 10-minute window; successful payment transitions seats permanently from `HELD` to `SOLD` and emits e-tickets with signed QR codes.
+5. **Explicit Release & Automatic Expiration:** Cancelled carts release seats immediately; abandoned holds expire automatically at `T + 10 min`, returning seats to `AVAILABLE`.
+
+## 4. Non-Functional Requirements
+
+- **Strict Zero Double-Booking (Strong Consistency):** Two buyers must **never** receive confirmed tickets for the same `(event_id, seat_id)`.
+- **Flash-Sale Resilience (Edge Shedding):** Survive **500,000+ edge requests/sec** during on-sale moments without crashing core transactional databases.
+- **Seat-Map Read Latency:** Static venue geometry under **50 ms** (CDN); live availability overlay under **100 ms** (p95).
+- **Hold Confirmation Latency:** Seat hold acquisition under **200 ms** (p95) once admitted; payment confirmation saga under **1.5 seconds** (external PSP dependent).
+- **High Availability (`99.99%`) & Fair Bot Mitigation:** Protect scarce front-row inventory from credential-stuffing bots and automated scalpers via edge rate limits and cryptographically signed admission tokens.
+
+## 5. Capacity Estimation
+
+Notice that unlike video streaming or telemetry systems, **storage is modest while peak write contention on a single event is brutal**.
+
+<Calculation title="Ticketing Traffic, Flash-Sale Shedding, Bandwidth & Storage Math" summary="500k Edge QPS -> 5k Admitted Hold QPS · 240 MB/s Seat Maps · ~3.4 TB 5-Year Storage">
+- **1. Baseline vs. Flash-Sale Traffic (QPS):**
+  - Baseline reads: `50,000,000` views/day ÷ `86,400` ≈ **`579` avg QPS** (`~2,000` evening peak QPS).
+  - Baseline writes: `300,000` orders/day ÷ `86,400` ≈ **`3.5` orders/sec** average.
+  - **Tier-1 Flash Sale (`2,000,000` concurrent users at 10:00 AM):**
+    - Queue status polling (1 poll every 4–5s) + retry spikes = **`400,000–600,000` edge QPS**!
+    - Without admission control, `500,000` buyers clicking seats simultaneously would generate `~250,000+` hot-row DB lock attempts/sec against **one single stadium event**.
+  - **With Virtual Waiting Room Admission Control:**
+    - Admit a controlled drip of **`5,000` active shoppers/sec** (capped at `20,000` concurrent shoppers inside the stadium seat-map funnel).
+    - Peak transactional seat-hold DB write QPS drops cleanly to **`~2,500–5,000` hold attempts/sec** per event shard.
+
+- **2. Seat-Map Payload & Network Bandwidth:**
+  - Static stadium SVG/JSON geometry (`80,000` seats, coordinates, section labels): `~150 KB` gzipped — served **99%+ from CDN Edge**, costing nearly zero origin bandwidth.
+  - Live availability bitset for `80,000` seats (`2 bits` per seat: `AVAILABLE/HELD/SOLD/BLOCKED`): `80,000 × 2 bits = 20 KB` uncompressed (`~4–6 KB` compressed with zstd/gzip or section delta JSON).
+  - Serving `6 KB` live state to `20,000` admitted active browsers refreshing every `2 seconds` = `10,000 QPS × 6 KB` = **`60 MB/s ≈ 480 Mbps`** (or **`~1.92 Gbps`** if full `24 KB` JSON payloads are polled without bitset compression).
+
+- **3. Redis Working-Set Memory:**
+  - Active hot events (`10,000` simultaneous live/upcoming events × avg `10,000` seats × `64 bytes` state entry) ≈ `6.4 GB` + waiting room sorted sets (`2M` queued users × `128 bytes` ≈ `256 MB`) + `2x` overhead/headroom ≈ **`16–24 GB` Redis RAM**.
+
+- **4. Persistent Relational Storage (5 Years = 1,825 Days):**
+  - Seat inventory rows: `50,000` events/yr × `5,000` avg seats = `250M` rows/yr × `5` years = `1.25B` rows × `180 bytes` = **`225 GB`** raw.
+  - Holds + Booking orders (`150M` orders/yr × `1 KB` × `5` yrs) = **`750 GB`** raw.
+  - Total raw transactional data = `~975 GB` (`~1 TB`). With `+35%` indexes + `+20%` WAL/headroom = `1.5 TB` per replica → with `3x` AZ replication = **`~4.5 TB`** total OLTP storage (archived quarterly after event date + 90 days!).
+</Calculation>
+
+## 6. Core Entities
+
+- **Event & Venue:** Metadata (`event_id`, `venue_id`, `on_sale_at`, `waiting_room_enabled`, `max_seats_per_order`).
+- **SeatInventory:** Authoritative per-seat ownership state for an event (`event_id`, `seat_id`, `section_id`, `row`, `price_cents`, `status`, `current_hold_id`, `hold_expires_at`, `fencing_token`).
+- **SeatHold:** Short-lived reservation record (`hold_id`, `event_id`, `user_id`, `seat_ids[]`, `fencing_token`, `expires_at`, `status`).
+- **BookingOrder:** Durable order (`booking_id`, `hold_id`, `payment_intent_id`, `total_cents`, `status: PENDING_PAYMENT | CONFIRMED | REFUNDED | FAILED`, `idempotency_key`).
+- **AdmissionToken:** Cryptographically signed short-lived JWT (`jti`, `event_id`, `user_id`, `exp`) issued by the Virtual Waiting Room authorizing a client to enter the checkout/hold endpoints.
+
+## 7. Database Schema Design
+
+Every seat state mutation targets an **event-sharded PostgreSQL cluster** (partitioned by `event_id` so one mega-concert sits on an isolated shard without starving unrelated theaters). Notice the **monotonically increasing `fencing_token`** (per-seat `version` + hold-level token) and **explicit `hold_expires_at`** enabling both atomic lazy reclamation and strict late-payment rejection.
+
+```sql
+-- Event Seat Inventory (Sharded by event_id)
+CREATE TABLE event_seats (
+  event_id         UUID NOT NULL,
+  seat_id          VARCHAR(32) NOT NULL,
+  section_id       VARCHAR(16) NOT NULL,
+  price_cents      INT NOT NULL,
+  status           VARCHAR(16) NOT NULL CHECK (
+                     status IN ('AVAILABLE', 'HELD', 'SOLD', 'BLOCKED')
+                   ),
+  current_hold_id  UUID NULL,
+  hold_expires_at  TIMESTAMPTZ NULL,
+  fencing_token    BIGINT NOT NULL DEFAULT 1,
+  updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (event_id, seat_id)
+);
+
+-- Fast availability scans & background expiration sweeps
+CREATE INDEX idx_event_seats_section_status
+  ON event_seats (event_id, section_id, status);
+
+CREATE INDEX idx_event_seats_expired_holds
+  ON event_seats (event_id, hold_expires_at)
+  WHERE status = 'HELD';
+
+-- Temporary Seat Hold Records
+CREATE TABLE seat_holds (
+  hold_id          UUID PRIMARY KEY,
+  event_id         UUID NOT NULL,
+  user_id          UUID NOT NULL,
+  seat_ids         TEXT[] NOT NULL,
+  fencing_token    BIGINT NOT NULL,
+  status           VARCHAR(16) NOT NULL CHECK (
+                     status IN ('ACTIVE', 'CONFIRMED', 'EXPIRED', 'RELEASED')
+                   ),
+  idempotency_key  VARCHAR(128) NOT NULL,
+  expires_at       TIMESTAMPTZ NOT NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, event_id, idempotency_key)
+);
+
+-- Durable Confirmed Bookings
+CREATE TABLE bookings (
+  booking_id        UUID PRIMARY KEY,
+  event_id          UUID NOT NULL,
+  hold_id           UUID NOT NULL UNIQUE REFERENCES seat_holds(hold_id),
+  user_id           UUID NOT NULL,
+  payment_intent_id VARCHAR(128) NOT NULL,
+  total_cents       INT NOT NULL,
+  status            VARCHAR(24) NOT NULL CHECK (
+                      status IN ('PENDING_PAYMENT', 'CONFIRMED', 'REFUND_REQUIRED', 'REFUNDED')
+                    ),
+  idempotency_key   VARCHAR(128) NOT NULL UNIQUE,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Transactional Outbox for Cache Invalidation & QR Ticket Generation
+CREATE TABLE outbox_events (
+  event_id         UUID PRIMARY KEY,
+  aggregate_id     UUID NOT NULL,
+  topic            VARCHAR(64) NOT NULL,
+  payload          JSONB NOT NULL,
+  published_at     TIMESTAMPTZ NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+## 8. API Design
+
+### 1. Join Virtual Waiting Room
+`POST /v1/events/{event_id}/queue/join`
+
+```json
+// Response (202 Accepted)
+{
+  "queue_ticket_id": "qt_77b12c",
+  "position_estimate": 42810,
+  "poll_after_ms": 5000,
+  "status": "WAITING"
+}
+```
+
+Once the shopper reaches the front of the queue, `GET /v1/events/{event_id}/queue/{queue_ticket_id}` returns:
+```json
+{
+  "status": "ADMITTED",
+  "admission_token": "eyJhbGciOiJFZERTQSJ9.eyJldmVudF9pZCI...",
+  "expires_at": "2026-12-24T15:15:00Z"
+}
+```
+
+### 2. Fetch Section Seat Availability (Fast Cached Read)
+`GET /v1/events/{event_id}/sections/{section_id}/availability`
+
+```json
+// Response (200 OK)
+{
+  "event_id": "evt_991a",
+  "section_id": "SEC-104",
+  "snapshot_version": 84129,
+  "seats": [
+    { "seat_id": "R1-S12", "price_cents": 25000, "status": "AVAILABLE" },
+    { "seat_id": "R1-S13", "price_cents": 25000, "status": "HELD" },
+    { "seat_id": "R1-S14", "price_cents": 25000, "status": "SOLD" }
+  ]
+}
+```
+
+### 3. Atomically Hold Selected Seats
+`POST /v1/events/{event_id}/holds`  
+Headers: `X-Admission-Token: <jwt>`, `Idempotency-Key: hold-req-9a21f`
+
+```json
+// Request
+{
+  "seat_ids": ["R1-S12", "R1-S15"]
+}
+
+// Response (201 Created) or (409 Conflict if any seat already held/sold)
+{
+  "hold_id": "hld_01JFXK20",
+  "fencing_token": 48291,
+  "seat_ids": ["R1-S12", "R1-S15"],
+  "total_cents": 50000,
+  "expires_at": "2026-12-24T15:12:00Z"
+}
+```
+
+### 4. Confirm Booking & Capture Payment
+`POST /v1/bookings`  
+Headers: `Idempotency-Key: book-req-5c30d`
+
+```json
+// Request
+{
+  "hold_id": "hld_01JFXK20",
+  "fencing_token": 48291,
+  "payment_method_token": "pm_tok_visa_4242"
+}
+
+// Response (201 Created)
+{
+  "booking_id": "bkg_883920",
+  "status": "CONFIRMED",
+  "ticket_ids": ["tkt_01", "tkt_02"],
+  "total_cents": 50000
+}
+```
+
+## 9. Initial Naive Architecture
+
+A day-one prototype places a standard load balancer in front of stateless booking API nodes talking directly to one relational database and an external payment gateway.
+
+<ArchitectureDiagram
+  title="Stage 1: Initial Naive Ticket Booking Architecture"
+  caption="Every browser hits the primary database directly for seat maps, holds, and long-running payment calls inside SQL transactions—collapsing immediately under flash-sale contention."
+>
+
+```mermaid
+flowchart LR
+  Buyers["2M Concurrent Buyers (Flash Sale)"] --> LB["Load Balancer"]
+  LB --> API["Monolith Booking API"]
+  API -->|"Uncached SELECT * Seat Maps + FOR UPDATE Locks"| DB["Single PostgreSQL Primary"]
+  API -->|"Sync Card Charge INSIDE DB Transaction"| PSP["External Payment Gateway (500-2000ms)"]
+```
+
+</ArchitectureDiagram>
+
+## 10. End-to-End Request Flow
+
+In the naive design:
+1. At 10:00:00 AM, 2 million browsers hit `GET /events/{id}/seats`, triggering `SELECT * FROM event_seats WHERE event_id = $1` directly on PostgreSQL.
+2. Users pick seats `[B10, B11]` and click Checkout. The API opens `BEGIN`, executes `SELECT ... FOR UPDATE` on those rows, calls Stripe/Adyen synchronously over HTTP while **still holding PostgreSQL row locks**, and commits `status = 'SOLD'`.
+3. Temporary cart holds rely on either a nightly cron job (`DELETE FROM holds WHERE expires_at < NOW()`) or an un-fenced Redis `SETNX` key without database version verification.
+
+## 11. Bottlenecks in the Initial Design
+
+Under flash-sale traffic, Stage 1 fails catastrophically in four ways:
+
+1. **Unthrottled Read & Lock Storm:** `500,000` uncached `SELECT` queries/sec + `250,000` `FOR UPDATE` contention attempts exhaust PostgreSQL's `max_connections` and CPU in under 3 seconds.
+2. **External Payment Call Inside DB Transaction:** Holding PostgreSQL row locks for `800–2,000 ms` waiting on card networks drops transaction throughput on hot rows to single digits and stalls connection pools globally.
+3. **Multi-Seat Deadlock Hazard:** Buyer A selects `[S1, S2]` while Buyer B selects `[S2, S1]`. Under row-by-row locking, Transaction A holds `S1` waiting for `S2`, and Transaction B holds `S2` waiting for `S1` (`40P01 deadlock detected`).
+4. **TTL Expiry vs. Late Payment Double-Booking:** If a buyer takes `9m58s` to type their card and the payment network responds at `10m02s`, a naive Redis `TTL=600s` lock has already expired—allowing Buyer B to acquire and buy `S1` while Buyer A's delayed transaction blindly writes `SOLD` over Buyer B's ticket!
+
+## 12. Incremental Architectural Evolution
+
+We solve these bottlenecks systematically across two architectural evolutions.
+
+### Evolution Stage 2: Edge Admission Control (Virtual Waiting Room) + CDN/Redis Read Offload
+
+First, protect the transactional core from the 99% flash-sale excess traffic:
+- Place **CDN + Edge WAF/Bot Protection** in front of static venue maps (`150 KB` SVG geometry served 100% from edge PoPs).
+- Put a **Virtual Waiting Room Service** backed by Redis Sorted Sets (`ZADD`) + token-bucket admission gates at the front door. Two million users poll lightweight CDN/edge queue-status endpoints; only `5,000` admitted shoppers/sec receive signed `admission_token` JWTs allowing access to `/holds`.
+- Cache live section availability in **Redis** (`TTL = 2s` or event-invalidated bitset/hash) so `98%` of seat-map refreshes never touch PostgreSQL.
+
+<ArchitectureDiagram
+  title="Stage 2: Virtual Waiting Room & Cached Availability Offload"
+  caption="Edge bot protection, CDN static venue maps, and a Redis-backed Virtual Waiting Room shed 99% of excess flash-sale traffic before transactional seat-hold endpoints are even reachable."
+>
+
+```mermaid
+flowchart LR
+  Buyers["2M Concurrent Buyers"] --> EdgeWAF["CDN & Bot Protection"]
+  EdgeWAF -->|"Static SVG Maps (99% Hit)"| CDN["CDN Origin / S3"]
+  EdgeWAF -->|"Queue Join & Poll"| VWR["Virtual Waiting Room (Redis ZSET + Token Gate)"]
+  VWR -->|"Issues Signed Admission JWT (5k/s Rate)"| BookingAPI["Booking API (Verifies X-Admission-Token)"]
+  BookingAPI -->|"Fast Seat Availability Read"| Redis["Redis Seat Cache"]
+  BookingAPI -->|"Bounded Hold & Booking Writes"| DB["PostgreSQL Primary"]
+```
+
+</ArchitectureDiagram>
+
+### Evolution Stage 3: Event-Sharded Fenced Holds, Externalized Payment Saga & Expiration Pipeline
+
+Stage 2 removes the thundering herd, but still leaves multi-seat deadlocks, in-transaction PSP calls, and TTL race conditions. Stage 3 makes correctness bulletproof:
+- **Event-Sharded PostgreSQL:** Shard transactional inventory by `event_id` so a massive Taylor Swift stadium drop (`evt_101`) never steals CPU or WAL IOPS from 1,000 other events running concurrently.
+- **Canonical Lock Ordering + Fencing Tokens:** Sort requested `seat_ids[]` lexicographically before locking; acquire holds in a **`5 ms` short DB transaction** that stamps `(current_hold_id, hold_expires_at, fencing_token++)`. Release DB connection completely before calling the Payment Gateway.
+- **Fenced Two-Step Payment Saga + Auto-Refund:** Call Stripe/Adyen *outside* DB locks. On PSP success, open a second `5 ms` DB transaction checking **`status = 'HELD' AND current_hold_id = $holdId AND fencing_token = $token AND hold_expires_at > NOW()`**. If `0` rows match (because the hold expired 10 ms earlier), **automatically enqueue a compensating refund** rather than overwriting another buyer's seat!
+- **Dual Expiration Reclamation:** Both **lazy reclamation** (any `createSeatHold` treats `status = 'HELD' AND hold_expires_at <= NOW()` as reclaimable immediately!) and a **Delayed Expiration Queue / Reaper** (`Kafka` / Redis delay wheel) emit cache invalidations when holds expire.
+
+## 13. Caching Strategy
+
+- **Static Venue Seat Coordinates & SVG Geometry:** Cached on **CDN** with `Cache-Control: public, max-age=86400, immutable` (content-addressed URL per venue layout version).
+- **Live Seat Availability Snapshot (`Redis Hash / Bitset`):** Key `avail:<event_id>:<section_id>` stores compact seat states plus monotonic `snapshot_version`. Updated asynchronously via **Transactional Outbox -> Cache Invalidator** within `50–150 ms` of any hold, release, or sale, plus a short `5s` safety TTL fallback.
+- **Read-Repair Tolerance:** Even if the Redis cache lags by `100 ms` and displays a newly held seat as `AVAILABLE`, clicking it simply triggers a clean `409 Conflict` from the authoritative PostgreSQL conditional update—never a double booking!
+- **Sold-Out Event Short-Circuit Flag:** Once `remaining_seats == 0`, set a sticky flag `soldout:<event_id>` in Redis/Edge middleware so browsing users immediately see "Waitlist / Sold Out" without hitting DB shards.
+
+## 14. Asynchronous Processing & Queues
+
+- **Virtual Waiting Room Queue (`Redis ZSET + Stream`):** Assigns deterministic queue sequence numbers (with optional initial lottery shuffle for users arriving before `10:00:00 AM` so millisecond clock races don't reward scripts!), draining steadily according to downstream DB latency feedback (closed-loop backpressure).
+- **Delayed Hold Expiration Wheel (`Kafka / Delayed Job Queue`):** When a 10-minute hold is created, schedule a delayed expiration check for `T + 601s`. If the hold is still `ACTIVE`, mark it `EXPIRED`, revert seats whose `current_hold_id` matches, and trigger Redis seat-map refresh.
+- **Transactional Outbox -> Kafka (`booking.events`):** Reliable async fan-out for:
+  1. **Seat Map Cache Updater** (pushes deltas to Redis + optional WebSocket/SSE live-map subscribers).
+  2. **Ticket & QR Fulfillment Worker** (generates signed PDF/PKPass digital tickets and sends confirmation emails).
+  3. **Compensating Refund Worker** (executes idempotent PSP refunds whenever a late payment arrives after hold expiry).
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Sharding Key (`event_id`):** Every query in the critical checkout path (`GET availability`, `POST holds`, `POST bookings`, expiration reaper) is strictly scoped to **one `event_id`**. Hash-sharding PostgreSQL clusters across `N` logical shards by `event_id` eliminates cross-shard distributed transactions (`2PC`) completely.
+- **Mega-Event Isolation (Dedicated Shard Pinning):** A stadium tour dropping `80,000` seats can be pre-pinned via a Shard Routing Table to a dedicated high-IOPS primary + read replicas prior to `T = 0`, preventing noisy-neighbor impact on smaller venues.
+- **Replication:** Multi-AZ synchronous or semi-synchronous replication (`1 Primary + 2 Replicas` across 3 Availability Zones, `RPO = 0` for committed `SOLD` bookings). Never serve transactional hold verification from async read replicas—only read replicas (or Redis) serve exploratory seat-map browsing.
+
+## 16. Consistency Model
+
+- **Seat Ownership (`AVAILABLE -> HELD -> SOLD`):** **Strict Linearizable / Serialized Consistency** per `(event_id, seat_id)` inside the event's PostgreSQL primary shard. Guaranteed via row-level `FOR UPDATE` locks in canonical sorted `seat_id` order plus `fencing_token` CAS guards.
+- **Seat-Map Browsing Display:** **Eventual Consistency** (`~100 ms` propagation via Outbox -> Redis). Users understand that "someone just grabbed that seat a fraction of a second ago" as long as checkout never confirms two buyers.
+- **Payment & Booking Ledger:** **Idempotent Exactly-Once State Transition** driven by `Idempotency-Key` unique constraints and compensating refunds on fence mismatch.
+
+<Warning title="Never Rely on Redis TTL Alone for Seat Hold Correctness">
+Using Redis `SET key hold_id EX 600 NX` without a database fencing token introduces a classic distributed locking bug (the Kleppmann fencing failure): if Process A pauses (GC stop-the-world or slow network) right after checking Redis, Redis expires the lock at `t = 600s` and grants the seat to Process B—then Process A wakes up and charges the user or writes to the database! Always pass a monotonic **`fencing_token`** into the final authoritative database `UPDATE ... WHERE fencing_token = $expected AND hold_expires_at > NOW()`.
+</Warning>
+
+## 17. Failure Handling and Recovery
+
+- **Client Crash / Browser Closed Mid-Checkout:** No action required—seats hold until `hold_expires_at` (`10 min`), after which both lazy reclamation (on the next user's hold attempt) and the delayed expiration reaper restore `AVAILABLE` automatically.
+- **Payment Succeeds at PSP, Server Crashes Before Calling `confirmBooking`:**
+  - Every payment intent embeds `(booking_id, hold_id, fencing_token)` in PSP metadata.
+  - External PSP **Webhook Handler** (`payment_intent.succeeded`) replays `confirmBooking` idempotently. If the hold is still valid, tickets issue automatically; if the hold already expired (`> 10 min`), the webhook handler detects `0 rows updated` and immediately triggers an automated refund + sends the customer a clear notification.
+- **Redis Cache Node Failure:**
+  - Availability reads fall back cleanly (with single-flight request coalescing per `(event_id, section_id)`) to a PostgreSQL read replica while Redis rebuilds.
+  - If the Waiting Room Redis shard fails over, signed `admission_token` JWTs already issued remain cryptographically verifiable statelessly at the Booking API!
+- **Database Primary Failover:** Multi-AZ synchronous standby promotes in `15–30 seconds`. Waiting Room admission automatically throttles (`pause admission` signal when DB error rate spikes) so pending browsers stay calmly queued rather than flooding retries into the failover transition.
+
+## 18. Security Considerations
+
+- **Stateless Cryptographic Admission Tokens:** `X-Admission-Token` is an EdDSA/HMAC-signed JWT containing `(sub: user_id, event_id, jti, exp: +15min)` and tied to session fingerprint/IP hash, preventing attackers from bypassing the Virtual Waiting Room by calling `POST /holds` directly.
+- **Anti-Bot & Anti-Scalper Controls:** Edge Turnstile/proof-of-work challenges before entering the Waiting Room, per-account/per-card ticket limits (`max_seats_per_order = 6` checked across all confirmed bookings for that `event_id`), and dynamic rotating QR barcodes (`TOTP` refreshed every 30s in mobile app) to defeat static screenshot reselling.
+- **PCI-DSS Scope Isolation:** Credit card PAN/CVV payloads go directly from browser SDK to a tokenized PCI Vault / PSP iframe (`pm_tok_...`); booking databases store only opaque payment tokens.
+
+## 19. Observability
+
+- **Key Metrics & Alerts:**
+  - `waiting_room_queue_depth` and `admission_rate_per_sec` (monitored live by SREs during major drops).
+  - `seat_hold_attempt_total` split by outcome (`201_CREATED`, `409_CONFLICT`, `429_RATE_LIMITED`).
+  - `fenced_confirm_expired_refund_total` (tracks late-payment-after-expiry edge cases; alert if spiking, indicating PSP latency degradation or too-tight UI timer!).
+  - `seat_map_cache_hit_ratio` (target `> 98%` during on-sale).
+  - `double_booking_audit_invariant` (continuous background SQL verifier checking `COUNT(*) > 1` confirmed tickets per `(event_id, seat_id)` — must strictly be `0`).
+- **Distributed Tracing:** Correlate `queue_ticket_id -> hold_id -> payment_intent_id -> booking_id` across API, DB, PSP, and Outbox workers.
+
+## 20. Trade-Offs and Alternatives
+
+<TradeOffTable
+  title="Architectural Trade-Offs in High-Concurrency Ticket Booking"
+  caption="Comparing inventory isolation, locking mechanisms, and flash-sale admission strategies."
+>
+
+| Design Choice | Selected Solution | Alternative | Engineering Trade-Off |
+| :--- | :--- | :--- | :--- |
+| **Concurrency Control** | **Sorted Pessimistic Row Locks + Fencing Token** in Event-Sharded Postgres | **Pure Optimistic Concurrency (OCC)** without row locks | Under 500x flash-sale contention on front-row seats, pure OCC fails 99% of retries cleanly only after wasted compute; short `5 ms` sorted `FOR UPDATE` locks serialize contention cleanly without deadlocks. |
+| **Flash-Sale Load Shedding** | **Virtual Waiting Room (FIFO/Lottery Gate)** | **Auto-scaling API & DB + Return `503` Errors** | Waiting rooms add UX wait time but keep the checkout database stable at `5k` TPS and preserve perceived fairness over blind refresh spam. |
+| **Payment Boundary** | **Two-Step Saga (Hold TX -> External PSP -> Fenced Confirm TX)** | **Single DB Transaction Wrapping PSP HTTP Call** | Keeping external HTTP calls outside DB transactions prevents connection pool collapse, at the cost of handling rare late-payment refunds when holds expire mid-flight. |
+| **Inventory Storage** | **Relational Rows (`(event_id, seat_id)`) Sharded by Event** | **Redis-Only Inventory** | PostgreSQL guarantees ACID durability across crashes and clean multi-seat atomic commits; Redis remains a disposable acceleration cache. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+The complete production topology pairs edge admission control and cached availability reads with an event-sharded fenced transactional core and asynchronous fulfillment/reconciliation pipelines.
+
+<ArchitectureDiagram
+  title="Stage 3: Final Production Ticket Booking Architecture"
+  caption="CDN and Virtual Waiting Room absorb flash-sale spikes; Redis caches live availability deltas; Event-Sharded PostgreSQL enforces deadlock-free fenced seat holds; externalized PSP sagas and Outbox/Kafka workers handle confirmations, refunds, and QR ticket delivery."
+>
+
+```mermaid
+flowchart TB
+  Clients["2M Flash-Sale Buyers & Browsers"] --> Edge["CDN + Bot WAF"]
+  Edge -->|"Static Venue Geometry"| S3["Object Storage (Venue SVGs)"]
+  Edge -->|"Queue Join & Status"| VWR["Virtual Waiting Room Service"]
+  VWR -->|"ZSET + Admission Counter"| RedisVWR["Redis (Queue & Rate Gate)"]
+  VWR -->|"Signed X-Admission-Token"| Edge
+
+  Edge -->|"Admitted Requests (5k/s)"| APIGW["API Gateway (JWT & Admission Verification)"]
+  APIGW --> ReadSvc["Availability Read Service"]
+  ReadSvc -->|"Cached Section Bitsets (98%+ Hit)"| RedisAvail["Redis Availability Cache"]
+
+  APIGW --> HoldSvc["Booking & Seat Hold Service"]
+  HoldSvc -->|"1. Short Sorted Lock + Fencing Token (5ms)"| EventDB["Event-Sharded PostgreSQL (Seats, Holds, Bookings, Outbox)"]
+  HoldSvc -->|"2. Async / External Charge (No DB Locks)"| PSP["External Payment Gateway (Stripe/Adyen)"]
+  HoldSvc -->|"3. Fenced Confirm or Auto-Refund"| EventDB
+
+  EventDB -->|"Outbox CDC"| Kafka["Kafka Event Bus"]
+  Kafka --> CacheSync["Cache Invalidator (Updates RedisAvail)"]
+  Kafka --> DelayReaper["Hold Expiry Reaper (10m TTL Wheel)"]
+  DelayReaper -->|"Release Expired Holds"| EventDB
+  Kafka --> TicketSvc["QR Ticket Fulfillment & Refund Workers"]
+```
+
+</ArchitectureDiagram>
+
+### Component Walkthrough & Failure Behavior
+
+- **CDN + Virtual Waiting Room:** Absorbs `500k+` flash-sale requests/sec at the edge, issuing `admission_token`s strictly at the pace `EventDB` confirms healthy latency (`closed-loop backpressure`).
+- **Availability Read Service + Redis:** Serves live seat availability from section-level cached bitsets; outbox-driven updates push changes within `100 ms`.
+- **Booking & Seat Hold Service + EventDB:** Executes sorted multi-seat locking in a `5 ms` transaction, issues a monotonic `fencing_token`, runs PSP authorization *outside* locks, and confirms only if `(current_hold_id, fencing_token, hold_expires_at > NOW())` still match.
+- **Scaling & Failure Behavior:** Adding new stadium capacity simply provisions additional `event_id` shards. If `TicketSvc` or `CacheSync` lags, confirmed bookings remain safely durable in `EventDB` and `outbox_events` drains reliably once workers recover.
+
+### TypeScript / Pseudocode: Deadlock-Free Atomic Seat Hold & Fenced Confirmation
+
+```ts
+interface HoldResult {
+  status: "HELD" | "SEATS_UNAVAILABLE";
+  holdId?: string;
+  fencingToken?: number;
+  expiresAt?: string;
+}
+
+export class TicketBookingEngine {
+  constructor(
+    private readonly db: { transaction<T>(fn: (tx: DbTx) => Promise<T>): Promise<T> },
+    private readonly psp: {
+      charge(token: string, amountCents: number, idempotencyKey: string): Promise<{ ok: boolean; paymentIntentId: string }>;
+      refund(paymentIntentId: string, idempotencyKey: string): Promise<void>;
+    },
+  ) {}
+
+  async createSeatHold(
+    eventId: string,
+    userId: string,
+    rawSeatIds: string[],
+    idempotencyKey: string,
+  ): Promise<HoldResult> {
+    // 1. Canonical lexicographical sort eliminates AB/BA multi-seat deadlocks!
+    const seatIds = [...new Set(rawSeatIds)].sort();
+    if (seatIds.length === 0 || seatIds.length > 6) {
+      throw new Error("INVALID_SEAT_COUNT");
+    }
+
+    return this.db.transaction(async (tx) => {
+      // 2. Lock target seat rows in deterministic order
+      const seats = await tx.queryAll<{
+        seat_id: string;
+        price_cents: number;
+        status: string;
+        hold_expires_at: Date | null;
+      }>(
+        `SELECT seat_id, price_cents, status, hold_expires_at
+           FROM event_seats
+          WHERE event_id = $1 AND seat_id = ANY($2)
+          ORDER BY seat_id ASC
+          FOR UPDATE`,
+        [eventId, seatIds],
+      );
+
+      if (seats.length !== seatIds.length) {
+        return { status: "SEATS_UNAVAILABLE" };
+      }
+
+      const now = new Date();
+      // 3. Lazy expiration check: expired HELD seats are immediately reclaimable
+      const allAvailable = seats.every(
+        (s) => s.status === "AVAILABLE" || (s.status === "HELD" && s.hold_expires_at !== null && s.hold_expires_at <= now),
+      );
+      if (!allAvailable) {
+        return { status: "SEATS_UNAVAILABLE" };
+      }
+
+      const holdId = crypto.randomUUID();
+      const expiresAt = new Date(now.getTime() + 10 * 60 * 1000);
+
+      // 4. Advance fencing_token atomically across selected seats
+      const updated = await tx.queryAll<{ fencing_token: number }>(
+        `UPDATE event_seats
+            SET status = 'HELD',
+                current_hold_id = $1,
+                hold_expires_at = $2,
+                fencing_token = fencing_token + 1,
+                updated_at = NOW()
+          WHERE event_id = $3 AND seat_id = ANY($4)
+          RETURNING fencing_token`,
+        [holdId, expiresAt, eventId, seatIds],
+      );
+
+      // Use deterministic per-hold fencing token (e.g., max/hash or sequence)
+      const fencingToken = Math.max(...updated.map((r) => Number(r.fencing_token)));
+
+      await tx.execute(
+        `INSERT INTO seat_holds (hold_id, event_id, user_id, seat_ids, fencing_token, status, idempotency_key, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7)`,
+        [holdId, eventId, userId, seatIds, fencingToken, idempotencyKey, expiresAt],
+      );
+
+      await tx.execute(
+        `INSERT INTO outbox_events (event_id, aggregate_id, topic, payload)
+         VALUES (gen_random_uuid(), $1, 'booking.events', $2::jsonb)`,
+        [eventId, JSON.stringify({ type: "SEATS_HELD", eventId, seatIds, holdId })],
+      );
+
+      return { status: "HELD", holdId, fencingToken, expiresAt: expiresAt.toISOString() };
+    });
+  }
+
+  async confirmBookingWithFencing(
+    eventId: string,
+    holdId: string,
+    userId: string,
+    expectedToken: number,
+    paymentMethodToken: string,
+    idempotencyKey: string,
+  ): Promise<{ confirmed: boolean; reason?: string }> {
+    // Step A: Short read to fetch hold price & seatIds (NO locks held during PSP call!)
+    const hold = await this.db.transaction((tx) =>
+      tx.queryOne<{ seat_ids: string[]; total_cents: number; status: string; expires_at: Date }>(
+        `SELECT h.seat_ids, h.status, h.expires_at,
+                (SELECT SUM(s.price_cents) FROM event_seats s WHERE s.event_id = h.event_id AND s.seat_id = ANY(h.seat_ids)) AS total_cents
+           FROM seat_holds h
+          WHERE h.hold_id = $1 AND h.event_id = $2 AND h.user_id = $3 AND h.fencing_token = $4`,
+        [holdId, eventId, userId, expectedToken],
+      ),
+    );
+
+    if (!hold || hold.status !== "ACTIVE" || hold.expires_at <= new Date()) {
+      return { confirmed: false, reason: "HOLD_EXPIRED_OR_INVALID" };
+    }
+
+    // Step B: Call external Payment Gateway OUTSIDE DB transactions
+    const charge = await this.psp.charge(paymentMethodToken, hold.total_cents, `charge:${holdId}`);
+    if (!charge.ok) {
+      return { confirmed: false, reason: "PAYMENT_DECLINED" };
+    }
+
+    // Step C: Fenced final commit verifying hold STILL owns seats & did not expire mid-flight
+    const committed = await this.db.transaction(async (tx) => {
+      const soldRows = await tx.execute(
+        `UPDATE event_seats
+            SET status = 'SOLD',
+                hold_expires_at = NULL,
+                updated_at = NOW()
+          WHERE event_id = $1
+            AND seat_id = ANY($2)
+            AND status = 'HELD'
+            AND current_hold_id = $3
+            AND hold_expires_at > NOW()`,
+        [eventId, hold.seat_ids, holdId],
+      );
+
+      if (soldRows.rowCount !== hold.seat_ids.length) {
+        // Hold expired during PSP latency! Roll back and issue automatic refund!
+        throw new Error("FENCE_MISMATCH_ROLLBACK");
+      }
+
+      await tx.execute(`UPDATE seat_holds SET status = 'CONFIRMED' WHERE hold_id = $1`, [holdId]);
+      await tx.execute(
+        `INSERT INTO bookings (booking_id, event_id, hold_id, user_id, payment_intent_id, total_cents, status, idempotency_key)
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, 'CONFIRMED', $6)`,
+        [eventId, holdId, userId, charge.paymentIntentId, hold.total_cents, idempotencyKey],
+      );
+      return true;
+    }).catch(async () => {
+      await this.psp.refund(charge.paymentIntentId, `auto-refund:${holdId}`);
+      return false;
+    });
+
+    return committed ? { confirmed: true } : { confirmed: false, reason: "HOLD_EXPIRED_DURING_PAYMENT_REFUNDED" };
+  }
+}
+
+interface DbTx {
+  execute(sql: string, params: unknown[]): Promise<{ rowCount: number }>;
+  queryOne<T>(sql: string, params: unknown[]): Promise<T | null>;
+  queryAll<T>(sql: string, params: unknown[]): Promise<T[]>;
+}
+```
+
+*Limitations & Design Rationale:* Notice that in multi-seat holds, storing `seat_holds.fencing_token` and validating `current_hold_id = $3 AND hold_expires_at > NOW()` (plus storing per-seat `fencing_token` or a single hold-level token derived monotonically from an event sequence) guarantees that **no expired hold can ever overwrite a seat re-acquired by a later buyer**. Also notice `ORDER BY seat_id ASC FOR UPDATE` completely eliminates multi-seat lock-order deadlocks.
+
+## 22. Requirement Verification
+
+| Requirement | Verified Design Mechanism |
+| :--- | :--- |
+| **Absorb 500k+ flash-sale QPS** | CDN static maps + Bot WAF + Virtual Waiting Room (`Redis ZSET` + signed `X-Admission-Token`) throttling checkout entry to `5k/s`. |
+| **Zero double-sold seats** | Event-sharded PostgreSQL `FOR UPDATE` row locks + `current_hold_id` / `fencing_token` / `hold_expires_at > NOW()` validation on commit + compensating refund on late arrival. |
+| **10-minute hold expiration** | Lazy reclamation inside `createSeatHold` plus delayed Kafka/time-wheel expiration reaper. |
+| **Sub-100ms seat-map freshness** | CDN static SVG geometry + Redis section availability cache updated via Transactional Outbox CDC. |
+| **No multi-seat deadlocks** | Canonical lexicographical sorting of `seat_ids[]` prior to row-lock acquisition. |
+
+## 23. Interview Follow-Up Questions
+
+1. **How would you adapt this design for General Admission (unseated) concerts selling 40,000 standing tickets simultaneously?**
+   - *Reasoning:* General admission has **inventory fungibility** (any ticket equals any other ticket). Putting 1 row `UPDATE events SET remaining = remaining - qty` creates a severe **single-row lock bottleneck** (`~100–300` TPS ceiling!). Instead, split the 40,000 GA inventory across **32 or 64 bucket rows** (`(event_id, bucket_0..63)`, each holding `~625–1,250` tickets). Incoming holds pick a random bucket `(hash(user_id) % 64)` and probe adjacent buckets if empty—scaling write throughput `32–64×` while preserving exact `0`-oversell ACID guarantees!
+2. **What happens if a buyer opens two browser tabs and tries to hold seats `[A1, A2]` in both tabs?**
+   - *Reasoning:* `Idempotency-Key` is unique per checkout submission attempt, and `max_active_holds_per_user` (or `max_seats_per_event = 6` checked inside the transaction) caps hoarding. Even across tabs, the second tab gets `409 Conflict` if requesting the same seats, or hits the per-user cap.
+3. **Why use a Waiting Room lottery at `T = 0` instead of strict first-come-first-served millisecond timestamps?**
+   - *Reasoning:* Strict millisecond FCFS rewards automated bots running NTP-synchronized fiber servers in the same AWS region over genuine fans clicking at `10:00:00.250`. Placing everyone arriving in the pre-sale lobby `[9:50–10:00]` into a random cryptographic shuffle at `10:00:00` eliminates latency-arbitrage advantages while keeping pure FIFO for arrivals after `10:00:00`.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Why must external payment gateway calls (Stripe/Adyen) NEVER execute inside a PostgreSQL database transaction holding `FOR UPDATE` locks on `event_seats`?"
+  options={[
+    "PostgreSQL automatically rolls back any transaction lasting longer than 100 ms",
+    "Holding row locks for 500–2,000 ms during network calls collapses throughput on hot rows and exhausts DB connection pools across the entire application",
+    "Payment gateways reject HTTP calls initiated during an active SQL session",
+    "External HTTP calls convert PostgreSQL MVCC into dirty-read mode",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Holding DB locks and connections over external network RTT collapses throughput and pools.</strong></p>
+    <p>By Little's Law, if each checkout holds a DB connection and seat row lock for <code>1,000 ms</code> waiting on Visa/Acquirer, a pool of <code>100</code> connections caps at <code>100 TPS</code> globally—and any PSP slowdown causes immediate cascading pool exhaustion across every service sharing that database.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Suppose User A gets a 10-minute seat hold on Seat J12 (`hold_id = H1`, expires at `10:10:00`). User A clicks 'Pay' at `10:09:58`, the payment network stalls for 6 seconds, and at `10:10:01` User B grabs Seat J12 (`hold_id = H2`). At `10:10:04`, Stripe returns `200 OK (Captured)` for User A. Trace step by step how the system guarantees User A and User B do not both get Seat J12."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Follow the state transitions across User A and User B:</p>
+    <ol>
+      <li>At <code>10:10:01</code>, User B calls <code>createSeatHold('J12')</code>. Lazy expiration detects <code>hold_expires_at (10:10:00) &lt;= NOW()</code>, cleanly transfers <code>J12</code> to <code>current_hold_id = H2</code> with <code>hold_expires_at = 10:20:01</code> and incremented <code>fencing_token</code>.</li>
+      <li>At <code>10:10:04</code>, User A's Step C commit runs: <code>UPDATE event_seats SET status = 'SOLD' WHERE event_id = $1 AND seat_id = 'J12' AND status = 'HELD' AND current_hold_id = 'H1' AND hold_expires_at &gt; NOW()</code>.</li>
+      <li>Because <code>current_hold_id</code> is now <code>H2</code> (and <code>H1</code>'s expiry passed), <code>rowCount === 0</code>. The transaction throws <code>FENCE_MISMATCH_ROLLBACK</code>, rolls back cleanly without touching User B's hold, and immediately calls <code>psp.refund(paymentIntentId)</code> idempotently so User A receives an instant refund and explanation.</li>
+    </ol>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="design"
+  difficulty="advanced"
+  prompt="A regional cinema chain asks you to reduce peak flash-sale Redis bandwidth by 80% for an 80,000-seat stadium venue. Currently, every admitted user fetches a 120 KB JSON array of all 80,000 seats every 2 seconds. Propose two concrete optimizations and quantify the new bandwidth for 20,000 concurrent shoppers."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Original bandwidth:</strong> <code>20,000 users ÷ 2s = 10,000 QPS × 120 KB = 1.2 GB/s (9.6 Gbps)</code>.</p>
+    <p><strong>Optimization 1 — Split Static Geometry From Dynamic State + Section Scoping:</strong> Put the <code>120 KB</code> seat coordinates/labels onto CDN as immutable venue geometry. Serve live availability per <strong>selected section</strong> (e.g., 1,000 seats in Section 104 = <code>~2 KB</code> gzipped JSON or a <code>250-byte</code> 2-bit bitmask!), dropping dynamic payload by <code>~60×</code>.</p>
+    <p><strong>Optimization 2 — Versioned Delta Polling / SSE Push:</strong> Pass <code>?since_version=84129</code> (or ETag) so unchanged sections return <code>304 Not Modified</code> (<code>~200 bytes</code> headers), or push only changed seat IDs over Server-Sent Events (SSE).</p>
+    <p><strong>New bandwidth:</strong> At <code>2 KB</code> per section refresh (`10,000 QPS`), origin egress drops to <code>20 MB/s ≈ 160 Mbps</code> (a <strong>98.3% bandwidth reduction</strong> from <code>9.6 Gbps</code>!).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- **Virtual Waiting Rooms + CDN static maps** solve flash-sale thundering herds by shedding 99% of excess traffic before it reaches transactional databases.
+- **Shard transactional seat inventory by `event_id`** so hot drops isolate cleanly without affecting unrelated events.
+- Eliminate multi-seat deadlocks completely by **sorting `seat_ids` canonically** before acquiring `FOR UPDATE` row locks.
+- **Never hold database locks across external payment calls:** use a short hold TX, charge outside locks, and commit using **`fencing_token` + `hold_expires_at > NOW()`** with automatic compensating refunds if a hold expires mid-payment.
+- Pair **lazy TTL reclamation** with a **delayed expiration queue** so seats return cleanly to `AVAILABLE` without stale lock leaks.
+</KeyTakeaways>

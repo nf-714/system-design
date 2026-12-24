@@ -1,0 +1,353 @@
+---
+title: "Data Modeling"
+description: "Design conceptual, logical, and physical data models from first principles using normalization, keys, cardinality, and access-pattern engineering."
+module: "03-databases"
+order: 1
+difficulty: "beginner"
+readingTime: 18
+prerequisites: ["what-is-system-design", "functional-and-non-functional-requirements"]
+tags: ["data-modeling", "normalization", "schema-design", "keys", "cardinality"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Translate ambiguous product requirements through the three modeling stages: **conceptual**, **logical**, and **physical** data models.
+- Model **one-to-one (1:1)**, **one-to-many (1:N)**, and **many-to-many (M:N)** relationships accurately using foreign keys, junction tables, or embedded structures.
+- Apply **First, Second, and Third Normal Form (1NF–3NF)** to eliminate update, insertion, and deletion anomalies—and recognize when access patterns intentionally drive alternative shapes.
+- Choose primary keys (`BIGINT`, `UUIDv4`, `UUIDv7` / ULID, natural keys) with full awareness of storage footprint, index locality, and horizontal sharding impact.
+
+## Introduction
+
+**Data modeling** is the craft of deciding how real-world business entities, relationships, and constraints are represented on disk and queried in memory. Before you pick PostgreSQL over DynamoDB, tune an index, or add a Redis cache, your data model quietly determines 80% of your future query latency, storage growth, and migration pain.
+
+Code refactors are cheap because stateless application classes can be rewritten over a sprint. Schema refactors on a 4-terabyte production table serving 15,000 queries per second (QPS) require multi-phase dual writes, backfill jobs, and zero-downtime constraint swaps. Getting entity boundaries, cardinality, and key choices right early is one of the highest-leverage skills in system design.
+
+## The Problem Before the Solution
+
+Imagine designing the backend database for an online marketplace. A rushed prototype jams everything into one wide `orders` table:
+
+- `order_id`, `customer_name`, `customer_email`, `shipping_address`, `items_csv` (`"sku-12:2:1999,sku-98:1:4500"`), `seller_names_csv`.
+
+Within three months, three severe failures emerge:
+
+1. **Update anomaly:** When a customer changes their email or a seller rebrands, you must scan millions of historical `orders` rows—or accept conflicting emails for the same user across rows.
+2. **Query failure:** Product managers ask, "Which top 10 SKUs sold best in Berlin this week?" Because items live inside a comma-separated string (`items_csv`), the database cannot index `sku_id` and must perform a full table scan plus string parsing on every row.
+3. **Deletion and insertion coupling:** You cannot register a new customer or seller without creating a dummy order row, and deleting a canceled order risks erasing the only record of a customer's account.
+
+Proper **data modeling** separates independent entities, encodes cardinality explicitly, and prevents corrupted state at the storage boundary rather than trusting every API caller to stay bug-free.
+
+## First-Principles Explanation
+
+Data modeling progresses through three disciplined levels of abstraction:
+
+1. **Conceptual Model:** Identifies the core business nouns and relationships independent of any database technology (for example, *User* places *Order*, *Order* contains *OrderItem*, *Product* belongs to *Category*).
+2. **Logical Model:** Defines attributes, data types, primary keys, foreign keys, and cardinalities (`1:1`, `1:N`, `M:N`). At this stage, you enforce normalization rules or intentionally shape aggregates around access patterns.
+3. **Physical Model:** Binds the logical model to a concrete engine—choosing exact byte widths (`INT` vs. `BIGINT`), `NOT NULL` and `CHECK` constraints, partitioning keys, index definitions, and storage layout (`heap + B+Tree` vs. `document` vs. `wide-column`).
+
+### Normalization (1NF, 2NF, 3NF)
+
+Relational normalization removes redundant storage and update anomalies by ensuring every fact lives in **one authoritative place**:
+
+- **First Normal Form (1NF):** Every column holds atomic values (no comma-separated item lists) and every row is uniquely identifiable by a primary key. Repeating groups are extracted into child rows.
+- **Second Normal Form (2NF):** In 1NF, and every non-key attribute depends on the **entire** composite primary key, not just half of it. For example, in `order_items(order_id, sku_id, quantity, product_title)`, `product_title` depends only on `sku_id`, violating 2NF and belonging on `products`.
+- **Third Normal Form (3NF):** In 2NF, and no non-key attribute depends transitively on another non-key attribute ("every non-key column depends on the key, the whole key, and nothing but the key"). Storing `zip_code` and `city_name` together inside `users` introduces a transitive dependency (`user_id -> zip_code -> city_name`) that causes drift when postal metadata updates.
+
+<Callout type="info" title="Snapshots Are Not Normalization Violations">
+Notice a subtle domain rule: copying `unit_price_cents` from `products` into `order_items` at checkout time is **not** redundant data—it is an immutable **point-in-time historical fact**. If the catalog price rises next month, past receipts must still show what the buyer actually paid.
+</Callout>
+
+### Surrogate Keys vs. Natural Keys vs. Time-Ordered IDs
+
+How you identify each row shapes both storage overhead and index B+Tree health:
+
+- **Natural keys** (e.g., `email`, `ssn`, `sku_code`): Meaningful to humans, but dangerous as primary keys because emails change, PII leaks into foreign keys and URLs, and long strings bloat every secondary index.
+- **Sequential integers** (`BIGINT` `8 bytes` / `Snowflake ID`): Compact, strictly monotonic inserts hit the rightmost leaf page of a B+Tree, giving high page fill factor and strong buffer-pool locality. Downside: single auto-increment counters coordinate centrally unless partitioned (e.g., 64-bit Snowflake IDs combining timestamp + shard ID + sequence).
+- **Random `UUIDv4`** (`16 bytes`): Generated independently by clients with zero coordination, ideal for preventing ID enumeration. However, at large scale, uniform randomness forces inserts across random B+Tree leaf pages, causing frequent page splits, write amplification, and cold buffer-pool cache misses.
+- **Time-ordered `UUIDv7` / `ULID`** (`16 bytes`): Preserves decentralized generation while putting a 48-bit millisecond timestamp in the most significant bits, restoring sequential append locality inside B+Tree indexes.
+
+## Practical Worked Examples
+
+Suppose we are modeling a **multi-tenant B2B SaaS issue tracker** supporting **50,000 organizations**, **5 million users**, and **500 million issues**, each issue carrying multiple labels (`M:N`) and comments (`1:N`). Let's quantify row footprints and key choice impacts.
+
+<Calculation title="Primary Key Width & Index Overhead for 500M Rows" summary="BIGINT saves ~28 GB across 3 indexes vs UUID">
+Assume 500,000,000 issue rows and 3 secondary indexes on `issues` (for example, `(org_id, status)`, `(assignee_id, updated_at)`, `(created_at)`).
+In clustered/B+Tree engines like InnoDB (or heap-pointer overhead comparison with FK references):
+Every secondary index entry stores the secondary key plus the primary key pointer (in InnoDB) or FK references in child tables (`comments.issue_id`, `issue_labels.issue_id` = ~2 billion child rows).
+
+1. Primary key size comparison:
+   - `BIGINT` (8 bytes) vs. `UUID` binary (16 bytes) = 8 bytes saved per reference
+   - Text `UUID` stored as `VARCHAR(36)` = 36 bytes -> 28 bytes wasted per reference!
+
+2. Storage savings across 500M `issues` + 3 secondary indexes + 2B child FK columns (total ~4B key copies):
+   - Binary `UUID` (16 B) vs `BIGINT` (8 B): 4,000,000,000 × 8 bytes = 32,000,000,000 bytes ≈ 29.8 GiB
+   - `VARCHAR(36)` UUID vs `BIGINT`: 4,000,000,000 × 28 bytes = 112,000,000,000 bytes ≈ 104.3 GiB
+
+3. Average `issues` row payload size estimate:
+   - `id` (8 B) + `org_id` (8 B) + `reporter_id` (8 B) + `assignee_id` (8 B) + `status` (2 B) + `priority` (1 B) + timestamps (16 B) + `title` (~80 B) + tuple header (~24 B) ≈ 155 bytes/row
+   - Base table raw size = 500,000,000 × 155 B ≈ 77.5 GB (plus ~20–30% page overhead ≈ 95–100 GB)
+</Calculation>
+
+Look at what that math proves: storing UUIDs as unparsed 36-character strings adds over **100 GiB** of pure bloat to indexes and child foreign keys, pushing working sets out of RAM and degrading buffer-pool hit rates. If external clients need unguessable IDs, store a compact 64-bit integer (`BIGINT` or Snowflake ID) internally for joins/FKs and optionally expose an encoded public ID or binary `UUIDv7` (`16 bytes`) at the edge.
+
+## Step-by-Step Walkthrough
+
+Watch how an engineer walks through data modeling cleanly in an architecture review:
+
+1. **Extract nouns and cardinalities from product flows:** List core entities (`Organization`, `User`, `Project`, `Issue`, `Label`, `Comment`) and annotate relationships (`Organization 1:N Project`, `Project 1:N Issue`, `Issue M:N Label`, `User M:N Organization` via membership role).
+2. **Resolve M:N relationships into junction entities:** Never store comma-separated IDs or unindexed arrays when you must query in both directions ("all labels on an issue" AND "all issues for a label"). Create `issue_labels(issue_id, label_id, applied_at)` with a composite primary key `(issue_id, label_id)` plus an inverted secondary index `(label_id, issue_id)`.
+3. **Verify 3NF and separate hot vs. cold columns:** Keep narrow, frequently queried columns (`id, org_id, status, assignee_id, title`) in `issues` while extracting multi-kilobyte markdown descriptions or audit logs into `issue_bodies` or object storage if list queries touch millions of rows.
+4. **Choose keys for tenancy and sharding:** Prefix multi-tenant tables with `org_id` in composite keys and indexes so every tenant query hits contiguous key ranges and future sharding by `org_id` stays co-located.
+5. **Plan schema evolution rules:** Require nullable additions (`ALTER TABLE ... ADD COLUMN` with defaults), avoid destructive column renames in place, and enforce foreign key or check constraints where consistency outweighs cross-service decoupling.
+
+## Architecture Diagram
+
+The diagram below illustrates how a normalized logical relational model maps into physical storage structures and handles multi-directional cardinality cleanly.
+
+<ArchitectureDiagram
+  title="Normalized SaaS Issue-Tracker Entity & Physical Mapping Model"
+  caption="Junction table issue_labels resolves the M:N relationship between issues and labels while preserving tenant isolation via org_id and separating bulky markdown bodies from hot metadata."
+>
+```mermaid
+erDiagram
+  ORGANIZATIONS ||--o{ PROJECTS : "owns (1:N)"
+  ORGANIZATIONS ||--o{ USERS : "employs (1:N)"
+  PROJECTS ||--o{ ISSUES : "tracks (1:N)"
+  USERS ||--o{ ISSUES : "assigned (1:N)"
+  ISSUES ||--|| ISSUE_BODIES : "details (1:1)"
+  ISSUES ||--o{ ISSUE_LABELS : "tagged via"
+  LABELS ||--o{ ISSUE_LABELS : "categorizes"
+
+  ORGANIZATIONS {
+    bigint id PK
+    text slug UK
+    timestamptz created_at
+  }
+  USERS {
+    bigint id PK
+    bigint org_id FK
+    varchar email UK
+  }
+  PROJECTS {
+    bigint id PK
+    bigint org_id FK
+    text key
+  }
+  ISSUES {
+    bigint id PK
+    bigint org_id FK
+    bigint project_id FK
+    bigint assignee_id FK
+    smallint status
+    varchar title
+    timestamptz updated_at
+  }
+  ISSUE_BODIES {
+    bigint issue_id PK
+    text markdown_body
+  }
+  LABELS {
+    bigint id PK
+    bigint org_id FK
+    varchar name
+  }
+  ISSUE_LABELS {
+    bigint issue_id PK
+    bigint label_id PK
+    timestamptz applied_at
+  }
+```
+</ArchitectureDiagram>
+
+### Diagram Breakdown
+
+- **Component responsibilities:** `ORGANIZATIONS` anchors tenant boundaries; `ISSUES` holds compact, hot metadata needed by Kanban boards and filter queries; `ISSUE_BODIES` isolates large text payloads (`1:1` vertical partitioning) so scanning 1,000 issue headers does not pull megabytes of markdown into the database buffer pool; `ISSUE_LABELS` converts `M:N` tags into an explicit indexed bridge.
+- **Data flow & access patterns:** Board loads query `ISSUES` filtered by `(org_id, project_id, status)`. Opening an issue modal joins `ISSUE_BODIES` by primary key `issue_id` (`O(log N)` single lookup). Tag filters probe `(label_id, issue_id)` on `ISSUE_LABELS`.
+- **Scaling behavior:** Carrying `org_id` across core tables enables future shard placement where all rows for one organization reside on the same physical shard without cross-shard joins.
+- **Failure behavior:** Foreign keys guarantee no orphan `ISSUE_LABELS` or `PROJECTS` exist if a parent entity is removed. If a write path ever splits `ISSUES` and `ISSUE_BODIES` across separate storage tiers (for example, Postgres + S3), missing transactional coordination creates dangling references unless repaired via background reconciliation.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Data Modeling Key & Relationship Design Trade-Offs"
+  caption="Every modeling primitive optimizes either write simplicity, storage density, query flexibility, or horizontal scalability."
+>
+
+| Modeling Decision | Primary Advantage | Hidden Cost / Limitation | When to Prefer |
+| :--- | :--- | :--- | :--- |
+| **3NF Normalized Tables** | Zero duplicate facts, strong integrity constraints | Requires runtime joins across multiple tables | OLTP systems of record (billing, orders, SaaS core) |
+| **1:1 Vertical Split (`ISSUE_BODIES`)** | Keeps hot metadata rows narrow and cache-resident | Extra primary-key join when full detail is viewed | List views query headers while detail rows hold large text/JSON |
+| **Junction Table (`M:N`)** | Bidirectional indexing (`issue -> labels` and `label -> issues`) | Extra write row per tag + join hop | Tagging, permissions, social graphs, enrollments |
+| **Sequential `BIGINT` / `UUIDv7` PK** | Compact or append-local B+Tree inserts, minimal page splits | `BIGINT` exposes volume unless obfuscated; needs generator at scale | High-write B+Tree databases (Postgres, MySQL InnoDB) |
+| **Random `UUIDv4` PK** | Client-side generation with zero coordination, unguessable | Random B+Tree page splits, larger secondary indexes | Low-write tables or external correlation IDs |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified industry practice:** Large relational systems such as **Shopify** and **GitHub** rely heavily on normalized MySQL schemas using explicit `shop_id` / `repository_id` tenant scoping columns so that multi-terabyte databases can later be partitioned by tenant without rewriting every table join.
+- **Idiosyncrasies across engines:** In **PostgreSQL**, secondary indexes point to physical heap tuple locations (`ctid`), so primary key size mainly affects child foreign keys—whereas in **MySQL InnoDB**, tables are clustered by the primary key, meaning every secondary index embeds a full copy of the primary key! Thus a 36-byte text UUID in InnoDB inflates *every single secondary index* dramatically.
+- **Teaching simplification vs. production reality:** Textbook normalization drills often present `1NF -> 2NF -> 3NF -> BCNF` purely as academic exercises. In production systems, engineers pair 3NF core tables with carefully scoped **JSONB** columns for sparse, rapidly evolving tenant custom fields—avoiding hundreds of `NULL` columns or complex Entity-Attribute-Value (EAV) tables while keeping core relational columns strongly typed.
+
+## Code / Pseudocode Example
+
+Below is a production-minded PostgreSQL physical DDL capturing 3NF modeling, `1:1` vertical partitioning, `M:N` junction indexing, and point-in-time historical integrity, paired with a TypeScript boundary type representing the clean domain projection.
+
+```sql
+CREATE TABLE organizations (
+  id         BIGINT PRIMARY KEY,
+  slug       TEXT NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE issues (
+  id          BIGINT PRIMARY KEY,
+  org_id      BIGINT NOT NULL REFERENCES organizations(id),
+  project_id  BIGINT NOT NULL,
+  assignee_id BIGINT,
+  status      SMALLINT NOT NULL CHECK (status BETWEEN 0 AND 4),
+  title       VARCHAR(240) NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Hot board queries filter by (org_id, project_id, status)
+CREATE INDEX idx_issues_board
+  ON issues (org_id, project_id, status, updated_at DESC);
+
+-- 1:1 vertical split isolates bulky markdown bodies from list scans
+CREATE TABLE issue_bodies (
+  issue_id      BIGINT PRIMARY KEY REFERENCES issues(id) ON DELETE CASCADE,
+  markdown_body TEXT NOT NULL
+);
+
+CREATE TABLE labels (
+  id     BIGINT PRIMARY KEY,
+  org_id BIGINT NOT NULL REFERENCES organizations(id),
+  name   VARCHAR(64) NOT NULL,
+  UNIQUE (org_id, name)
+);
+
+-- M:N junction table with reverse lookup index
+CREATE TABLE issue_labels (
+  issue_id   BIGINT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+  label_id   BIGINT NOT NULL REFERENCES labels(id) ON DELETE CASCADE,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (issue_id, label_id)
+);
+
+CREATE INDEX idx_issue_labels_reverse ON issue_labels (label_id, issue_id);
+```
+
+```ts
+export interface IssueSummary {
+  id: string; // Serialized 64-bit integer to avoid JS Number precision loss (>2^53)
+  orgId: string;
+  projectId: string;
+  assigneeId: string | null;
+  status: 0 | 1 | 2 | 3 | 4;
+  title: string;
+  updatedAt: string;
+}
+
+export interface IssueDetail extends IssueSummary {
+  markdownBody: string;
+  labels: Array<{ id: string; name: string }>;
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** The SQL schema accepts explicit application-generated 64-bit IDs (such as Snowflake or database sequences) and enforces referential integrity, domain bounds (`CHECK`), and bidirectional M:N traversal. In TypeScript, 64-bit `BIGINT` values are typed as `string` because IEEE-754 JavaScript `number` loses integer precision above `9,007,199,254,740,991` (`2^53 - 1`).
+- **Design rationale:** Splitting `issue_bodies` keeps `issues` rows small so board queries pack more rows per 8 KB page. Adding `idx_issue_labels_reverse (label_id, issue_id)` makes both "labels for issue X" and "issues tagged Y" index-only or fast index scans.
+- **Limitations:** Hard `REFERENCES` foreign keys assume `organizations`, `issues`, and `labels` live on the same database shard. Once you split services into separate databases or shard `issues` independently of `organizations`, database-level foreign keys stop working and integrity must move into application validation and asynchronous cleanup.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Entity-Attribute-Value (EAV) Tables as a Catch-All">
+Modeling custom attributes as generic `(entity_id, attr_name, attr_value_text)` rows turns every multi-attribute filter into N self-joins, destroys numeric/date type safety, and crushes query planner cardinality estimates. Use structured columns for core fields and `JSONB` (with GIN indexes) or dedicated sparse tables for user-defined fields.
+</Warning>
+
+- **Using `UUIDv4` text strings everywhere by default:** Increases index size by up to 4.5x over `BIGINT`, triggers random page splits on high-insert tables, and hurts cache hit ratios.
+- **Over-normalizing lookup enums that rarely change:** Extracting `status` (`OPEN`, `CLOSED`) into a joined lookup table when 2 bytes (`SMALLINT`) plus an application enum or `CHECK` constraint works cleanly adds needless joins.
+- **Forgetting JavaScript/JSON 53-bit integer limits:** Returning raw 64-bit `BIGINT` IDs as JSON numbers silently corrupts IDs once sequences or Snowflake IDs exceed `2^53 - 1`.
+
+## Failure Scenarios
+
+1. **Unindexed Reverse Foreign Key Cascading Delete:** Deleting a `label` triggers `ON DELETE CASCADE` on `issue_labels`. Without `idx_issue_labels_reverse(label_id, issue_id)`, the engine performs a full sequential scan of hundreds of millions of `issue_labels` rows while holding table locks, stalling concurrent tag writes. Mitigation: always index foreign key columns on child tables.
+2. **Polymorphic Association Without Integrity:** Modeling `comments(parent_type, parent_id)` for both `issues` and `pull_requests` disables SQL foreign keys, silently accumulating orphaned rows when parent records are deleted. Mitigation: prefer explicit nullable foreign keys (`issue_id`, `pr_id` with a mutual-exclusion `CHECK`) or separate association tables.
+3. **Unbounded Array Columns for `M:N` Relationships:** Storing `label_ids BIGINT[]` on `issues` works at 5 labels/issue, then breaks when an automated bot attaches 5,000 labels—blowing row tuple limits and causing heavy row rewrites on every tag change. Mitigation: use a junction table whenever cardinality is unbounded.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="An `order_items` table has composite primary key `(order_id, product_id)` and columns `(quantity, unit_price_at_purchase, product_category)`. Assuming `product_category` tracks the live catalog category of `product_id`, which normal form is violated?"
+  options={[
+    "First Normal Form (1NF), because multiple columns describe products",
+    "Second Normal Form (2NF), because `product_category` depends only on `product_id` (part of the composite key), not the full key `(order_id, product_id)`",
+    "Third Normal Form (3NF) only, because `unit_price_at_purchase` is derived",
+    "No normal form is violated because both columns relate to orders",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Second Normal Form (2NF).</strong></p>
+    <p>In 2NF, every non-key attribute must depend on the <em>entire</em> primary key. Here, <code>quantity</code> and <code>unit_price_at_purchase</code> depend on both <code>order_id</code> and <code>product_id</code> (how many units were bought in this specific order at that moment). By contrast, live <code>product_category</code> depends strictly on <code>product_id</code> alone. Leaving it in <code>order_items</code> creates update anomalies whenever a product is recategorized.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why does replacing sequential `BIGINT` primary keys with random `UUIDv4` keys degrade write performance on a multi-hundred-million-row B+Tree table once the dataset exceeds RAM?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Sequential keys append new rows almost exclusively to the rightmost leaf page of the primary B+Tree index. That single leaf page stays hot in the buffer pool (RAM), fills cleanly, and flushes sequentially to disk.</p>
+    <p>Random <code>UUIDv4</code> values scatter new inserts uniformly across the entire key range. Once the index exceeds available RAM, nearly every insert targets a cold leaf page sitting on disk, forcing a synchronous random disk read into the buffer pool, modifying one page, and triggering frequent 50% leaf page splits and dirty-page evictions—dramatically increasing disk IOPS and write amplification. Time-ordered <code>UUIDv7</code> restores append locality while preserving decentralized generation.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="You are designing a document collaboration app where listing a folder shows 100 document titles, owners, and timestamps, while opening a document loads a 200 KB JSON block tree. Should both live in one `documents` table, or how should you model them?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Apply 1:1 vertical partitioning (or move blobs to object storage).</strong></p>
+    <p>Keeping a 200 KB payload inline inside the same hot table row pollutes buffer pool memory—even if queries omit the body column, wide variable-length data fragments pages or forces out-of-line TOAST/overflow page management. Placing metadata (<code>id, folder_id, title, owner_id, updated_at</code>) in <code>documents</code> and the 200 KB body in <code>document_contents(doc_id PK, payload)</code> (or S3/GCS with a versioned key) keeps folder-listing pages tiny, cacheable, and orders of magnitude faster to scan.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="design"
+  difficulty="intermediate"
+  prompt="Design the minimal logical schema for a fitness social app where Users follow other Users (asymmetric follows), log Workouts, and attach multiple predefined Exercises with sets/reps per Workout."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Core entities and cardinalities:</strong></p>
+    <ul>
+      <li><code>users(id PK, handle UK, created_at)</code></li>
+      <li><code>follows(follower_id, followee_id, created_at)</code> — Composite PK <code>(follower_id, followee_id)</code> plus reverse index <code>(followee_id, follower_id)</code> to query both "who I follow" and "who follows me" efficiently.</li>
+      <li><code>workouts(id PK, user_id FK, started_at, duration_sec)</code> — Indexed on <code>(user_id, started_at DESC)</code> for user timelines.</li>
+      <li><code>exercises(id PK, name UK, muscle_group)</code></li>
+      <li><code>workout_exercises(workout_id, sequence_no, exercise_id FK, sets, reps, weight_grams)</code> — Composite PK <code>(workout_id, sequence_no)</code> rather than <code>(workout_id, exercise_id)</code> so a user can perform the same exercise twice in one workout while preserving exercise order.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Engineering Takeaways">
+- Move methodically from conceptual nouns to logical cardinalities and finally to byte-level physical constraints tied to real query shapes.
+- Normalize core OLTP tables to 3NF to prevent update and deletion anomalies, while deliberately keeping point-in-time snapshots (like checkout prices) immutable.
+- Always resolve M:N relationships with indexed junction tables in both lookup directions, and vertically split large payloads away from frequently scanned metadata.
+- Primary key choice (`BIGINT` / Snowflake / `UUIDv7` vs. random `UUIDv4`) directly governs index bloat, B+Tree page splits, buffer pool residency, and future sharding options.
+</KeyTakeaways>

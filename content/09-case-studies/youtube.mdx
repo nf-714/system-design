@@ -1,0 +1,460 @@
+---
+title: "Design YouTube"
+description: "Architect a global user-generated video streaming platform: resumable chunked uploads, GOP-aligned DAG transcoding pipelines, HLS/DASH adaptive bitrate streaming, long-tail Zipf CDN caching, and sharded view counters."
+module: "09-case-studies"
+order: 13
+difficulty: "advanced"
+readingTime: 30
+prerequisites: ["blob-storage", "content-delivery-networks", "cdn-caching", "message-queues", "hot-keys"]
+tags: ["case-study", "youtube", "video-streaming", "transcoding", "hls", "dash", "cdn", "view-counters"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Design a global **user-generated video platform** comparable to **YouTube**, where millions of creators upload unpredictable raw video files from phones, cameras, and capture rigs, and billions of viewers stream adaptive video seamlessly across desktop, mobile, and smart TV networks—accompanied by instant search, comments, and accurate deduplicated view counters.
+
+YouTube's defining architectural duality is **massive uncontrolled user-generated ingestion** paired with **heavily skewed Zipfian playback**. Creators upload `500` hours of chaotic formats every minute (often over flaky connections), requiring rapid parallel transcoding into adaptive bitrates before viewers can stream smoothly. Meanwhile, the top `1–5%` of viral videos absorb `80%+` of global bandwidth at CDN edges, while `90%+` of long-tail videos receive only a handful of views per year and must sit cheaply on cold storage without polluting edge caches.
+
+## 2. Clarifying Assumptions
+
+- **Scale:** `1 billion` Daily Active Users (DAU), `5 billion` video views per day (`~58,000` playback starts/sec avg).
+- **Creator upload rate:** `500` hours of video uploaded every minute (`30,000` hrs/hr = `720,000` hours/day across `~6 million` uploaded videos/day, averaging `7.2 minutes`).
+- **Source variability:** Creators upload MP4, MOV, MKV, and WebM at resolutions ranging from `480p` up to `4K 60fps` over unreliable home/mobile networks.
+- **Playback protocol:** Standard segmented HTTP Adaptive Bitrate (ABR) streaming via **HLS (`.m3u8`)** and **MPEG-DASH (`.mpd`)** with `4-second` segments.
+- **Out of scope:** Low-latency live-stream RTMP/WebRTC ingest and programmatic ad-insertion auctions (we focus on VOD upload, DAG transcoding, ABR CDN playback, metadata, and sharded view counters).
+
+## 3. Functional Requirements
+
+1. **Resumable Chunked Video Upload:** Creators upload multi-gigabyte video files reliably with pause/resume recovery after network drops.
+2. **Automated Transcoding & Packaging:** Uploaded videos automatically convert into multi-resolution ABR ladders (`240p` through `4K`), multi-codec streams (`H.264`, `VP9`, `AV1`), thumbnail sprites, and HLS/DASH manifests.
+3. **Adaptive Bitrate Playback:** Players start streaming rapidly (`< 1–2 s` time-to-first-frame) and adjust quality mid-playback as client bandwidth fluctuates.
+4. **Video Metadata, Search & Comments:** Users search videos by title/tags/captions, view creator channels, and read/post paginated comments.
+5. **Fraud-Resistant View & Engagement Counters:** Track views, likes, and dislikes accurately without double-counting bot refreshes or melting database locks on viral premieres.
+
+## 4. Non-Functional Requirements
+
+- **High Playback Availability (`99.99%`):** Global playback must survive individual PoP failures, origin maintenance, and viral flash crowds.
+- **Smooth Streaming & Low Startup Delay:** Time-to-First-Frame (TTFF) under `1.5 s` globally and rebuffer ratio under `0.5%` via edge caching + ABR downgrade headroom.
+- **Fast Transcode Turnaround:** A `10-minute` `1080p` creator upload should become playable at baseline resolutions (`360p/720p`) within `1–2 minutes` via parallel chunked encoding.
+- **High Durability (`99.999999999%`):** Committed creator uploads and published manifests must never suffer silent bit rot or single-datacenter loss.
+- **Cost Efficiency Across the Long Tail:** Storage and CDN caching must match Zipfian popularity—never caching cold videos with 2 views/year across hundreds of global PoPs.
+
+## 5. Capacity Estimation
+
+Quantify upload ingress, transcode storage amplification, streaming CDN egress, and segment request QPS.
+
+<Calculation title="Upload Ingestion, Transcode Storage, Streaming Bandwidth, and Segment QPS" summary="720k upload hrs/day · 3.9 PB/day transcoded · 720 PB/day egress (67 Tbps avg) · 15.6M peak seg QPS">
+1. Video Upload Ingestion:
+   - Upload rate = 500 hours/min = 30,000 hours/hour = 720,000 hours/day
+   - Seconds of video uploaded/day = 720,000 * 3,600 = 2,592,000,000 seconds/day
+   - Avg raw upload bitrate = 6 Mbps (0.75 MB/s)
+   - Raw upload volume = 2.592e9 s * 0.75 MB/s = 1.944 PB/day
+   - Average upload ingress bandwidth = (1.944e15 bytes * 8) / 86,400 s ≈ 180 Gbps (Peak 3x ≈ 540 Gbps)
+
+2. Transcoded ABR Ladder Storage:
+   - Weighted avg combined bitrate across H.264/VP9/AV1 rungs (240p..4K) + audio = 12 Mbps (1.5 MB/s)
+   - Daily transcoded segments = 2.592e9 s * 1.5 MB/s = 3.888 PB/day
+   - Annual logical video growth (raw archive + transcoded) ≈ 5.8 PB/day * 365 ≈ 2.12 EB/year!
+   - With Reed-Solomon RS(10,4) erasure coding (1.4x vs 3x replication):
+     Raw disk required ≈ 2.12 EB * 1.4 ≈ 2.97 EB/year (saving ~3.4 EB/year over 3x replication!).
+
+3. Playback & Streaming Egress:
+   - 1,000,000,000 DAU watching avg 30 min/day (1,800 s) at weighted avg ABR bitrate 3.2 Mbps (0.4 MB/s)
+   - Daily streaming egress = 1e9 * 1,800 s * 0.4 MB/s = 720 PB/day!
+   - Average global CDN egress = (720e15 * 8) / 86,400 s ≈ 66.7 Tbps
+   - Evening global peak (2.5x regional skew) ≈ 167 Tbps!
+
+4. Segment & View-Beacon QPS:
+   - 5,000,000,000 views/day ≈ 57,870 playback starts/s avg (~175,000 peak starts/s)
+   - Avg watch session = 360 s; segment duration = 4 s -> 90 segments/view
+   - Total segment GETs/day = 5e9 * 90 = 450,000,000,000 requests/day
+   - Average segment QPS = 450e9 / 86,400 ≈ 5.21M req/s (Peak ≈ 15.6M segment req/s!)
+   - View & QoS telemetry beacons (every 10 s during watch): ~18M–45M events/s ingested via regional collectors!
+</Calculation>
+
+## 6. Core Entities
+
+- **Channel / User:** Creator identity, channel handle, subscriber count, upload quota tier, and monetization/verification status.
+- **Video:** Logical video resource (`video_id` opaque 11-char Base64URL or 64-bit ID), `channel_id`, title, description, visibility (`PUBLIC | UNLISTED | PRIVATE`), `processing_status`, duration, `view_count`, and master manifest URI.
+- **UploadSession:** Resumable upload state (`upload_id`, `byte_offset`, `expected_size`, `sha256`, chunk storage path, expiration).
+- **VideoRendition & Segment:** Specific encoded stream (`codec`, `resolution`, `bitrate_kbps`, `manifest_path`) pointing to `4-second` content-addressed media segments.
+- **Comment & ViewEvent:** Discussion thread entries partitioned by `video_id`, and raw playback telemetry signals fed into deduplication counters.
+
+## 7. Database Schema Design
+
+1. **Video Metadata Store (Sharded MySQL / Vitess partitioned by `video_id` hash):**
+   - `videos`: `(video_id CHAR(11) PK, channel_id BIGINT, title VARCHAR(200), description TEXT, visibility TINYINT, status VARCHAR(20), duration_ms INT, manifest_url TEXT, published_at TIMESTAMP)`
+   - Secondary index / table `channel_videos` partitioned by `channel_id`: `(channel_id, published_at DESC, video_id)` so loading a creator's channel uploads hits one shard.
+   - `video_counters_sharded`: `(video_id CHAR(11), bucket_id TINYINT 0..99, view_count BIGINT, like_count BIGINT, PRIMARY KEY(video_id, bucket_id))` — spreads viral premiere writes across `100` independent row slots!
+2. **Upload Sessions (`Redis + Metadata DB`):**
+   - `upload_sessions`: `(upload_id UUID PK, channel_id BIGINT, total_bytes BIGINT, received_bytes BIGINT, staging_uri TEXT, expires_at TIMESTAMP)`.
+3. **Comment Store (Sharded by `video_id`):**
+   - `comments`: `(video_id CHAR(11), parent_comment_id BIGINT NULL, comment_id BIGINT, author_id BIGINT, body TEXT, like_count INT, created_at TIMESTAMP)` — clustered by `(video_id, like_count DESC, comment_id)` for fast "Top Comments" pagination.
+
+## 8. API Design
+
+### Initiate Resumable Upload (`POST /v1/uploads/sessions`)
+
+```json
+{
+  "filename": "distributed-kv-walkthrough.mov",
+  "totalBytes": 4294967296,
+  "mimeType": "video/quicktime",
+  "title": "Building a Raft KV Store",
+  "visibility": "PUBLIC"
+}
+```
+
+Response (`201 Created`):
+
+```json
+{
+  "uploadId": "upl_99201abc",
+  "videoId": "dQw4w9WgXcQ",
+  "uploadEndpoint": "https://upload-edge.example.net/v1/uploads/upl_99201abc",
+  "chunkSizeBytes": 8388608
+}
+```
+
+### Upload Chunk with `Content-Range` (`PUT /v1/uploads/upl_99201abc`)
+
+Headers:
+- `Content-Range: bytes 0-8388607/4294967296`
+- `Content-Type: application/octet-stream`
+
+If network drops at byte `2,000,000,000`, client sends `PUT` with `Content-Range: bytes */4294967296`, server replies `308 Resume Incomplete` with `Range: bytes=0-1996488703`, and client resumes cleanly from the exact committed `8 MB` offset!
+
+### Fetch Playback Manifest & Player Config (`GET /v1/videos/{videoId}/playback`)
+
+```json
+{
+  "videoId": "dQw4w9WgXcQ",
+  "status": "READY",
+  "durationSec": 742,
+  "hlsMasterManifest": "https://cdn-video.example.net/v/dQw4w9WgXcQ/master.m3u8",
+  "dashManifest": "https://cdn-video.example.net/v/dQw4w9WgXcQ/manifest.mpd",
+  "storyboardVtt": "https://cdn-video.example.net/v/dQw4w9WgXcQ/sprites.vtt",
+  "viewCount": 1482910
+}
+```
+
+### Record View Heartbeat (`POST /v1/telemetry/view-beacons`)
+
+Receives playback start + watch-time intervals (`watchedMs`, `sessionId`, `playerToken`) queued asynchronously for deduplicated view counting.
+
+## 9. Initial Naive Architecture
+
+A straightforward prototype sends whole MP4 files via HTTP `POST` to an API server, invokes a single `ffmpeg` subprocess sequentially on that server, stores output MP4s on network disk, and serves progressive MP4 byte-ranges directly from origin.
+
+<ArchitectureDiagram
+  title="Initial Naive YouTube Prototype Architecture"
+  caption="Single-host sequential ffmpeg encoding blocks for hours on 4K uploads, progressive MP4 downloads waste bandwidth, and every view triggers a synchronous SQL counter lock."
+>
+```mermaid
+flowchart LR
+  Creator["Creator Browser"] -->|"Full 4GB Upload"| WebServer["Monolithic API + Upload Server"]
+  WebServer -->|"Single-Process Sequential ffmpeg"| LocalDisk["Shared Video Storage Server"]
+  WebServer -->|"UPDATE videos SET views=views+1"| SingleDB["Single MySQL DB"]
+  Viewer["Viewer Browser"] -->|"Progressive MP4 Range GET"| WebServer
+  WebServer --> LocalDisk
+```
+</ArchitectureDiagram>
+
+## 10. End-to-End Request Flow
+
+1. Creator uploads an unchunked `4 GB` `.mov` file; if Wi-Fi blinks at 92%, the entire transfer fails and starts over.
+2. The single server executes `ffmpeg` linearly from frame `0` to frame `200,000` across `5` resolutions, tying up all cores for `2–4 hours` before the video becomes watchable.
+3. Viewers stream a fixed `1080p` MP4 file—stalling on `3G` connections or wasting `1080p` bytes if the user bounces after `15 seconds`, while every view locks the `videos` row in `SingleDB`.
+
+## 11. Bottlenecks in the Initial Design
+
+1. **Unresumable Monolithic Uploads:** Multi-gigabyte uploads fail over unstable residential networks without byte-range checkpointing.
+2. **Sequential Transcode Latency (`O(Duration * Rungs)` on 1 Host):** Encoding a 1-hour 4K video linearly takes hours—unacceptable for breaking news or impatient creators.
+3. **Fixed-Bitrate Progressive Downloads Waste Bandwidth & Stall Playback:** A viewer stepping onto a subway cannot drop cleanly from `1080p` to `360p` without re-downloading a separate file from byte 0.
+4. **Origin Bandwidth Collapse & Single-Row View Counter Lock:** `167 Tbps` peak streaming cannot leave origin datacenters, and `50,000` concurrent `UPDATE views = views + 1` locks freeze the database.
+
+## 12. Incremental Architectural Evolution
+
+### Stage 1 — Resumable Edge Ingestion + GOP-Parallel DAG Transcoding Pipeline
+
+Deploy **Upload Ingestion Edge PoPs** supporting `Content-Range` resumable `8 MB` chunks directly into regional Object Storage staging. Once the last chunk commits, an **Orchestrator** builds a **Directed Acyclic Graph (DAG)** transcode workflow:
+
+1. **Probe & Split:** Inspect codecs and split the source file at **I-frame / GOP boundaries** into ~`10-second` independent video segments (preserving exact audio-video sync timestamps!).
+2. **Parallel Fan-Out:** Dispatch `N` chunks across hundreds of stateless transcoding workers (encoding `360p/720p` *first* on priority queues so basic SD/HD playback goes live in under `60 seconds`, followed by `1080p/4K` AV1/VP9!). Simultaneously run audio extraction, thumbnail extraction, and ContentID/safety fingerprinting in parallel DAG branches.
+3. **Stitch & Package:** Merge completed segments into **HLS (`.m3u8`)** and **DASH (`.mpd`)** ABR playlists pushed to Published Video Object Storage.
+
+<ArchitectureDiagram
+  title="Stage 1 Evolution: GOP-Split Parallel DAG Transcoding Pipeline"
+  caption="Splitting a video at keyframe GOP boundaries turns multi-hour sequential ffmpeg runs into a parallel DAG completing baseline playable rungs in under a minute."
+>
+```mermaid
+flowchart LR
+  RawObj["Raw Video in Staging Storage"] --> Inspector["Probe & GOP Keyframe Splitter"]
+  Inspector -->|"10s Video Chunks"| VideoQueue["Priority Transcode Queue"]
+  Inspector -->|"Audio Track"| AudioWorker["Audio Encode + Fingerprint Scan"]
+  Inspector -->|"Video Frames"| ThumbWorker["Thumbnail & Storyboard Extractor"]
+
+  VideoQueue --> WorkerFast["Fast Tier Workers (360p/720p H.264)"]
+  VideoQueue --> WorkerHQ["HQ Tier Workers (1080p/4K VP9/AV1)"]
+
+  WorkerFast --> Packager["HLS & DASH Manifest Packager"]
+  WorkerHQ --> Packager
+  AudioWorker --> Packager
+  ThumbWorker --> PubStorage["Published Media Object Storage"]
+  Packager --> PubStorage
+```
+</ArchitectureDiagram>
+
+### Stage 2 — ABR Edge CDN + Long-Tail Tiering + Sharded Streaming View Counters
+
+Place a **Global Multi-Tier CDN** (Edge PoPs + Regional Origin Shields) in front of Published Object Storage, configured for **reactive pull with popularity admission** (only videos crossing e.g. `2+` hits at an Edge PoP stay pinned on Edge SSDs; 1-hit cold uploads serve through Origin Shield without evicting hot hits!). Meanwhile, move view counting onto an asynchronous Kafka + Flink deduplicating pipeline writing into **sharded counter buckets**.
+
+### DAG Split-and-Stitch Orchestrator & Sharded View Counter (TypeScript)
+
+```ts
+export interface GopChunk {
+  chunkIndex: number;
+  startMs: number;
+  endMs: number;
+  rawObjectKey: string;
+}
+
+export interface TranscodeTask {
+  videoId: string;
+  chunkIndex: number;
+  profile: "360p_h264" | "720p_h264" | "1080p_vp9" | "2160p_av1";
+  priority: "HIGH" | "NORMAL";
+}
+
+export class DagTranscodeOrchestrator {
+  constructor(
+    private readonly splitter: { detectKeyframesAndSplit(rawKey: string): Promise<GopChunk[]> },
+    private readonly queue: { enqueue(task: TranscodeTask): Promise<void> },
+  ) {}
+
+  async scheduleVideoDag(videoId: string, rawKey: string, maxHeightPx: number): Promise<number> {
+    const chunks = await this.splitter.detectKeyframesAndSplit(rawKey);
+    const profiles: Array<{ profile: TranscodeTask["profile"]; minHeight: number; priority: "HIGH" | "NORMAL" }> = [
+      { profile: "360p_h264", minHeight: 360, priority: "HIGH" },
+      { profile: "720p_h264", minHeight: 720, priority: "HIGH" },
+      { profile: "1080p_vp9", minHeight: 1080, priority: "NORMAL" },
+      { profile: "2160p_av1", minHeight: 2160, priority: "NORMAL" },
+    ];
+
+    const tasks: TranscodeTask[] = [];
+    for (const chunk of chunks) {
+      for (const p of profiles) {
+        if (maxHeightPx >= p.minHeight) {
+          tasks.push({ videoId, chunkIndex: chunk.chunkIndex, profile: p.profile, priority: p.priority });
+        }
+      }
+    }
+    await Promise.all(tasks.map((t) => this.queue.enqueue(t)));
+    return tasks.length;
+  }
+}
+
+export class ShardedViewCounter {
+  private readonly NUM_BUCKETS = 100;
+
+  constructor(
+    private readonly db: {
+      incrementBucket(videoId: string, bucketId: number, delta: number): Promise<void>;
+      sumBuckets(videoId: string): Promise<number>;
+    },
+    private readonly dedupCache: { setIfAbsent(key: string, ttlSec: number): Promise<boolean> },
+  ) {}
+
+  // Called by stream aggregator in micro-batches after bot filtering
+  async recordVerifiedViewBatch(videoId: string, events: Array<{ sessionId: string; watchMs: number }>): Promise<number> {
+    let accepted = 0;
+    for (const ev of events) {
+      if (ev.watchMs < 5_000) continue; // enforce minimum watch threshold
+      const unique = await this.dedupCache.setIfAbsent(`vdedup:${videoId}:${ev.sessionId}`, 3600);
+      if (unique) accepted++;
+    }
+    if (accepted > 0) {
+      const bucketId = Math.floor(Math.random() * this.NUM_BUCKETS);
+      await this.db.incrementBucket(videoId, bucketId, accepted);
+    }
+    return accepted;
+  }
+
+  async getDisplayViews(videoId: string): Promise<number> {
+    return this.db.sumBuckets(videoId); // fast primary-key prefix scan over <=100 tiny rows + cached in Redis
+  }
+}
+```
+
+**Design rationale & limitations:** Priority queuing `360p/720p H.264` (`HIGH`) ahead of `2160p AV1` (`NORMAL`) lets creators publish quickly and viewers play HD within a minute while slow AV1 encoding finishes quietly in the background. Distributing verified view batches across `100` buckets per video cuts row-lock contention by `100x`. Note that real YouTube-scale systems also check multi-feature fraud signals (IP/ASN reputation, playback buffer events, mouse/viewport focus) and write counter sums into Redis/Bigtable caches so reads don't sum `100` SQL rows on every page load.
+
+## 13. Caching Strategy
+
+- **Two-Tier Edge CDN (PoP Cache + Origin Shield) with Popularity Filter:** Segment files (`.m4s`, `.ts`) are **immutable** (`Cache-Control: public, max-age=31536000, immutable`). Because UGC follows a sharp Zipf curve (`~80%` of requests hit `< 5%` of videos), Edge PoPs use **2-hit admission (TinyLFU / Bloom filter)** so one-off long-tail uploads pass straight through without thrashing viral video caches!
+- **Manifest Caching (`master.m3u8` / `.mpd`):** Cached with high `s-maxage` (`3600 s`) for finished VODs, or short `s-maxage=5` during progressive rung completion (while `1080p/4K` segments are still appending to the master playlist).
+- **Metadata & View-Count Cache (`Redis / Memcached`):** Caches `video:{id}` JSON (`title`, `channel`, `manifestUrls`, aggregated `viewCount`) with `15–60 s` TTL for view counts so `getDisplayViews` hits RAM instead of summing `100` DB buckets per request.
+
+## 14. Asynchronous Processing & Queues
+
+- **Upload Completion -> DAG Pipeline:** Kafka/Task Queue triggers probing, GOP splitting, parallel transcode tasks, automatic speech-to-text captions, thumbnail sprites, and ContentID copyright audio matching.
+- **View & QoS Telemetry Stream:** Millions of watch heartbeats flow through Kafka partitioned by `video_id`, aggregated in `5-second` tumbling windows by Flink workers before flushing deduplicated batch deltas to storage.
+- **Search Indexing Queue:** Newly published or edited video titles, descriptions, and auto-generated captions stream asynchronously into distributed search shards within `5–15 seconds`.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Video Segments (`PB -> EB` scale):** Stored in distributed erasure-coded Blob/Object Storage (`RS(10,4)` = `1.4x` raw capacity) partitioned by content hash / `video_id` prefix. Cold videos untouched for `90+ days` migrate seamlessly to high-density spinning disk / cold archival tiers while keeping metadata intact.
+- **Metadata & Comments (`Vitess / Sharded MySQL`):** Sharded consistently by `video_id` hash (with `channel_videos` co-partitioned by `channel_id`), each shard running `1` primary + `2` cross-AZ read replicas.
+- **Why YouTube Differs Fundamentally from Netflix on Storage/CDN:** YouTube MUST support billions of cold UGC uploads (`90%+` under `1,000` lifetime views) via **reactive Origin Shield pull + TinyLFU admission** and fast **parallel GOP transcoding on untrusted inputs**—whereas Netflix optimizes for a small curated studio catalog (`~20k` titles) pushed **proactively overnight** onto ISP-embedded appliances.
+
+## 16. Consistency Model
+
+- **Upload Chunk Commits:** Strongly consistent byte offsets (`upload_sessions` atomic compare-and-set) so resumed uploads never overlap or corrupt byte ranges.
+- **Video Publication & Manifest Visibility:** Read-your-writes consistency for the creator (`Studio` dashboard queries primary), eventual propagation (`1–5 s`) for subscriber notifications and search indexing.
+- **View Counts:** Eventual consistency (`10–60 s` delay under normal load; iconic YouTube "301+" style async freeze/audit historically verified fraud before releasing viral counts) paired with strong per-session deduplication windows.
+
+## 17. Failure Handling and Recovery
+
+- **Transcoding Worker Crash Mid-Chunk:** Every `10-second` GOP task is idempotent and writes to an atomic temporary segment key (`seg_{idx}.tmp` -> `seg_{idx}.m4s`). If a spot VM terminates mid-encode, the DAG orchestrator retries only that `10-second` chunk on another worker—never restarting the entire `2-hour` video!
+- **Corrupted Creator Codec / Poison File:** Isolate untrusted `ffmpeg` decoders inside strict seccomp/gVisor containers with bounded memory/CPU time limits and route repeated failures to a Dead-Letter Queue returning actionable creator error codes (`UNSUPPORTED_CODEC`).
+- **Edge PoP Overload or Segment 404:** Player ABR algorithm detects slow throughput or HTTP errors and switches to a lower bitrate or secondary CDN hostname seamlessly within the current `4-second` buffer!
+
+## 18. Security Considerations
+
+- **Signed Playback URLs for Private / Unlisted / Paywalled Videos:** Public VOD segments cache cleanly at the edge; private, member-only, or unlisted videos verify HMAC/RSA signed cookies or short-lived edge tokens (`exp`, `videoId`, `viewerIpPrefix`) directly inside CDN Edge workers before serving segments.
+- **Sandboxed Media Demuxing:** Creator-uploaded video containers frequently carry parser bugs or maliciously crafted headers; decoding strictly inside unprivileged sandboxes prevents container escapes.
+- **Upload Abuse & Bot Defense:** Enforce verified-channel upload quotas, CSAM/malware perceptual hashing prior to public listing, and view-bot anomaly filtering before crediting view counters or creator monetization.
+
+## 19. Observability
+
+- **Creator Pipeline Metrics:** `upload_chunk_error_rate`, `transcode_queue_wait_sec` (by `HIGH` vs `NORMAL` priority), `time_to_playable_360p_sec`, `dag_failure_rate`.
+- **Viewer QoE (Quality of Experience) Metrics:** `ttff_p95_ms` (Time-to-First-Frame), `rebuffer_ratio_pct` (target `< 0.5%`), `abr_bitrate_switch_count`, `cdn_edge_hit_ratio` (target `> 90%` across bytes).
+- **Telemetry Alerts:** Alert immediately if `rebuffer_ratio` spikes in a specific ISP/ASN (signals regional CDN peering congestion) or if `HIGH` priority transcode lag exceeds `5 minutes`.
+
+## 20. Trade-Offs and Alternatives
+
+<TradeOffTable
+  title="YouTube Ingestion, Transcoding, and Streaming Trade-Offs"
+  caption="YouTube trades upfront parallel compute and storage tiering for fast creator turnaround and smooth adaptive global streaming."
+>
+
+| Design Choice | Option Selected | Alternative Rejected | Trade-Off & Justification |
+| :--- | :--- | :--- | :--- |
+| **Transcoding Strategy** | Keyframe GOP-split parallel DAG | Single-host sequential `ffmpeg` | Adds chunk split/stitch orchestration complexity, but cuts 1-hr 4K encode latency from hours to ~2 minutes and localizes spot-VM retries to 10s chunks. |
+| **Delivery Protocol** | HLS & DASH (`4s` HTTP segments) | Progressive MP4 download | Progressive MP4 cannot adapt mid-stream to cellular drops and wastes bytes on early exits; 4s ABR segments balance CDN cacheability with quick adaptation. |
+| **CDN Cache Policy** | Reactive Pull + TinyLFU 2-Hit Admission | Proactive Push of All Videos to Edge | Proactive push is impossible across billions of low-view UGC videos; reactive pull + admission keeps viral hits hot without thrashing SSDs. |
+| **View Counter Write Path** | Kafka/Flink deduplicated batch + 100-bucket sharding | Synchronous `UPDATE views = views + 1` | Trades 15–60 s eventual counter freshness for 100x viral premiere write scale and strong bot deduplication. |
+| **Cold Blob Storage** | Erasure Coding `RS(10,4)` (`1.4x`) | `3x` Replication (`3.0x`) | Saves exabytes of disk over multi-year long-tail archives at slightly higher CPU on rare cold reconstruction. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Production YouTube Architecture"
+  caption="Combines resumable edge ingestion, GOP-parallel DAG transcoding, sharded metadata & counters, and Zipf-aware reactive CDN edge streaming."
+>
+```mermaid
+flowchart LR
+  Creators["Creator Clients"] -->|"Resumable 8MB Chunks"| UploadEdge["Upload Edge Ingestion"]
+  UploadEdge --> RawStore["Raw Staging Object Storage"]
+  RawStore --> DagOrch["DAG Transcode Orchestrator"]
+  DagOrch --> Splitter["GOP Keyframe Splitter"]
+  Splitter --> TransWorkers["Parallel Transcode Fleet (H.264 / VP9 / AV1)"]
+  DagOrch --> SafetyScan["Fingerprint & Safety Workers"]
+  TransWorkers --> Packager["HLS / DASH Packager"]
+  Packager --> PubBlob["Published Erasure-Coded Blob Storage"]
+
+  PubBlob --> Shield["Regional Origin Shield"]
+  Shield --> EdgeCDN["Global Anycast CDN PoPs (TinyLFU Cache)"]
+  Viewers["Viewer Players (ABR Client)"] -->|"HLS/DASH 4s Segments"| EdgeCDN
+
+  Viewers -->|"Metadata & Search"| Gateway["API Gateway"]
+  Gateway --> VideoSvc["Video & Comment Service"]
+  VideoSvc --> MetaCache["Redis Metadata & Counter Cache"]
+  VideoSvc --> MetaDB["Sharded Vitess / MySQL (100-Bucket Counters)"]
+
+  Viewers -->|"10s Watch Beacons"| TelemetryEdge["Telemetry Collectors"]
+  TelemetryEdge --> KafkaViews["Kafka View Event Bus"]
+  KafkaViews --> FlinkViews["Flink Deduplicating Aggregator"]
+  FlinkViews --> MetaDB
+```
+</ArchitectureDiagram>
+
+### Real-World Production Context vs. Teaching Architecture
+
+- **Verified industry patterns:** YouTube publicly documented **Vitess** (sharded MySQL orchestration), **Colossus** distributed storage, **keyframe-aligned parallel chunk transcoding**, **HLS/DASH ABR streaming** with VP9/AV1 hardware acceleration (VCU), **Google Global Cache (GGC)** edge servers placed inside ISPs for hot UGC videos, and **ContentID** audio/video fingerprinting.
+- **Teaching simplification:** Here we model standard Object Storage + generic Anycast CDN + Kafka/Flink view aggregators and omit low-latency live streaming ingest (HLS-LL / WebRTC) and ML Watch-Next recommendation towers.
+
+## 22. Requirement Verification
+
+- **Resumable Uploads:** `Content-Range` `8 MB` chunk sessions recover cleanly from arbitrary cellular/Wi-Fi disconnects without re-sending committed bytes.
+- **Fast Transcoding:** GOP splitting parallelizes a 60-minute video across dozens of workers while prioritizing `360p/720p` first so videos go live in ~`1–2 minutes`.
+- **Zero-Buffer Playback (`< 1.5 s` TTFF):** ABR clients start at a conservative rung from nearby Edge PoPs and adapt upward as throughput allows.
+- **Viral Counter Resilience:** Kafka deduplication + `100`-bucket sharded counters + Redis read caching handle `50,000+` concurrent premiere views/sec without DB locks.
+
+## 23. Interview Follow-Up Questions
+
+1. **How does YouTube handle a live premiere watched by 2 million concurrent viewers without melting Origin Blob Storage when segments first go live?**
+   - **Reasoning:** Enable **Request Collapsing (Coalescing)** at both Edge PoPs and Origin Shield! When 50,000 viewers in London simultaneously ask for `seg_042.m4s`, the London PoP forwards exactly **1** request to Origin Shield, and Origin Shield forwards **1** request to Blob Storage—fanning out the single fetched response in RAM to all 50,000 waiting connections!
+2. **Why choose `4-second` HLS/DASH segments instead of `0.5-second` or `30-second` segments?**
+   - **Reasoning:** `30-second` segments force slow bitrate adaptation (a user entering an elevator waits up to 30 s before downgrading to `360p`) and hurt TTFF. `0.5-second` segments create `60x` more HTTP metadata overhead, manifest bloat, and lower compression efficiency (too many keyframes!). `2–6 seconds` (typically `4 s`) hits the sweet spot between fast ABR switching and efficient GOP compression.
+3. **Why shouldn't YouTube proactively push every newly uploaded video to global ISP edge caches like Netflix does?**
+   - **Reasoning:** Most of the `6 million` daily UGC videos receive under `100` views total, often concentrated in one city or language. Pushing `3.9 PB/day` of largely unwatched video across hundreds of global PoPs would waste petabits of WAN bandwidth and instantly evict popular videos!
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Why does YouTube split uploaded videos at GOP (keyframe) boundaries before parallel transcoding instead of splitting at arbitrary fixed byte offsets?"
+  options={[
+    "Arbitrary byte offsets violate HTTPS header size limits",
+    "Video frames inside a GOP depend on prior/future reference frames; splitting mid-GOP corrupts decoding and introduces visible flicker/glitches at stitch points",
+    "Keyframes only exist in H.265 and never in H.264",
+    "Splitting at keyframes reduces total video duration by 50%",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Inter-frame compression relies on I-frames (keyframes) inside each GOP.</strong></p>
+    <p>Modern video codecs store mostly differences (P-frames and B-frames) relative to nearby keyframe I-frames. Splitting at arbitrary byte or millisecond offsets severs frames from their reference I-frame, causing decode errors or visible artifacts when workers transcode chunks independently. Splitting strictly at clean GOP boundaries makes every ~10-second chunk self-contained and seamlessly stitchable.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A 60-minute (3,600 s) 4K video takes 180 minutes to transcode sequentially across 4 resolutions on 1 worker. If you split it into 10-second GOP chunks and dispatch them across a fleet of 180 identical workers (ignore 5 seconds of split/stitch overhead), approximately how long does wall-clock transcoding take, and why does priority scheduling 360p/720p first still help?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <ul>
+      <li><strong>Number of 10-second chunks:</strong> <code>3,600 s ÷ 10 s = 360 chunks</code>.</li>
+      <li><strong>Single-chunk transcode cost (4 rungs):</strong> <code>180 min (10,800 s) ÷ 360 chunks = 30 seconds/chunk</code> on 1 worker.</li>
+      <li><strong>With 180 workers running 2 waves (360 ÷ 180 = 2):</strong> <code>2 waves × 30 s + 5 s split/stitch = ~65 seconds total!</code> (Over a <strong>160x speedup</strong> from 3 hours down to ~1 minute!).</li>
+      <li><strong>Why prioritize 360p/720p first:</strong> Under heavy cluster load when worker queues back up, running fast baseline rungs first lets the creator publish playable SD/HD streams quickly instead of blocking behind heavy 4K AV1 encodes.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You notice that a creator's newly published 10-second viral meme video hit 1 million views in 10 minutes, causing severe write latency on the Video Metadata MySQL primary even though video bytes are served 99% from CDN. Diagnose the cause and fix it."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Diagnosis:</strong> Even though CDN serves video bytes, synchronous or unsharded view-counter increments (<code>UPDATE videos SET view_count = view_count + 1</code>) serialize on one single row's X-lock in MySQL (~<code>1,667</code> locks/s average, far higher in bursts), creating lock-wait pileups and saturating connection pools.</p>
+    <p><strong>Fix:</strong> Move view beacons onto an asynchronous Kafka + Flink tumbling-window aggregator (`5–10 s` windows) that deduplicates bot refreshes and flushes batch deltas randomly across <strong>100 sharded counter buckets</strong> (`video_counters_sharded`) per video, while caching aggregated totals in Redis (`TTL 15–30 s`) for read queries.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- **Resumable chunked uploads (`Content-Range`)** protect multi-gigabyte creator transfers over unreliable residential and cellular links.
+- **GOP-aligned Split-and-Stitch DAG pipelines** parallelize transcoding across stateless workers, delivering fast baseline playback (`360p/720p`) in seconds while heavy `4K AV1` encodes finish asynchronously.
+- **HLS/DASH ABR streaming** pairs with **Zipf-aware reactive Edge CDN caching (TinyLFU + Origin Shield)** to serve viral videos at edge speed without wasting CDN capacity on billions of cold long-tail uploads.
+- **Kafka/Flink deduplicated aggregation + sharded counter buckets** prevent hot-row database lock storms on viral premieres.
+</KeyTakeaways>

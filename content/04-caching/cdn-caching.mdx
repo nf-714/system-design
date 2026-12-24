@@ -1,0 +1,400 @@
+---
+title: "CDN Caching"
+description: "Optimize global read latency and origin offload with multi-tier CDN caching: HTTP Cache-Control directives, s-maxage, stale-while-revalidate math, ETag validation, Origin Shielding, cache key design, and safe purging."
+module: "04-caching"
+order: 11
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["dns", "http-and-https", "reverse-proxies", "content-delivery-networks", "ttl", "cache-invalidation", "cache-stampedes"]
+tags: ["caching", "cdn", "http-headers", "edge", "stale-while-revalidate", "cache-key"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Trace multi-tier edge caching across **Browser Cache**, **Anycast Edge PoPs**, **Origin Shield**, and **Origin Servers**.
+- Master HTTP caching semantics: `public` vs. `private`, `no-cache` vs. `no-store`, `max-age` vs. `s-maxage`, `stale-while-revalidate`, `stale-if-error`, and `ETag` / `304 Not Modified` validation.
+- Quantify edge hit timelines, `304` egress bandwidth savings, and Origin Shield burst collapse across hundreds of global PoPs.
+- Design clean **cache keys** (`Vary`, query-string stripping, content-hashed assets) and prevent catastrophic cross-user leaks and purge stampedes.
+
+## Introduction
+
+In Module 2, you saw how Content Delivery Networks (CDNs) route users via DNS and BGP Anycast to nearby Edge Points of Presence (PoPs). Even with a sub-millisecond Redis cluster inside `us-east-1`, a browser in Tokyo querying your origin directly still pays `180–250 ms` of speed-of-light round-trip latency plus TCP/TLS handshakes, while your origin pays expensive cloud egress fees for every byte delivered.
+
+**CDN Caching** extends your caching hierarchy all the way to the global network edge and the user's own browser. By encoding explicit freshness, revalidation, and privacy rules in HTTP headers (`Cache-Control`, `ETag`, `Vary`), you can serve static bundles, images, media segments, and cacheable public API responses in `10–25 ms` globally—while dropping origin traffic and egress costs by 90% to 99%.
+
+## The Problem Before the Solution
+
+Suppose you launch a global news and e-commerce storefront hosted in `us-east-1`. Initially, you point a CDN domain at your origin load balancer without carefully engineering cache headers or edge topology. Almost immediately, three things go wrong:
+
+1. **Broken freshness vs. zero caching:** Engineers serve `index.html` and JavaScript bundles with default long `max-age=86400`, causing users to load mismatched old HTML referencing deleted JS chunks after deploys—or they panic and set `Cache-Control: no-store` everywhere, turning the CDN into a dumb pass-through proxy with a `0%` hit rate!
+2. **Global purge stampede:** Every time editorial publishes a breaking update and issues an edge purge across `150` global PoPs, all `150` PoPs miss simultaneously and slam the origin with `150×` concurrent fetches—crashing origin servers during big news events.
+3. **Cache key fragmentation and PII leaks:** Query parameters like `?utm_source=twitter` and `?fbclid=...` fragment one popular article into 400 separate cache misses, or worse, an engineer accidentally returns `Cache-Control: public, s-maxage=300` on `/api/me` while setting a `Set-Cookie` header—causing User B in London to receive User A's cached account page!
+
+Mastering CDN caching means treating HTTP cache headers as a formal distributed contract across browsers, edge servers, and origins.
+
+## First-Principles Explanation
+
+### The Multi-Tier Edge Hierarchy
+
+A modern HTTP request traverses up to four caching layers before hitting origin compute:
+
+1. **Browser Private Cache (`max-age`):** Lives on the user's device. Hits take `0 ms` network RTT and consume zero CDN egress. Marked `private` for user-specific responses so shared proxies never store them.
+2. **Edge PoP Shared Cache (`s-maxage`):** Hundreds of globally distributed edge nodes near users (`10–25 ms` RTT). Only caches responses permitted for shared storage (`public` or `s-maxage` without disqualifying auth headers).
+3. **Origin Shield / Mid-Tier Cache:** A designated regional parent PoP placed right in front of your origin datacenter. Instead of `200` edge PoPs each fetching a cold miss independently from your origin, all `200` edge PoPs route misses through the single Origin Shield—turning `200` origin hits into **1**!
+4. **Origin Tier (API / Redis / Object Store):** Only executes when both edge PoPs and Origin Shield miss or revalidate.
+
+### HTTP `Cache-Control` Directives Explained Precisely
+
+Many production bugs stem from misunderstanding subtle `Cache-Control` semantics:
+
+- **`public` vs. `private`:** `private` allows only the user's browser to cache; CDNs must never store it. `public` allows shared CDN caching. (Requests carrying `Authorization` headers are non-cacheable by default in RFC 9111 unless explicitly overridden by `public` or `s-maxage`—be extraordinarily careful!).
+- **`no-store` vs. `no-cache`:** A notorious trap! `no-store` forbids caching anywhere (mandatory for banking details, auth tokens, PII). **`no-cache` DOES allow storing the response**, but requires revalidating with the origin (`If-None-Match` / `ETag`) before serving every time!
+- **`max-age=<N>` vs. `s-maxage=<M>`:** `max-age` governs all caches (browsers + CDNs). **`s-maxage` overrides `max-age` strictly for shared caches (CDNs)**! Setting `Cache-Control: public, max-age=60, s-maxage=3600` tells browsers to check back every minute (so you retain rapid update control) while letting the CDN shield the origin for a full hour!
+- **`immutable`:** Tells browsers never to send conditional revalidation requests (`F5` reload checks) before `max-age` expires—ideal for content-hashed assets like `/assets/app.8d3a1f.js`.
+- **`stale-while-revalidate=<W>` (RFC 5861):** After `s-maxage` expires, for the next `W` seconds the edge PoP **immediately serves the stale response** (`0 ms` origin wait!) while asynchronously revalidating in the background!
+- **`stale-if-error=<E>` (RFC 5861):** If the origin returns `500/502/503/504` or times out during revalidation, serve the stale copy for up to `E` seconds instead of surfacing an outage page to users.
+
+### Conditional Validation (`ETag` and `304 Not Modified`)
+
+When TTL expires (`age > s-maxage`), the CDN does not necessarily re-download a `2 MB` JSON feed or image. If the origin attached `ETag: "v18-9a2f"`, the edge sends `If-None-Match: "v18-9a2f"`. If the content is unchanged, the origin replies **`304 Not Modified`** with an empty body (`~400 bytes` of headers), resetting the CDN's freshness clock while saving 99%+ of payload egress!
+
+### Cache Key Design & Normalization
+
+By default, a CDN keys entries by `(Scheme, Host, Path, Sorted-or-Raw QueryString)`. Two classic levers make or break your hit ratio:
+
+1. **Strip Marketing Query Parameters:** Ignore `utm_*`, `fbclid`, `gclid`, and `ref` inside your CDN cache key config so every visitor hits the canonical `/articles/system-design` entry.
+2. **Respect `Vary` Judiciously:** `Vary: Accept-Encoding` splits the cache cleanly into `gzip` and `br` (2 variants). By contrast, `Vary: User-Agent` creates thousands of fragmented variants (collapsing hit rate from 97% to 12%), and `Vary: Cookie` effectively disables shared caching completely!
+
+## Practical Worked Examples
+
+Let's trace exact timing math for `s-maxage` + `stale-while-revalidate` + `304` validation, and quantify **Origin Shield** burst collapse.
+
+<Calculation title="Cache-Control Lifecycle & 304 Egress Bandwidth Math" summary="0-60s Browser · 60-300s Edge · 300-900s SWR · 99.84% egress saved on 304">
+Header emitted by Origin for a 250 KB (250,000 byte) public JSON catalog:
+  Cache-Control: public, max-age=60, s-maxage=300, stale-while-revalidate=600, stale-if-error=3600
+  ETag: "catalog-v42"
+
+Timeline from initial cache fill at t = 0 s:
+1. 0 s ≤ t ≤ 60 s (Browser Fresh):
+   - Repeat browser visits hit local disk/memory cache (0 ms RTT, 0 edge traffic).
+2. 60 s < t ≤ 300 s (Edge Fresh):
+   - Browser expires at 60 s and calls Edge PoP. Edge sees Age < s-maxage (300 s).
+   - Edge serves 200 OK directly from PoP RAM (~15 ms RTT). Origin QPS = 0.
+3. 300 s < t ≤ 900 s (Stale-While-Revalidate Window = 300 + 600 = 900 s):
+   - At t = 315 s, a user requests the catalog. Edge sees Age = 315 s (stale by 15 s, within 600 s SWR).
+   - Edge IMMEDIATELY serves cached 250 KB payload to user (~15 ms, zero stall!).
+   - Edge fires 1 async background check to Origin: `If-None-Match: "catalog-v42"`.
+   - If Origin responds `304 Not Modified` (~400 bytes HTTP headers, no body):
+     Bandwidth saved vs. full 250 KB transfer = (250,000 - 400) / 250,000 = 99.84%!
+     Edge resets Age = 0 for another 300 s fresh cycle.
+4. t > 900 s (Hard Edge Expiry):
+   - Next visitor waits synchronously for Origin fetch—UNLESS Origin returns 5xx, in which case `stale-if-error=3600` serves stale until t = 3,900 s (300 + 3600).
+</Calculation>
+
+Now calculate how an **Origin Shield** prevents a multi-PoP cache purge burst from overwhelming your origin datacenter:
+
+<Calculation title="Origin Shield Burst Collapse Across 150 Global PoPs" summary="75,000 origin hits (37.5 GB) -> 500 origin hits (250 MB) — 150x reduction">
+Suppose a storefront deploys an update purging 500 popular catalog assets across 150 global Edge PoPs.
+Average asset size = 500 KB (0.5 MB).
+
+Without Origin Shield (150 Edge PoPs independently miss & collapse locally):
+- Each of the 150 PoPs sends 1 miss per asset to Origin = 150 * 500 = 75,000 origin requests!
+- Origin egress burst = 75,000 * 0.5 MB = 37,500 MB = 37.5 GB transferred out of Origin!
+
+With Origin Shield (1 Regional Shield PoP collapsing misses from all 150 Edge PoPs):
+- All 150 Edge PoPs forward cold misses to the single Origin Shield PoP (with request collapsing).
+- Origin Shield forwards only 1 request per asset to Origin = 1 * 500 = 500 origin requests!
+- Origin egress burst = 500 * 0.5 MB = 250 MB (a 150x reduction in both origin QPS and origin egress bills!).
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Follow a single user request from Tokyo when an edge entry enters its `stale-while-revalidate` window:
+
+1. **Content-Hashed Asset vs. Dynamic HTML Shell:** The browser loads `/products/shoes` (HTML/JSON with `max-age=60, s-maxage=300, stale-while-revalidate=600`), which references immutable hashed scripts `/static/app.9c42e1.js` (`max-age=31536000, immutable`).
+2. **Anycast Edge Routing:** DNS resolves `shop.example.com` to the Tokyo Edge PoP (`12 ms` RTT).
+3. **Cache Key Normalization:** The edge node strips `?utm_campaign=fall` from the URL, checks `Accept-Encoding: br`, and computes canonical key `https://shop.example.com/products/shoes|br`.
+4. **SWR Evaluation:** The entry in Tokyo PoP is `340 s` old (`> s-maxage 300 s`, `<= 300 + 600 s`). Tokyo returns `200 OK` with `X-Cache: STALE` immediately (`12 ms` total!).
+5. **Shielded Async Revalidation:** In the background, Tokyo PoP sends an asynchronous `If-None-Match` request to the US-East Origin Shield PoP. If Ashburn Shield already refreshed the object `20 seconds` ago from another user in Europe, Shield answers immediately from its own cache without touching Virginia origin servers! Otherwise Shield collapses concurrent PoP checks and sends 1 revalidation to Origin.
+
+## Architecture Diagram
+
+First, view the **Multi-Tier CDN Hierarchy** showing Browser, Anycast Edge PoPs, Origin Shield, Origin Compute, and Tag-Based Purge Control:
+
+<ArchitectureDiagram
+  title="Multi-Tier CDN Edge, Origin Shield, and Surrogate-Key Purge Architecture"
+  caption="Anycast Edge PoPs absorb global traffic near users while an Origin Shield tier collapses multi-PoP cold misses before reaching the origin cluster; Surrogate-Key soft purges trigger zero-stampede background revalidations."
+>
+```mermaid
+flowchart LR
+  User["Global Users (Browser Private Cache)"] -->|"Anycast TLS (10-25ms)"| Edge1["Tokyo Edge PoP (Request Collapsing)"]
+  User2["EU Users (Browser Private Cache)"] -->|"Anycast TLS"| Edge2["Frankfurt Edge PoP (Request Collapsing)"]
+  Edge1 -->|"PoP Miss / Async SWR"| Shield["Origin Shield PoP (Regional Collapse)"]
+  Edge2 -->|"PoP Miss / Async SWR"| Shield
+  Shield -->|"1 Collapsed Fetch / ETag 304"| Origin["Origin LB + API / Object Storage"]
+  Origin -.->|"Soft Purge by Surrogate-Key"| PurgeAPI["CDN Purge Control Plane"]
+  PurgeAPI -.->|"Mark Stale (Trigger SWR)"| Edge1
+  PurgeAPI -.->|"Mark Stale (Trigger SWR)"| Edge2
+  PurgeAPI -.->|"Mark Stale"| Shield
+```
+</ArchitectureDiagram>
+
+Now examine the exact **SWR + Conditional `304` Revalidation Sequence** between Browser, Edge PoP, and Origin Shield:
+
+<ArchitectureDiagram
+  title="Stale-While-Revalidate and ETag 304 Edge Validation Flow"
+  caption="During the stale-while-revalidate window, the Edge PoP serves the user immediately in milliseconds and refreshes asynchronously using ETag conditional validation."
+>
+```mermaid
+sequenceDiagram
+  participant Browser as User Browser
+  participant Edge as Tokyo Edge PoP
+  participant Shield as Origin Shield / Origin
+
+  Browser->>Edge: 1. GET /catalog (Browser max-age=60 expired)
+  Edge->>Edge: 2. Inspect Age=315s (above s-maxage 300, within SWR 900)
+  Edge-->>Browser: 3. Immediate 200 OK (250 KB stale hit, ~15ms)
+  Edge->>Shield: 4. Async GET /catalog + If-None-Match v42
+  Shield-->>Edge: 5. 304 Not Modified (400 B headers, Age reset to 0)
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Browser Cache:** Holds private or short-TTL resources locally; honors `max-age` and `immutable` (ignoring `s-maxage`).
+- **Anycast Edge PoPs:** Terminate TLS close to users, normalize cache keys, enforce `s-maxage`, serve `stale-while-revalidate` responses instantaneously, and coalesce concurrent local PoP misses.
+- **Origin Shield:** Single regional aggregator preventing `N` PoPs from multiplying cold-start origin fetches by `N`.
+- **Purge Control Plane:** Issues instant hard purges (for emergency takedowns/security fixes) or **soft purges** (marking entries stale so subsequent traffic refreshes via SWR cleanly without latency spikes).
+
+### Communication Patterns, Scaling, and Failure Behavior
+
+- **Communication patterns:** Persistent HTTP/2 or HTTP/3 (QUIC) connections from users to Edge, and pooled persistent connections from Edge -> Shield -> Origin eliminate repeated TCP/TLS handshakes.
+- **Scaling behavior:** Adding more global Edge PoPs improves user proximity without increasing origin load because Origin Shield caps cold fan-out at `O(1)` per asset!
+- **Failure behavior:** If Origin servers go completely dark during a deployment failure, `stale-if-error=3600` instructs Edge PoPs and Origin Shield to continue serving valid cached copies for an hour instead of failing user checkouts or content pages.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="CDN Caching Strategy Comparison"
+  caption="Edge policies balance origin offload, global update speed, tail latency during revalidation, and cross-user safety."
+>
+
+| Edge Policy Pattern | Origin Offload | Propagation / Update Delay | Tail Latency (`p99`) | Leak / Staleness Risk | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`no-store` (Pass-Through)** | `0%` (Origin handles all requests) | Instant (`0 ms`) | High (full WAN RTT + origin time) | Lowest (never cached) | Auth endpoints, banking, checkout mutations |
+| **Content-Hashed + `immutable` (`1 yr`)** | `99.9%+` | Instant via new HTML filename | Ultra-low (`0 ms` repeat visits) | Zero stale version mismatch | JS/CSS bundles, versioned media assets |
+| **`max-age=60, s-maxage=300, stale-while-revalidate=600`** | `95–99%` | Up to `60s` browser + `300s` edge | Ultra-low (async refresh!) | Low (bounded short TTL) | Public landing pages, product catalogs, blogs |
+| **`no-cache` + `ETag` (`304`)** | Bandwidth `99%`, QPS `0%` saved | Instant (`0 ms` stale) | Pays origin RTT on every request | Zero staleness | Frequently changing public JSON needing strict freshness |
+| **Long `s-maxage` + Surrogate-Key Soft Purge** | `99%+` | `~1–5 s` global purge + SWR | Ultra-low (soft purge avoids cold stall) | Moderate if purge webhook fails | High-scale CMS, e-commerce product pages, docs |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified CDN standards & providers:** **Cloudflare**, **Fastly** (built atop Varnish/VCL), and **AWS CloudFront** all implement **Origin Shielding**, **Edge Request Collapsing**, **`Surrogate-Control`** (an internal CDN-only cache header stripped before forwarding to browsers, avoiding `s-maxage` leaks to intermediate ISP proxies), **`Surrogate-Key`** tag purges, and RFC 5861 **`stale-while-revalidate` / `stale-if-error`**.
+- **Verified real-world failure class:** Multiple high-profile outages across major SaaS apps have occurred when misconfigured CDN rules cached HTTP responses containing `Set-Cookie` or personalized account payloads without `Cache-Control: private, no-store`, serving private session profiles to other customers across shared Edge PoPs.
+- **Teaching simplification:** Note that in RFC 9111 HTTP caching, if a response contains `Authorization` on the request, shared caches must *not* store it unless explicit directives (`public`, `s-maxage`, or `must-revalidate`) permit it—and browsers evaluate `max-age` independently of `s-maxage`. In production, many teams combine `Cache-Control: private, max-age=0, must-revalidate` for user-personalized SSR shells while offloading public sub-fragments and hashed assets to the CDN.
+
+## Code / Pseudocode Example
+
+Below is TypeScript implementing (1) a **fail-safe origin HTTP cache header builder** that refuses to emit `public` / `s-maxage` if sensitive headers (`Authorization` or `Set-Cookie`) are present, and (2) an **edge cache decision evaluator** modeling `s-maxage`, `stale-while-revalidate`, `stale-if-error`, and `ETag` (`304 Not Modified`).
+
+```ts
+export interface CachePolicyInput {
+  visibility: "public" | "private" | "no-store";
+  browserMaxAgeSec?: number;
+  cdnSMaxAgeSec?: number;
+  staleWhileRevalidateSec?: number;
+  staleIfErrorSec?: number;
+  immutable?: boolean;
+  varyHeaders?: string[];
+  etag?: string;
+}
+
+export function buildSafeCacheHeaders(
+  policy: CachePolicyInput,
+  context: { hasAuthHeader: boolean; setsCookie: boolean },
+): Record<string, string> {
+  // Hard safety guardrail: never allow shared caching on authenticated or cookie-setting responses
+  if (
+    policy.visibility === "no-store" ||
+    (policy.visibility === "public" && (context.hasAuthHeader || context.setsCookie))
+  ) {
+    return {
+      "Cache-Control": "private, no-store",
+      Vary: "Authorization, Cookie",
+    };
+  }
+
+  const directives: string[] = [policy.visibility];
+
+  if (policy.browserMaxAgeSec !== undefined) {
+    directives.push(`max-age=${Math.max(0, policy.browserMaxAgeSec)}`);
+  }
+  if (policy.visibility === "public" && policy.cdnSMaxAgeSec !== undefined) {
+    directives.push(`s-maxage=${Math.max(0, policy.cdnSMaxAgeSec)}`);
+  }
+  if (policy.staleWhileRevalidateSec && policy.visibility === "public") {
+    directives.push(`stale-while-revalidate=${policy.staleWhileRevalidateSec}`);
+  }
+  if (policy.staleIfErrorSec) {
+    directives.push(`stale-if-error=${policy.staleIfErrorSec}`);
+  }
+  if (policy.immutable) {
+    directives.push("immutable");
+  }
+
+  const headers: Record<string, string> = {
+    "Cache-Control": directives.join(", "),
+  };
+
+  if (policy.etag) {
+    headers.ETag = policy.etag;
+  }
+  if (policy.varyHeaders && policy.varyHeaders.length > 0) {
+    headers.Vary = policy.varyHeaders.join(", ");
+  }
+
+  return headers;
+}
+
+export interface EdgeCacheEntry {
+  body: string;
+  etag: string;
+  storedAtSec: number;
+  sMaxAgeSec: number;
+  swrSec: number;
+  sieSec: number;
+}
+
+export type EdgeDecision =
+  | { status: "HIT_FRESH"; body: string; ageSec: number }
+  | { status: "HIT_STALE_REVALIDATE"; body: string; ageSec: number }
+  | { status: "HIT_304_NOT_MODIFIED"; etag: string }
+  | { status: "MISS_FETCH_ORIGIN" };
+
+export function evaluateEdgeCache(
+  entry: EdgeCacheEntry | null,
+  requestIfNoneMatch: string | undefined,
+  nowSec: number,
+): EdgeDecision {
+  if (!entry) {
+    return { status: "MISS_FETCH_ORIGIN" };
+  }
+
+  const ageSec = Math.max(0, nowSec - entry.storedAtSec);
+
+  // Fresh inside s-maxage window
+  if (ageSec <= entry.sMaxAgeSec) {
+    if (requestIfNoneMatch && requestIfNoneMatch === entry.etag) {
+      return { status: "HIT_304_NOT_MODIFIED", etag: entry.etag };
+    }
+    return { status: "HIT_FRESH", body: entry.body, ageSec };
+  }
+
+  // Within stale-while-revalidate window: serve stale immediately + trigger async origin check
+  if (ageSec <= entry.sMaxAgeSec + entry.swrSec) {
+    return { status: "HIT_STALE_REVALIDATE", body: entry.body, ageSec };
+  }
+
+  return { status: "MISS_FETCH_ORIGIN" };
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `buildSafeCacheHeaders` validates visibility against request/response security context (`hasAuthHeader`, `setsCookie`) and emits canonical `Cache-Control`, `ETag`, and `Vary` headers. `evaluateEdgeCache` determines whether an edge object is fresh, eligible for `304`, inside its `stale-while-revalidate` window, or expired.
+- **Design rationale:** Centralizing header construction behind a security guardrail makes accidental PII leaks structurally impossible even when individual route handlers misconfigure `visibility: "public"`.
+- **Limitations:** Real HTTP/CDN caching also checks `Age` headers from upstream proxies, `Cache-Control: no-cache` / `max-age=0` client request directives, HTTP method rules (`GET`/`HEAD` only by default), and response status codes (default-cacheable codes like `200`, `301`, `404` vs. non-cacheable `5xx`).
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Never Mark Responses Carrying Set-Cookie or Personal PII as Public">
+Even if a route only intends to cache layout HTML, attaching a user-specific <code>Set-Cookie: session=...</code> header onto a <code>public, s-maxage=300</code> response can hand User A's session cookie to thousands of other visitors through the Edge PoP! Always strip cookies on public endpoints or enforce <code>private, no-store</code>.
+</Warning>
+
+- **Believing `Cache-Control: no-cache` disables caching:** `no-cache` *stores* the payload in browser/CDN caches and forces conditional origin validation on each request. To forbid storage completely (e.g., medical or financial endpoints), you must send `no-store`.
+- **Caching `index.html` with `immutable` or long `max-age`:** If `index.html` stays cached in browsers for 24 hours while new deploys replace `app.oldhash.js` with `app.newhash.js`, returning visitors load old HTML referencing missing 404 JS bundles! Keep HTML shells at `max-age=0, s-maxage=60, stale-while-revalidate=300` while setting `max-age=31536000, immutable` on hashed JS/CSS assets.
+- **Including `Vary: User-Agent` or unstripped tracking params:** Splitting cache buckets on every browser patch version or `?fbclid=...` token destroys edge hit ratios.
+
+## Failure Scenarios
+
+1. **Global Hard Purge Stampede:** An engineer runs `PURGE /*` across `200` Edge PoPs right before a promotional email blast, without Origin Shield or soft-purge enabled. All `200` PoPs simultaneously forward cold misses into Origin, causing `504` timeouts. **Mitigation:** Enable Origin Shield, use **soft purge** (`stale` instead of `delete`) paired with `stale-while-revalidate`, and purge by granular `Surrogate-Key` tags rather than wildcard `/*`.
+2. **Version Skew Across Static Assets During Rolling Deploy:** Pod Group A serves new `index.html` pointing to `app.v2.js`, while Pod Group B (not yet drained) receives the CDN miss for `app.v2.js` and returns `404`—and the CDN caches that `404` for 5 minutes! **Mitigation:** Upload hashed static assets to Object Storage/CDN *before* switching application traffic, and configure short or zero negative TTL (`404` caching `<= 5 s`) on asset origins.
+3. **Origin Outage Overrunning Edge TTL:** If `s-maxage=60` expires during a 10-minute origin outage without `stale-if-error`, every Edge PoP turns into `502 Bad Gateway` immediately. **Mitigation:** Include generous `stale-if-error=3600` on public cacheable routes.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="You want returning users' browsers to revalidate your homepage HTML after at most 30 seconds, while allowing your CDN Edge PoPs to serve cached copies for 10 minutes (and serve stale copies asynchronously for another 30 minutes while refreshing). Which Cache-Control header achieves this?"
+  options={[
+    "Cache-Control: private, max-age=30, s-maxage=600, stale-while-revalidate=1800",
+    "Cache-Control: public, max-age=30, s-maxage=600, stale-while-revalidate=1800",
+    "Cache-Control: public, no-store, s-maxage=600",
+    "Cache-Control: public, max-age=600, immutable",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — <code>public, max-age=30, s-maxage=600, stale-while-revalidate=1800</code>.</strong></p>
+    <p><code>public</code> permits shared CDN storage; <code>max-age=30</code> tells browsers to consider it fresh for 30 s; <code>s-maxage=600</code> overrides <code>max-age</code> exclusively for shared CDN caches (10 min); and <code>stale-while-revalidate=1800</code> allows instant stale responses while refreshing asynchronously for the next 30 min. Option A breaks CDN caching because <code>private</code> forbids shared caches.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A CDN serves a 400 KB public JSON API response with Cache-Control: public, max-age=0, s-maxage=120, stale-while-revalidate=300 and ETag: 'v9'. At t = 150 s, 200 users in Singapore hit the Singapore Edge PoP simultaneously. Describe what happens for the 200 users and calculate the origin bandwidth consumed if the origin responds 304 Not Modified (500 bytes)."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <ul>
+      <li><strong>User experience:</strong> At <code>t = 150 s</code>, <code>Age = 150 s</code> falls between <code>s-maxage (120 s)</code> and <code>120 + 300 = 420 s</code>. All 200 users in Singapore receive an <strong>immediate 200 OK stale hit</strong> from the Singapore Edge PoP with zero origin wait!</li>
+      <li><strong>Origin request & bandwidth:</strong> With edge request collapsing, Singapore PoP sends <strong>1</strong> asynchronous conditional <code>If-None-Match: "v9"</code> check to Origin Shield/Origin. Origin returns <code>304 Not Modified</code> (<code>500 bytes</code> instead of <code>400,000 bytes</code>—saving <strong>99.875%</strong> of payload egress!).</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain why setting `Vary: Accept-Encoding` improves CDN caching while setting `Vary: Cookie` or `Vary: User-Agent` destroys cache effectiveness."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><code>Vary</code> tells the CDN to include listed request headers as dimensions of the cache key. <code>Accept-Encoding</code> has very low cardinality (typically just <code>br</code>, <code>gzip</code>, or uncompressed—2–3 variants), preserving a 99% hit rate while avoiding serving compressed bytes to an incompatible client.</p>
+    <p>By contrast, <code>User-Agent</code> has tens of thousands of unique OS/browser strings and <code>Cookie</code> is unique per user session—fragmenting every single URL into thousands or millions of distinct cache buckets and collapsing shared hit rates near 0%.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="scenario"
+  difficulty="advanced"
+  prompt="After a frontend deployment, users who have visited your site previously get blank screens with `404 Not Found` errors for `/assets/main.a1b2c3.js`, even though `/assets/main.f9e8d7.js` is live on your CDN. Diagnose the caching bug and prescribe the exact fix for both HTML and JS assets."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Diagnosis:</strong> The browser (or CDN) cached <code>index.html</code> with a long TTL (referencing the old bundle <code>main.a1b2c3.js</code>), while the new deployment deleted old asset files from origin/object storage.</p>
+    <p><strong>Exact fix:</strong></p>
+    <ul>
+      <li><strong>JS/CSS hashed bundles:</strong> Serve with <code>Cache-Control: public, max-age=31536000, immutable</code>, and retain previous deploys' hashed assets in S3/Object Storage for at least 7–30 days so older open tabs never 404.</li>
+      <li><strong>HTML entrypoint (<code>index.html</code>):</strong> Never mark immutable! Serve with <code>Cache-Control: public, max-age=0, must-revalidate</code> (or <code>max-age=0, s-maxage=60, stale-while-revalidate=300</code> with deploy-time CDN purge) so browsers always pick up the newest asset manifest promptly.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- Extend caching across **Browser (`max-age`) -> Anycast Edge PoP (`s-maxage`) -> Origin Shield** to cut global latency to `10–25 ms` and collapse multi-PoP origin bursts by `N×`.
+- Pair **`s-maxage` + `stale-while-revalidate` + `stale-if-error` + `ETag`** to achieve near-zero tail latency on edge refreshes and resilience during origin outages.
+- Keep cache keys canonical by stripping tracking query parameters, restricting `Vary` to low-cardinality headers (`Accept-Encoding`), and using **content-hashed filenames (`immutable`)** for static bundles alongside short/revalidated HTML shells.
+- Never allow `public` / `s-maxage` on responses containing `Set-Cookie`, `Authorization`, or user PII—enforce `private, no-store` programmatically.
+</KeyTakeaways>

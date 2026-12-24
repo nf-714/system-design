@@ -1,0 +1,371 @@
+---
+title: "High-Level Design vs. Low-Level Design"
+description: "Separate macro distributed topology (HLD) from micro code, concurrency, and schema design (LLD), and learn how both levels depend on each other in production."
+module: "01-fundamentals"
+order: 2
+difficulty: "beginner"
+readingTime: 13
+prerequisites: ["what-is-system-design"]
+tags: ["fundamentals", "hld", "lld", "architecture", "modularity", "concurrency"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish **High-Level Design (HLD)** responsibilities from **Low-Level Design (LLD)** responsibilities without treating either as optional.
+- Map how macro architectural boundaries (services, queues, caches, partitions) constrain micro-level interfaces, locking, and data structures.
+- Identify failures caused by strong HLD paired with broken LLD—and vice versa.
+- Translate a product feature into both an end-to-end system topology and clean, concurrency-safe module contracts.
+
+## Introduction
+
+When engineers hear "system design," they often picture boxes labeled *Load Balancer*, *API Gateway*, *Redis*, and *PostgreSQL*. That macro view is **High-Level Design (HLD)**: the blueprint of how networked components interact across machines, zones, and storage engines to meet scale and reliability goals.
+
+Yet distributed boxes cannot run on diagrams alone. Inside every API node, worker, and library lies **Low-Level Design (LLD)**: the structure of classes, interfaces, state transitions, thread/async concurrency controls, error hierarchies, and database table schemas that make each component correct, testable, and maintainable.
+
+Think of building a commercial airport. HLD decides how many runways exist, where fuel depots sit, how baggage flows between terminals, and what happens if one runway closes. LLD designs the braking hydraulics inside each landing gear, the state machine controlling runway signal lights, and the baggage scanner's error-handling code. A flawless terminal layout still crashes planes if the landing-gear locking mechanism has a race condition.
+
+## The Problem Before the Solution
+
+Consider an engineering team building a **concert ticket reservation platform** expecting 40,000 concurrent buyers during a major tour drop.
+
+Two teams approach the design from opposite extremes:
+
+1. **The "HLD-Only" Failure:** Team A spends weeks building a multi-region load balancer, Kubernetes autoscaling, Redis clusters, and Kafka event pipelines. However, inside the reservation service, a junior developer writes a naive read-then-write check (`SELECT status FROM seats` followed by `UPDATE seats SET status = 'HELD'`). Under 2,000 concurrent requests hitting the same row of front-row seats, two requests read `AVAILABLE` within the same millisecond and both confirm the same seat. Scale amplified the bug instead of preventing it.
+2. **The "LLD-Only" Failure:** Team B crafts immaculate domain-driven TypeScript modules with clean Strategy patterns, unit tests, and an in-memory `ReentrantLock` guaranteeing zero double-bookings inside one Node.js or JVM process. On launch day, traffic forces an autoscaler to spin up 12 API replicas. Each replica has its own isolated memory lock, so two buyers hitting Replica 1 and Replica 7 still double-book the exact same seat—and the single shared database collapses under unindexed full-table scans.
+
+Neither HLD nor LLD is sufficient alone. Correct systems align macro boundaries with micro invariants.
+
+## First-Principles Explanation
+
+HLD and LLD operate at two different **scopes of abstraction** and **failure domains**:
+
+- **High-Level Design (Macro Architecture):** Governs **inter-process and cross-network** boundaries. Its vocabulary includes protocols (HTTP, gRPC, WebSockets), traffic routing, data replication, partitioning/sharding, caching layers, asynchronous decoupling, durability guarantees, and blast-radius isolation. Its primary physics are network round-trip latency, disk/memory throughput, machine crashes, and network partitions.
+- **Low-Level Design (Micro Architecture):** Governs **intra-process and module-level** structure. Its vocabulary includes domain models, interface seams, dependency inversion, SOLID boundaries, finite state machines, thread/lock safety, memory layouts, and exact SQL/index definitions. Its primary physics are CPU cache lines, lock contention, race conditions, garbage collection, and cognitive maintainability.
+
+<Callout type="info" title="The Boundary Where HLD Meets LLD">
+Database schemas, API request/response contracts, idempotency keys, and retry policies sit right on the seam between HLD and LLD. For instance, choosing **optimistic concurrency control** (a `version` column in SQL) is an LLD schema and query pattern that directly enables stateless horizontal scaling in HLD.
+</Callout>
+
+Notice how the two layers interact bi-directionally:
+
+1. **HLD constrains LLD:** If HLD runs 20 stateless API containers behind a round-robin load balancer, LLD *cannot* rely on an in-memory mutex or local `Map` to enforce uniqueness across users. State coordination must move to a database constraint, conditional write, or distributed lease.
+2. **LLD enables HLD:** If LLD leaks database-driver internals into every business handler or performs `N + 1` sequential queries inside a loop, no amount of HLD load balancing will keep `p99` latency under budget.
+
+## Practical Worked Examples
+
+Let's examine concrete numbers for the ticket reservation system to see how HLD sizing and LLD lock design interact directly.
+
+<WorkedExample title="Quantifying HLD Throughput vs. LLD Contention">
+Suppose a flash sale draws **12,000 requests/second** targeting **200 hot front-row seats** during the first 10 seconds, while **8,000 requests/second** browse general admission inventory across 50,000 seats.
+
+- **HLD question:** Can one database connection pool and a fleet of API pods handle 20,000 total QPS?
+- **LLD question:** What happens inside the database transaction and application service when 60 requests/second hit the *exact same* seat row (`12,000 ÷ 200 = 60 req/s per hot seat`)?
+</WorkedExample>
+
+<Calculation title="Latency Budget & Serialization Math" summary="120 ms E2E budget · 500 ops/sec per locked row ceiling">
+End-to-End HLD Request Budget (Checkout Hold):
+- Client to Edge/CDN + TLS + Load Balancer = 25 ms
+- API Gateway auth + rate limit check = 10 ms
+- API Compute logic + serialization = 5 ms
+- Primary DB conditional UPDATE + commit (multi-AZ sync) = 15 ms
+- Cache invalidation / queue emit = 5 ms
+Total nominal HLD latency = 25 + 10 + 5 + 15 + 5 = 60 ms (leaving 60 ms headroom for a 120 ms SLA)
+
+LLD Contention Ceiling on a Single Locked Seat:
+- If an LLD transaction holds a pessimistic row lock (`SELECT ... FOR UPDATE`) while calling an external payment API taking 200 ms:
+  Max throughput for that single row = 1,000 ms ÷ 200 ms = 5 transactions/second
+  At 60 incoming requests/second for that seat, 55 requests queue up per second -> 550 waiting threads in 10 seconds -> connection pool exhaustion!
+
+- If LLD instead uses a fast atomic conditional update (state transition in DB taking 2 ms, calling payment AFTER acquiring a time-boxed HOLD):
+  Max throughput per seat row = 1,000 ms ÷ 2 ms = 500 attempts/second
+  1 winner succeeds; 59 losers fail cleanly in 2 ms with HTTP 409 Conflict!
+</Calculation>
+
+Look at what that math proves: no Kubernetes cluster (HLD) can rescue a 200 ms lock hold (LLD). Changing the LLD state transition (`AVAILABLE -> HELD` before external payment I/O) raises per-row capacity by **100×** (from 5/s to 500/s) and prevents thread exhaustion across the entire HLD fleet.
+
+## Step-by-Step Walkthrough
+
+When approaching any new system—whether at work or in a technical interview—walk deliberately from HLD down to LLD without blurring the two:
+
+1. **Step 1 — Establish HLD Scope & Traffic Profile:** Clarify users, QPS, durability, and latency SLAs. Sketch the top-level components: clients, edge/API gateway, stateless services, caches, authoritative stores, and async brokers.
+2. **Step 2 — Define Component Interfaces & Data Ownership:** Before detailing classes, assign clear ownership: *Which service owns seat inventory? Which store is the source of truth?* Define the network API contract (`POST /reservations` with `Idempotency-Key`).
+3. **Step 3 — Design the LLD State Machine & Invariants:** Inside the owning service, model valid states (`AVAILABLE -> HELD -> CONFIRMED` or `EXPIRED`). Ensure invalid transitions (e.g., `CONFIRMED -> HELD`) are impossible at the code and schema boundary.
+4. **Step 4 — Align LLD Persistence with HLD Scaling:** Replace in-process locks with atomic database primitives (`UPDATE seats SET status = 'HELD', version = version + 1 WHERE id = $1 AND status = 'AVAILABLE' AND version = $2`), and separate slow external calls (payments, emails) outside database locks.
+5. **Step 5 — Verify Cross-Boundary Failure Handling:** Trace what happens when an API pod crashes mid-hold (HLD failure) via LLD TTL expiration (`expires_at`) and idempotent retries.
+
+## Architecture Diagram
+
+The two diagrams below contrast the **HLD network topology** (left-to-right data flow across infrastructure tiers) with the **LLD internal module boundaries** inside the Reservation Service.
+
+<ArchitectureDiagram
+  title="HLD View: Distributed Reservation Topology"
+  caption="HLD defines network boundaries, load balancing, authoritative relational persistence, and async event offloading across independent failure domains."
+>
+
+```mermaid
+flowchart LR
+  Client["Buyer App (Web & Mobile)"] --> Gateway["API Gateway (TLS & Rate Limit)"]
+  Gateway --> API1["Reservation Pod 1 (Stateless)"]
+  Gateway --> API2["Reservation Pod 2 (Stateless)"]
+  API1 --> Redis["Redis Cluster (Hot Inventory Cache)"]
+  API2 --> Redis
+  API1 --> PrimaryDB["Primary Postgres (Authoritative Seat Locks)"]
+  API2 --> PrimaryDB
+  API1 --> Queue["Event Queue (Payment & Receipt Jobs)"]
+  Queue --> Worker["Notification & Payment Workers"]
+```
+
+</ArchitectureDiagram>
+
+<ArchitectureDiagram
+  title="LLD View: Internal Module & Repository Contracts"
+  caption="LLD defines domain entities, interface seams, state transitions, and repository adapters inside each stateless Reservation Pod."
+>
+
+```mermaid
+classDiagram
+  class ReservationController {
+    +holdSeat(req: HoldSeatRequest) HttpResponse
+    +confirmSeat(req: ConfirmRequest) HttpResponse
+  }
+  class ReservationService {
+    -seatRepo: SeatRepository
+    -idempotencyStore: IdempotencyStore
+    -eventPublisher: DomainEventPublisher
+    +attemptHold(seatId: string, userId: string, idemKey: string) HoldResult
+  }
+  class SeatRepository {
+    <<interface>>
+    +tryAcquireHold(seatId: string, userId: string, expectedVersion: number, expiresAt: Date) boolean
+  }
+  class PostgresSeatRepository {
+    +tryAcquireHold(seatId: string, userId: string, expectedVersion: number, expiresAt: Date) boolean
+  }
+  class SeatState {
+    <<enumeration>>
+    AVAILABLE
+    HELD
+    CONFIRMED
+  }
+  ReservationController --> ReservationService
+  ReservationService --> SeatRepository
+  SeatRepository <|.. PostgresSeatRepository
+  ReservationService ..> SeatState
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities, Flow, and Failure Behavior
+
+- **HLD Layer Responsibilities:** The API Gateway terminates TLS and enforces per-user rate limits so flash-sale bots cannot saturate pod threads. Stateless Reservation Pods execute domain logic without local state, allowing horizontal scaling. PostgreSQL acts as the single authoritative arbiter of seat ownership, while the event queue decouples email/receipt generation.
+- **Data & Communication Flow:** Synchronous HTTP/JSON enters the gateway, routes over persistent keep-alive connections to a pod, executes a single conditional SQL update in PostgreSQL, and publishes a compact `seat.held` message asynchronously.
+- **LLD Layer Responsibilities:** `ReservationController` handles HTTP parsing and status code mapping (`201`, `409`, `429`). `ReservationService` orchestrates idempotency checks and domain transitions against the abstract `SeatRepository` interface. `PostgresSeatRepository` encapsulates SQL queries and optimistic version checks, keeping SQL dialect details out of business logic.
+- **Scaling & Failure Behavior:** Adding 10 more Reservation Pods scales HTTP parsing and JSON validation linearly (HLD), while atomic `WHERE status = 'AVAILABLE'` predicates in `PostgresSeatRepository` ensure correctness regardless of which pod handles the request (LLD). If a pod crashes right after holding a seat, `expiresAt` ensures a background sweeper or lazy expiry query releases the seat automatically.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="HLD vs. LLD Focus Areas and Interaction Trade-Offs"
+  caption="Mature system engineers balance macro infrastructure choices against micro code complexity."
+>
+
+| Dimension | High-Level Design (HLD) | Low-Level Design (LLD) | Key Engineering Trade-Off |
+| :--- | :--- | :--- | :--- |
+| **Primary Scope** | Services, storage, caches, queues, networks | Classes, interfaces, state machines, algorithms, schemas | Over-investing in HLD hides race bugs; over-investing in LLD ignores network bottlenecks |
+| **Concurrency Model** | Partitioning, distributed locks, consensus, async queues | Mutexes, atomics, actor mailboxes, SQL optimistic/pessimistic locks | Distributed locks add network RTT; local locks fail across horizontal replicas |
+| **Change Velocity** | Expensive to refactor (data migrations, cross-team APIs) | Cheap to refactor behind clean module interfaces | Wrong HLD storage engine hurts for years; messy LLD slows daily feature work |
+| **Testing Strategy** | Load tests, chaos injection, failover drills | Unit tests, contract tests, concurrency stress tests | Unit tests cannot catch network partition bugs; chaos tests don't replace unit coverage |
+| **Interview Signal** | Scalability, bottleneck analysis, quantitative trade-offs | Clean abstractions, edge cases, invariants, code fluency | Senior interviews test how your LLD choices respect your HLD constraints |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+In real engineering organizations, HLD and LLD are rarely owned by disconnected ivory-tower teams anymore:
+
+- **Verified industry practice:** At companies like **Amazon** and **Stripe**, design reviews use written proposals (such as RFCs or 6-pagers) that explicitly pair HLD topology (service dependencies, capacity math, multi-AZ resilience) with critical LLD contracts (API schemas, idempotency keys, state machine tables, and database indexes).
+- **Teaching simplification vs. production reality:** In introductory interviews, HLD and LLD are often split into separate 45-minute rounds ("Design Twitter" vs. "Design a Parking Lot"). In production, a bug on the seam—such as forgetting an `Idempotency-Key` column (LLD) in a retry-enabled payment microservice (HLD)—causes duplicate customer charges during transient timeouts.
+
+## Code / Pseudocode Example
+
+Notice how clean LLD interfaces (`SeatRepository`, `IdempotencyStore`, `EventBus`) enforce safe concurrency and idempotency without hardcoding infrastructure drivers inside the domain service:
+
+```ts
+type SeatStatus = "AVAILABLE" | "HELD" | "CONFIRMED";
+
+interface HoldRequest {
+  seatId: string;
+  userId: string;
+  expectedVersion: number;
+  idempotencyKey: string;
+  ttlSeconds: number;
+}
+
+interface HoldOutcome {
+  status: "ACQUIRED" | "CONFLICT" | "DUPLICATE";
+  holdId?: string;
+}
+
+interface SeatRepository {
+  // Executes atomically at storage layer:
+  // UPDATE seats SET status='HELD', holder_id=$userId, version=version+1, hold_expires_at=$exp
+  // WHERE id=$seatId AND version=$expectedVersion AND (status='AVAILABLE' OR hold_expires_at < NOW())
+  tryAcquireHold(params: {
+    seatId: string;
+    userId: string;
+    expectedVersion: number;
+    expiresAt: Date;
+    holdId: string;
+  }): Promise<boolean>;
+}
+
+interface IdempotencyStore {
+  getCachedOutcome(key: string): Promise<HoldOutcome | null>;
+  saveOutcome(key: string, outcome: HoldOutcome, ttlSeconds: number): Promise<void>;
+}
+
+interface EventBus {
+  publish(topic: string, event: Record<string, unknown>): Promise<void>;
+}
+
+export class SeatReservationService {
+  constructor(
+    private readonly seats: SeatRepository,
+    private readonly idempotency: IdempotencyStore,
+    private readonly events: EventBus,
+    private readonly clock: () => Date = () => new Date(),
+  ) {}
+
+  async holdSeat(req: HoldRequest): Promise<HoldOutcome> {
+    if (req.ttlSeconds <= 0 || req.ttlSeconds > 900) {
+      throw new Error("Hold TTL must be between 1 and 900 seconds");
+    }
+
+    const prior = await this.idempotency.getCachedOutcome(req.idempotencyKey);
+    if (prior) {
+      return { ...prior, status: "DUPLICATE" };
+    }
+
+    const now = this.clock();
+    const expiresAt = new Date(now.getTime() + req.ttlSeconds * 1000);
+    const holdId = `hold_${req.seatId}_${now.getTime()}`;
+
+    const acquired = await this.seats.tryAcquireHold({
+      seatId: req.seatId,
+      userId: req.userId,
+      expectedVersion: req.expectedVersion,
+      expiresAt,
+      holdId,
+    });
+
+    const outcome: HoldOutcome = acquired
+      ? { status: "ACQUIRED", holdId }
+      : { status: "CONFLICT" };
+
+    await this.idempotency.saveOutcome(req.idempotencyKey, outcome, 3600);
+
+    if (acquired) {
+      await this.events.publish("seat.held", {
+        holdId,
+        seatId: req.seatId,
+        userId: req.userId,
+        expiresAt: expiresAt.toISOString(),
+      });
+    }
+
+    return outcome;
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `holdSeat(req)` accepts a `HoldRequest` containing the target `seatId`, `userId`, optimistic `expectedVersion`, `idempotencyKey`, and bounded `ttlSeconds`. It returns a typed `HoldOutcome` (`ACQUIRED`, `CONFLICT`, or `DUPLICATE`).
+- **Design rationale:** Relying on an atomic conditional update inside `SeatRepository` ensures correctness even across 50 stateless HLD pods. Injecting `clock` and interface ports makes race scenarios deterministic in unit tests.
+- **Limitations:** Look at the boundary between `seats.tryAcquireHold` and `idempotency.saveOutcome` / `events.publish`. If the pod crashes *after* updating PostgreSQL but *before* caching the idempotency outcome or publishing `seat.held`, a client retry could return `CONFLICT` instead of replaying `ACQUIRED`, and downstream billing/audit consumers might miss the event. Production financial systems persist the idempotency record and outbox event inside the **same local database transaction** as the seat update.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Using In-Process Mutexes Across Horizontally Scaled Services">
+Locking with `synchronized`, `threading.Lock`, or single-node semaphores only protects memory inside one process. As soon as an HLD load balancer routes two users to different containers, local locks silently fail to prevent race conditions.
+</Warning>
+
+- **Treating LLD as "only for OOP class interviews":** In real systems, LLD includes database constraint design, retry jitter logic, bounded connection pools, and serialization contracts—all of which directly dictate HLD stability.
+- **Skipping LLD until "later" in an HLD project:** Building a distributed pipeline without defining idempotency keys, state transitions, and payload schemas leads to expensive cross-service data corruption later.
+- **Leaking infrastructure concerns into domain logic:** Hardcoding raw Redis keys or HTTP client retries inside core domain state machines makes unit testing slow and blocks future HLD storage migrations.
+
+## Failure Scenarios
+
+1. **Multi-Node Double-Booking Under Retry:** A client times out waiting for a response from Pod A, retries, and hits Pod B. Without an LLD idempotency key and atomic version predicate, Pod B may overwrite or reject a valid customer hold. Mitigation: atomic DB conditional updates paired with persistent idempotency records.
+2. **Lock Hold Exhaustion During Downstream Slowness:** An external payment gateway slows from `80 ms` to `4,000 ms` while an LLD transaction holds a database row lock. Connection pools fill across every HLD pod in seconds, taking down unrelated read endpoints. Mitigation: acquire short-lived `HELD` state first, release DB connections immediately, then invoke external I/O asynchronously.
+3. **Orphaned State on Pod Crash:** A pod allocates an in-memory timer to release a held seat after 5 minutes, then receives an OOM kill 30 seconds later—leaving the seat permanently stuck. Mitigation: persist `hold_expires_at` in durable storage rather than relying on in-process timers.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="Which engineering decision belongs primarily to Low-Level Design (LLD) rather than High-Level Design (HLD)?"
+  options={[
+    "Placing an L7 load balancer and multi-AZ read replicas in front of the primary database",
+    "Designing an optimistic version check and finite state machine inside the OrderService module",
+    "Choosing between Kafka and RabbitMQ for cross-service event streaming",
+    "Deploying edge CDN caching nodes in three geographic regions",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Designing an optimistic version check and finite state machine inside the OrderService module.</strong></p>
+    <p>Load balancers, read replicas, message brokers, and global CDNs define macro network topology and cross-process data flow (HLD). In contrast, defining internal class/module boundaries, state transition invariants, and concurrency-safe update primitives belongs to LLD—while directly enabling safe horizontal HLD scaling.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Your team designs a flash-sale checkout service that scales horizontally to 24 stateless Kubernetes pods. Inside the service, a developer protects inventory decrements using a local mutex queue so requests execute cleanly. During load testing across 24 pods, inventory oversells by 18%. What went wrong, and how do you fix it?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause:</strong> A local in-process mutex only serializes threads within a single pod's memory. Across 24 independent pods, 24 concurrent threads can pass their local locks simultaneously, read stale inventory from the database, and oversell stock.</p>
+    <p><strong>Fix:</strong> Move concurrency enforcement to the authoritative state boundary (LLD + HLD alignment). Execute an atomic conditional update in the database—for example, <code>UPDATE inventory SET available = available - $qty WHERE sku_id = $id AND available &gt;= $qty</code>—or partition inventory keys cleanly onto single-writer shards/Redis Lua scripts so exclusivity is enforced where state actually lives.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Why is it dangerous to keep a database transaction open while waiting on an external third-party HTTP call (like a credit card processor)?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Database connections and row locks are scarce resources. Holding a row lock during an unpredictable network call (hundreds of milliseconds to several seconds) stalls all other concurrent requests touching that row and consumes database connection pool slots across the entire API fleet.</p>
+    <p>Instead, persist a fast local state transition (such as <code>PAYMENT_PENDING</code>), release the database lock immediately, perform the external HTTP call with an idempotency key, and finalize the state in a subsequent short transaction.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="design"
+  difficulty="intermediate"
+  prompt="You are asked to design a rate-limited webhook delivery system. Identify two clear HLD decisions and two clear LLD decisions required to make the system both scalable and bug-free."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Two HLD decisions:</strong> (1) Place a durable message queue between the event ingestion API and webhook delivery workers to absorb traffic bursts; (2) isolate slow customer endpoints into separate worker pools or per-tenant queues so one unresponsive webhook server does not starve delivery for healthy tenants.</p>
+    <p><strong>Two LLD decisions:</strong> (1) Define a clean <code>DeliveryAttempt</code> state machine (<code>PENDING -&gt; IN_FLIGHT -&gt; DELIVERED / RETRY_SCHEDULED / DEAD_LETTERED</code>) with exponential backoff + jitter calculation; (2) design a <code>WebhookSigner</code> interface and HMAC signature header contract so security verification is testable and decoupled from HTTP transport retries.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways>
+- **HLD** shapes cross-network topology (services, caches, replication, queues, failure isolation); **LLD** shapes intra-service structure (interfaces, state machines, locks, schemas).
+- Strong HLD cannot save broken LLD (such as missing idempotency or long-held locks), and pristine LLD cannot save single-node HLD bottlenecks.
+- Always align LLD concurrency controls with HLD scaling: stateless horizontal pods require atomic storage updates or partitioned ownership rather than local process locks.
+- Keep slow external network I/O outside database transactions to preserve both per-row throughput and global fleet availability.
+</KeyTakeaways>

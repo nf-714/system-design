@@ -1,0 +1,417 @@
+---
+title: "Distributed File Systems"
+description: "Dive into HDFS and GFS architecture: master-chunkserver separation, 128 MB blocks, rack-aware pipelined writes, data locality, and NameNode memory bottlenecks."
+module: "03-databases"
+order: 13
+difficulty: "advanced"
+readingTime: 20
+prerequisites:
+  - "replication"
+  - "partitioning-and-sharding"
+  - "blob-storage"
+tags:
+  - "distributed-file-systems"
+  - "hdfs"
+  - "gfs"
+  - "namenode"
+  - "chunkserver"
+  - "append-only"
+  - "storage"
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish when **Distributed File Systems (GFS / HDFS / CephFS)** are required over S3-style Object Storage or Haystack Blob Storage—specifically for hierarchical namespaces, massive sequential batch streaming, and compute-to-data locality.
+- Trace the **Master/NameNode and Chunkserver/DataNode** split, explaining why block locations stay strictly in RAM via **Heartbeats and Block Reports** while namespace mutations persist to an **EditLog + FsImage**.
+- Calculate **NameNode heap consumption** to diagnose the **Small-File Curse** and justify huge `64–128 MB` chunk sizes.
+- Trace **rack-aware `RF = 3` placement** and **pipelined daisy-chain writes** (`Client -> DN1 -> DN2 -> DN3`) versus direct locality-aware reads.
+
+## Introduction
+
+Object storage gives you flat HTTP buckets for web assets, and Haystack blob storage optimizes random `1-seek` lookups for billions of tiny photos. Neither paradigm was built for running a distributed Spark, MapReduce, or ML training job scanning **500 TB of structured Parquet logs** organized in nested `/warehouse/year=2026/month=12/` directory trees across a 2,000-node bare-metal cluster!
+
+That workload birthed **Distributed File Systems (DFS)**—most influentially the **Google File System (GFS)** and **Apache Hadoop Distributed File System (HDFS)** alongside POSIX-compliant designs like **CephFS**. A DFS presents a unified, fault-tolerant hierarchical directory tree spanning thousands of commodity servers, splits multi-gigabyte files into massive **`64 MB` to `128 MB` chunks**, streams data directly between clients and chunkservers at gigabytes per second, and exposes physical chunk locations so compute schedulers run analytics tasks right on the exact machines storing the bytes.
+
+## The Problem Before the Solution
+
+Imagine training recommendation models and running nightly ETL across **5 petabytes of clickstream logs** across 500 commodity Linux machines:
+
+1. **Single-server bandwidth bottleneck:** Serving 5 PB from one monolithic NAS/SAN box creates a single network bottleneck; 500 compute workers trying to pull terabytes concurrently saturate a 100 Gbps filer instantly.
+2. **Wasted cross-rack network traffic:** Even if data sits across 500 nodes, if compute jobs don't know *where* bytes live, tasks blindly pull gigabytes across expensive Top-of-Rack and core datacenter spine switches.
+3. **POSIX random-write complexity vs. batch streaming:** Analytics workloads rarely overwrite byte `4,096` inside a 200 GB log file; they **write files once (or append sequentially)** and **stream them end-to-end repeatedly**. Enforcing strict multi-client POSIX byte-range cache coherency across 500 machines wastes enormous complexity without helping batch throughput.
+4. **Commodity disk mortality:** With `6,000` commodity spinning disks across 500 servers (`AFR ~3%`), **a drive fails nearly every 2 days**. Storage software must treat hardware failure as normal background noise rather than an emergency.
+
+GFS and HDFS solve these problems by splitting **lightweight hierarchical metadata** from **massive append-optimized sequential chunks**.
+
+## First-Principles Explanation
+
+### 1. Metadata Master (NameNode) vs. Chunkservers (DataNodes)
+
+A GFS/HDFS cluster separates responsibilities strictly into two roles:
+
+- **Master / NameNode (Single Logical Coordinator):**
+  - Stores the entire hierarchical filesystem namespace (`/data/events/2026/part-0.parquet`), file permissions, and ordered list of **`file -> [block_id_1, block_id_2, ...]`** strictly inside **RAM** so metadata lookups execute in microseconds.
+  - Persists *namespace* changes durably to an append-only **EditLog (WAL)** plus periodic checkpointed **FsImage** files (replicated via a Quorum Journal Manager / Raft log to a hot Standby NameNode for automatic HA failover).
+  - **Crucial design rule: The NameNode does NOT persist `block_id -> [DataNode_1, DataNode_2, DataNode_3]` on disk!** Why? Because DataNodes go offline, swap disks, and reboot constantly. Instead, whenever a DataNode boots—and periodically thereafter—it sends a full **Block Report** listing every block on its local drives, plus **Heartbeats every 3 seconds**. The NameNode builds and maintains the physical cluster location map dynamically in RAM, ensuring cluster routing never drifts out of sync with reality!
+- **Chunkservers / DataNodes (Worker Storage Nodes):**
+  - Store fixed-size blocks (`64 MB` in classic GFS, `128 MB` or `256 MB` in HDFS) as plain local Linux files alongside `CRC32C` checksum files.
+  - Serve reads and writes **directly to clients** over raw TCP sockets—the NameNode **never touches actual file bytes**, preventing the metadata server from ever becoming a data-plane bandwidth bottleneck.
+
+### 2. Why `128 MB` Chunks Instead of `4 KB` POSIX Blocks?
+
+Traditional OS filesystems use `4 KB` blocks. GFS and HDFS jump **`32,768x` higher** to `64–128 MB` (or `256 MB`) blocks for three interconnected reasons:
+
+1. **Amortizing seek overhead (`>99%` streaming efficiency):** Seeking a spinning disk arm takes `~10 ms`; reading `128 MB` sequentially at `130 MB/s` takes `~985 ms`. Seek overhead drops under **1%**, whereas reading `4 KB` blocks randomly spends 99% of disk time mechanically seeking!
+2. **Shrinking NameNode RAM metadata:** Storing `10 PB` in `4 KB` blocks creates **2.5 trillion blocks** (impossible to fit in any machine's RAM!). Storing `10 PB` in `128 MB` blocks creates only **80 million blocks**—fitting comfortably in a single server's memory!
+3. **Reducing TCP handshakes & RPC chatter:** A client asks the NameNode for block locations once, then keeps a single persistent TCP stream open to one DataNode while reading an entire `128 MB` block.
+
+**The Small-File Curse in HDFS:** Because every file, directory, and block consumes roughly **`~150 bytes`** of NameNode JVM heap metadata (plus `~150 bytes` per replica reference), storing **100 million tiny `10 KB` files** (`1 TB` total data) consumes **~45 GB of NameNode RAM**—exhausting memory long before filling 1% of disk capacity! (Engineers avoid this by compacting small logs into `Hadoop SequenceFiles`, `Avro`, or `128–512 MB Parquet` files.)
+
+### 3. Rack-Aware Replication (`RF = 3`)
+
+HDFS places 3 replicas of each `128 MB` block using a clever **2-rack rule** balancing durability and cross-rack core switch bandwidth:
+
+1. **Replica 1:** Placed on the **writer's local DataNode** (if running inside the cluster) or a random node in the client's **local rack** (`Rack 1`).
+2. **Replica 2:** Placed on a node in a **different rack** (`Rack 2`), protecting against Top-of-Rack switch or PDU power failure wiping out `Rack 1`.
+3. **Replica 3:** Placed on a **different node in that same remote rack (`Rack 2`)**.
+
+Why put Replicas 2 and 3 in the *same* remote rack rather than a third rack (`Rack 3`)? Putting Replica 3 in `Rack 3` doubles cross-rack core backbone traffic on *every single write* (`2` cross-rack hops instead of `1`), whereas losing two entire racks simultaneously is far rarer than losing one node or one rack! (For ultra-critical data or HDFS 3.x erasure coding `RS(6,3)`, striping spans more racks.)
+
+### 4. Pipelined Writes, Leases, and Consistency Models
+
+Look closely at how a client writes a `128 MB` block across `[DN1, DN2, DN3]` without saturating its own network interface:
+
+- **Pipelined Daisy-Chain Write (Not Star Fan-Out!):** Instead of the client pushing `128 MB` three separate times (`384 MB` egress), the client breaks the block into **`64 KB` packets** and forms a TCP pipeline: `Client -> DN1 -> DN2 -> DN3`. As `DN1` receives Packet 1 and writes it to its OS buffer, `DN1` immediately forwards Packet 1 over the wire to `DN2`, which forwards to `DN3`. All three network links operate simultaneously!
+- **GFS Leases & Record Append vs. HDFS Write-Once-Read-Many:**
+  - **GFS** allowed concurrent multi-client writes and invented atomic **`record append`**, granting a time-bounded **primary lease** to one chunkserver to serialize concurrent appenders. If one replica failed mid-append, clients retried—meaning GFS tolerated **padded or duplicate records** across replicas ("at-least-once" consistency, pushing deduplication to readers).
+  - **HDFS** simplified consistency drastically: **single-writer, append-only (`write-once-read-many`)**. Only one client holds a write lease on a file at a time, and an unclosed block becomes cleanly visible to readers at the last flushed packet boundary (`hflush`/`hsync`), completely avoiding multi-writer divergence!
+
+### 5. Direct Reads and Data Locality
+
+When a Spark executor reads `/logs/2026/events.parquet`:
+
+1. It asks the NameNode for the block IDs and replica host lists (e.g., `Block_88 -> [NodeA (Rack1), NodeD (Rack2), NodeE (Rack2)]`).
+2. The NameNode sorts replicas by **network topology distance**: `same node (distance 0) < same rack (2) < different rack (4)`.
+3. Better yet, the **cluster resource scheduler (YARN/Kubernetes/Spark)** queries block locations *before* launching compute tasks and schedules the Spark task right onto `NodeA` itself (**Data Locality**), reading `128 MB` directly from local disk at full NVMe/HDD speed with **zero network transfer**!
+
+<Callout type="info" title="Scaling Past a Single NameNode">
+Because a single NameNode holds the entire namespace in RAM (practically capping a cluster around `~200–400 million` files/blocks), mature systems scale metadata horizontally in three ways: **HDFS Federation** (multiple independent NameNodes owning separate subtrees like `/logs` and `/ml`), **CephFS** (dynamic subtree partitioning across an elastic Metadata Server cluster), and Google's **Colossus** (GFS v2, which replaced GFS's single master with distributed Bigtable-backed metadata masters and cut chunk sizes down to ~1 MB+ for low-latency serving!).
+</Callout>
+
+## Practical Worked Examples
+
+Quantify both the **HDFS Small-File NameNode RAM Trap** and **Write Pipeline Throughput Savings**.
+
+<Calculation title="NameNode RAM Sizing (Large vs. Tiny Files) & Write Pipeline Speed" summary="27 GB RAM for 10 PB analytics vs 45 GB RAM for 1 TB tiny files · 3x faster pipelined writes">
+1. NameNode JVM Heap Calculation (~150 bytes per inode/file + ~150 bytes per block + ~150 bytes per replica = ~450 bytes for a 1-block 3x-replicated file; or ~150B file + 600B per 3-replicated block):
+   Let's use standard Hadoop sizing (~150 bytes per file object, ~150 bytes per block object, ~150 bytes per replica entry -> 600 bytes per replicated block + 150 bytes per file):
+   - Scenario A (Well-Packed 512 MB Parquet Files totaling 10 PB):
+     10 PB = 10,485,760 GB -> ~20,971,520 files (512 MB each)
+     Blocks per file (128 MB block size) = 4 blocks -> ~83,886,080 blocks
+     NameNode RAM = (21M × 150 B) + (84M × 600 B) ≈ 3.15 GB + 50.4 GB ≈ 53.5 GB RAM (10 PB fits on 1 NameNode!)
+
+   - Scenario B (Unpacked Tiny 10 KB Log Files totaling ONLY 1 TB):
+     1 TB ≈ 100,000,000 tiny 10 KB files (each occupies 1 partial block!)
+     NameNode RAM = (100M × 150 B) + (100M × 600 B) = 15 GB + 60 GB = 75 GB RAM!
+     Result: 1 TB of tiny files consumes MORE NameNode RAM than 10 PB (10,000x more data!) of 512 MB Parquet files!
+
+2. Pipelined Write vs. Star Fan-Out for One 128 MB Block (RF = 3) over 1 Gbps NICs (125 MB/s):
+   - Star Fan-Out (Client sends 128 MB independently to DN1, DN2, DN3):
+     Total bytes crossing client NIC = 3 × 128 MB = 384 MB
+     Minimum transfer time = 384 MB ÷ 125 MB/s ≈ 3.07 seconds
+   - Daisy-Chain Pipeline (Client sends 64 KB packets -> DN1 -> DN2 -> DN3):
+     Client NIC sends 128 MB only ONCE = 128 MB ÷ 125 MB/s ≈ 1.02 seconds (+ ~1 ms pipeline fill latency for 2 extra hops!)
+     Net write speedup = 3.0x faster with 66% less client egress!
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Trace a complete **file creation, pipelined write, and failover recovery** lifecycle in HDFS:
+
+1. **Client opens file for write:** Spark calls `dfs.create("/warehouse/orders/part-01.parquet")`.
+2. **NameNode validates & logs metadata:** Active NameNode checks permissions and parent existence, appends `OP_ADD` to its **EditLog** (replicated via 3 Quorum Journal Nodes before returning), and updates its in-memory namespace tree.
+3. **Client requests first block allocation:** Once client buffers `64 KB` packets toward Block 1 (`128 MB`), NameNode allocates `blk_1001` and selects `[DN1 (Rack 1), DN2 (Rack 2), DN3 (Rack 2)]`.
+4. **Pipelined stream & ACK chain:** Client pushes `64 KB` packets (`seq = 1, 2, ...`) into `DN1 -> DN2 -> DN3`. Each DataNode writes to local OS page cache (checksum verified per 512-byte chunk) and flows `ACK` back up `DN3 -> DN2 -> DN1 -> Client`.
+5. **Mid-write DataNode failure handled transparently:** Suppose `DN2` dies at packet 400! The pipeline catches the socket reset, closes the broken link, removes `DN2`, reconnects `DN1 -> DN3` directly (bumping the block's **generation stamp** so `DN2`'s stale partial file is discarded if it reboots), finishes writing `blk_1001` to `DN1` and `DN3`, and reports to the NameNode—which schedules an asynchronous background block copy from `DN3` to a healthy `DN4` in `Rack 2` to restore `RF = 3`!
+6. **File close seals block length:** Client calls `close()`; NameNode commits final block metadata cleanly to EditLog so all subsequent readers see the exact byte length.
+
+## Architecture Diagram
+
+Below is a full **HDFS / GFS Distributed File System Architecture** showing Active/Standby NameNodes synced via Quorum Journal Nodes, Rack-Aware `RF = 3` placement, Heartbeats/Block Reports, Pipelined Writes, and Locality-Aware Reads.
+
+<ArchitectureDiagram
+  title="HDFS / GFS Master–Chunkserver Architecture with Pipelined Writes"
+  caption="NameNodes keep namespace and block maps in RAM (persisting namespace mutations via Quorum Journal Nodes). Clients stream bytes directly to DataNodes using a 2-rack daisy-chain write pipeline and read straight from nearest local replicas."
+>
+
+```mermaid
+flowchart LR
+  Client["DFS Client / Spark Task"] -->|"1. Metadata RPC (Create / GetBlockLocations)"| ActiveNN["Active NameNode (In-Memory Namespace & Block Map)"]
+  ActiveNN <-->|"Sync EditLog WAL"| QJM["Quorum Journal Manager (3 Nodes)"]
+  QJM -.->|"Tail Edits for Hot Standby"| StandbyNN["Standby NameNode (HA Failover)"]
+
+  Client -->|"2. Write Pipeline (64 KB Packets)"| DN1["DataNode 1 (Rack 1 - Copy 1)"]
+  DN1 -->|"3. Cross-Rack Hop"| DN2["DataNode 2 (Rack 2 - Copy 2)"]
+  DN2 -->|"4. Intra-Rack Hop"| DN3["DataNode 3 (Rack 2 - Copy 3)"]
+
+  Client -.->|"5. Direct Locality Read (Nearest Copy)"| DN1
+
+  DN1 -.->|"Heartbeats (3s) & Block Reports"| ActiveNN
+  DN2 -.->|"Heartbeats (3s) & Block Reports"| ActiveNN
+  DN3 -.->|"Heartbeats (3s) & Block Reports"| ActiveNN
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Active & Standby NameNode + QJM:** Manage directory hierarchy, permissions, block ID allocation, lease ownership, and under-replication detection. Quorum Journal Nodes guarantee zero split-brain and sub-minute HA failover if the Active NameNode dies.
+- **DataNodes (Chunkservers):** Store `128 MB` raw block files + `.meta` checksum files on commodity local disks, stream packets along write pipelines, and verify idle blocks continuously via background DataBlockScanners.
+- **DFS Client Library:** Buffers `64 KB` chunks, negotiates write pipelines, retries transparent pipeline rebuilds on mid-write node failures, and reads directly from nearest healthy DataNodes.
+
+### Scaling and Failure Behavior
+
+- **Scaling:** Adding 100 new DataNodes expands cluster storage and aggregate read/write bandwidth linearly; new block allocations automatically bias slightly toward freshly booted DataNodes with lower disk utilization (plus the HDFS Balancer shifts cold blocks during off-peak hours).
+- **Failure behavior:** If a DataNode misses heartbeats for `~10 minutes` (configurable), the NameNode marks its blocks **under-replicated (`RF = 2`)** and instructs surviving DataNodes hosting those blocks to copy them in parallel to healthy nodes across the cluster—without touching the NameNode's data path!
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Comparing Distributed File Systems, Blob Engines, and Object Storage"
+  caption="Notice how Module 3's three large-scale storage lessons solve fundamentally different workloads across block granularity, namespace hierarchy, and compute locality."
+>
+
+| Dimension | GFS / HDFS (Append-Only DFS) | Distributed POSIX DFS (`CephFS`) | Haystack Blob Storage | Object Storage (`S3`-Style) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Chunk / Unit Size** | Massive (`64–256 MB` blocks) | Medium (`4 MB` striped objects) | Variable small blobs (`10–500 KB` needles) packed in `100 GB` volumes | Arbitrary (`0 B – 5 TB`) objects |
+| **Namespace Hierarchy** | True hierarchical tree (in-memory Master) | Full POSIX tree (Dynamic MDS cluster) | Flat ID (`volume / cookie / id`) | Flat `(bucket, key)` string index |
+| **Mutation Model** | Write-once / append-only | Full random POSIX read/write + locks | Immutable append-only + tombstone GC | Immutable replace-whole / versioning |
+| **Compute Data Locality** | **First-class** (exposes block hosts to Spark/YARN) | Moderate (client mounts POSIX) | No (served via HTTP/CDN) | Decoupled compute + storage over network |
+| **Small-File Efficiency** | **Poor** (exhausts NameNode RAM) | Good | **Optimal** (`1 disk seek` per small blob) | Good with small-object packing / EC limits |
+| **Primary Workload** | Petabyte batch ETL, Spark, ML datasets | Shared HPC / Linux cluster home dirs | Billions of photos, thumbnails, chat media | Cloud-native backups, lakes, web assets |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified industry pattern — Google GFS (2003) & Colossus:** The original **GFS** paper defined modern distributed storage (`64 MB` chunks, single master holding metadata in RAM, `3x` replication, primary leases, checksummed chunkservers). As Google scaled latency-sensitive web workloads, GFS's single-master RAM limit and `64 MB` chunk tail latency forced **Colossus (GFS v2)**: Colossus sharded metadata across distributed **Bigtable** instances (supporting billions of files), lowered chunk sizes to ~1 MB+, and adopted **Reed-Solomon erasure coding** automatically to save exabytes!
+- **Verified industry pattern — Apache HDFS & HDFS 3.x:** Yahoo/Apache **HDFS** implemented GFS semantics cleanly for Hadoop (`128 MB` default blocks, single-writer append consistency, QJM HA NameNodes, HDFS Federation) and later added **`RS(6,3)` / `RS(10,4)` Erasure Coding** in HDFS 3.0 to slash cold data overhead from `200%` (`3x`) down to `40–50%`.
+- **Cloud-native architectural shift (Important modern nuance!):** In on-premise clusters with `10 Gbps` rack networks, HDFS data locality was essential. In modern public clouds featuring `100–400 Gbps` leaf-spine datacenter fabrics and elastic autoscaling compute, teams increasingly **decouple compute and storage**—replacing long-lived HDFS clusters with **S3 / GCS Object Storage + Apache Parquet + Apache Iceberg / Delta Lake** so ephemeral Spark/Trino clusters scale independently from durable petabyte tables!
+
+## Code / Pseudocode Example
+
+Below is TypeScript modeling a simplified **DFS Master / NameNode Coordinator**: handling **2-rack `RF = 3` block placement**, **topology-distance-sorted reads (`sameNode < sameRack < remoteRack`)**, and **heartbeat expiration tracking under-replicated blocks**.
+
+```ts
+export interface DataNodeInfo {
+  id: string;
+  rackId: string;
+  freeBytes: number;
+  lastHeartbeatMs: number;
+  alive: boolean;
+}
+
+export interface BlockMetadata {
+  blockId: string;
+  sizeBytes: number;
+  replicas: string[]; // Ordered [primaryPipelineDN, remoteRackDN1, remoteRackDN2]
+}
+
+export class DistributedFileSystemCoordinator {
+  private dataNodes = new Map<string, DataNodeInfo>();
+  private files = new Map<string, BlockMetadata[]>();
+  private blocks = new Map<string, BlockMetadata>();
+  private nextBlockSeq = 1;
+
+  registerDataNode(id: string, rackId: string, freeBytes: number, nowMs: number): void {
+    this.dataNodes.set(id, { id, rackId, freeBytes, lastHeartbeatMs: nowMs, alive: true });
+  }
+
+  /**
+   * Allocate a new 128 MB block using HDFS 2-Rack Placement (RF = 3):
+   * Copy 1: Local rack (prefer clientNode if healthy)
+   * Copy 2: Different rack (fault domain isolation)
+   * Copy 3: Different node in Copy 2's same remote rack (limits cross-rack writes to 1 hop)
+   */
+  allocateBlock(
+    filePath: string,
+    clientNodeId: string | null,
+    clientRackId: string,
+    blockSizeBytes = 128 * 1024 * 1024,
+  ): BlockMetadata {
+    const healthy = Array.from(this.dataNodes.values()).filter(
+      (n) => n.alive && n.freeBytes >= blockSizeBytes,
+    );
+    if (healthy.length < 3) {
+      throw new Error("Insufficient healthy DataNodes for RF=3 allocation");
+    }
+
+    // Copy 1: Prefer client's local node, else any node in clientRackId, else any healthy node
+    const copy1 =
+      healthy.find((n) => n.id === clientNodeId) ??
+      healthy.find((n) => n.rackId === clientRackId) ??
+      healthy[0];
+
+    // Copy 2: Must sit on a DIFFERENT rack from Copy 1
+    const copy2 = healthy.find((n) => n.id !== copy1.id && n.rackId !== copy1.rackId);
+    if (!copy2) {
+      throw new Error("Cannot satisfy cross-rack fault tolerance: only 1 rack available");
+    }
+
+    // Copy 3: Prefer a DIFFERENT node on Copy 2's rack to save core cross-rack bandwidth
+    const copy3 =
+      healthy.find((n) => n.id !== copy1.id && n.id !== copy2.id && n.rackId === copy2.rackId) ??
+      healthy.find((n) => n.id !== copy1.id && n.id !== copy2.id);
+    if (!copy3) {
+      throw new Error("Insufficient distinct nodes for 3rd replica");
+    }
+
+    const block: BlockMetadata = {
+      blockId: `blk_${this.nextBlockSeq++}`,
+      sizeBytes: blockSizeBytes,
+      replicas: [copy1.id, copy2.id, copy3.id],
+    };
+
+    // Deduct allocated space optimistically and index in RAM namespace
+    [copy1, copy2, copy3].forEach((n) => (n.freeBytes -= blockSizeBytes));
+    this.blocks.set(block.blockId, block);
+    const list = this.files.get(filePath) ?? [];
+    list.push(block);
+    this.files.set(filePath, list);
+
+    return block;
+  }
+
+  /** Sort replica hosts for a block by network proximity (same node < same rack < remote rack). */
+  getSortedReadLocations(blockId: string, readerNodeId: string | null, readerRackId: string): string[] {
+    const block = this.blocks.get(blockId);
+    if (!block) throw new Error(`Unknown block ${blockId}`);
+
+    const distance = (dnId: string): number => {
+      const dn = this.dataNodes.get(dnId);
+      if (!dn || !dn.alive) return Number.MAX_SAFE_INTEGER;
+      if (dn.id === readerNodeId) return 0;      // Local disk read
+      if (dn.rackId === readerRackId) return 2;  // Intra-rack ToR switch
+      return 4;                                  // Cross-rack spine switch
+    };
+
+    return block.replicas
+      .filter((id) => this.dataNodes.get(id)?.alive)
+      .sort((a, b) => distance(a) - distance(b));
+  }
+
+  /** Mark stale DataNodes dead and return under-replicated block IDs needing background copy. */
+  sweepDeadNodes(nowMs: number, timeoutMs = 600_000): string[] {
+    const deadSet = new Set<string>();
+    for (const dn of this.dataNodes.values()) {
+      if (dn.alive && nowMs - dn.lastHeartbeatMs > timeoutMs) {
+        dn.alive = false;
+        deadSet.add(dn.id);
+      }
+    }
+
+    const underReplicated: string[] = [];
+    for (const block of this.blocks.values()) {
+      const liveReplicas = block.replicas.filter((id) => this.dataNodes.get(id)?.alive);
+      if (liveReplicas.length < 3) {
+        block.replicas = liveReplicas;
+        underReplicated.push(block.blockId);
+      }
+    }
+    return underReplicated;
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `allocateBlock()` assigns `[copy1, copy2, copy3]` obeying HDFS's 2-rack placement policy (`Rack 1 -> Rack 2 -> Rack 2`). `getSortedReadLocations()` ranks healthy replicas by topology distance (`0 < 2 < 4`) so Spark/MapReduce tasks always prefer local disk reads before touching spine switches. `sweepDeadNodes()` detects missed heartbeats and emits under-replicated blocks for peer-to-peer repair.
+- **Why structured this way:** Keeping only tiny references (`blockId`, `replicas[]`) in the coordinator keeps the NameNode off the data path while giving compute schedulers full rack-topology visibility.
+- **Limitations:** First, `allocateBlock` uses `find()` deterministically without random/load-weighted tie-breaking (production allocators randomize across eligible nodes with balanced free capacity so one rack doesn't absorb every write). Second, real NameNodes store an EditLog WAL before mutating RAM maps so restarts never lose file metadata. Third, this snippet handles `RF = 3` replication; modern HDFS 3.x also supports striped `RS(k, m)` block groups for cold directories!
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Dumping Millions of Tiny 10 KB Files into HDFS">
+HDFS is engineered for tens of millions of **128+ MB** sequential files, NOT billions of `10 KB` JSON records! Putting 200 million tiny files in HDFS fills the NameNode's JVM heap with metadata objects and triggers catastrophic GC pauses while leaving DataNode disks nearly empty. Always compact small inputs into Parquet/Avro/SequenceFiles.
+</Warning>
+
+- **Assuming the NameNode Stores `block -> DataNode` Permanently on Disk:** Beginners often ask how the NameNode keeps its disk `FsImage` updated as DataNodes crash. It doesn't! Only the **namespace & block IDs** persist in `FsImage/EditLog`; physical **DataNode locations** rebuild dynamically in RAM from startup Block Reports.
+- **Treating HDFS as an Elastic Web Asset Server:** Serving random `40 KB` profile avatars to millions of concurrent mobile users directly from HDFS causes NameNode RPC overhead and huge `128 MB` chunk inefficiency. Use **Haystack Blob Storage** or **S3 + CDN** for user-facing small media, and reserve DFS for batch analytics and high-throughput sequential compute.
+- **Ignoring Generation Stamps During Pipeline Recovery:** When a DataNode disconnects briefly during a block write and reconnects with a stale partial replica, failing to bump the block's monotonic **generation stamp** can leave corrupt divergent bytes on one replica.
+
+## Failure Scenarios
+
+1. **NameNode JVM Garbage Collection Death Spiral:** A cluster crosses 350 million blocks; NameNode heap hits 95% utilization, triggering 45-second stop-the-world JVM GC pauses. During the pause, DataNodes fail to reach the NameNode, retry Block Reports in a thundering herd upon unpause, and crash the standby failover loop repeatedly. *Mitigation:* enforce strict file-size compaction policies, monitor NameNode heap `< 70%`, tune G1GC/ZGC, and split namespaces via **HDFS Federation**.
+2. **Rack Switch Outage Triggering Mass Re-Replication Storm:** A Top-of-Rack switch drops power, disconnecting 40 DataNodes holding 1.2 PB of blocks. If the NameNode marks all 40 nodes dead instantly after 30 seconds and starts re-replicating 1.2 PB simultaneously, surviving network links saturate and take down healthy jobs—only for the switch to power back on 10 minutes later! *Mitigation:* configure a generous heartbeat dead threshold (`10 minutes`) and throttle per-node concurrent replication streams (`dfs.namenode.replication.max-streams`).
+3. **Silent Checksum Corruption on Cold Analytics Splits:** Months after ingestion, a failing disk controller flips bits inside an untouched `128 MB` Parquet block. When Spark reads it, HDFS validates per-`512-byte` CRC32C checksums, detects the corruption immediately, throws a checksum error for that replica, seamlessly streams the healthy copy from Replica 2, and schedules replica replacement.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="Why does the HDFS NameNode persist the hierarchical directory tree and file -> [block_ids] list to disk (EditLog/FsImage), yet deliberately avoid persisting physical block_id -> [DataNode_locations] on disk?"
+  options={[
+    "Because block-to-DataNode maps cannot fit in an EditLog format",
+    "Because DataNodes continuously crash, reboot, and rebalance drives—rebuilding physical locations dynamically in RAM from startup Block Reports guarantees the NameNode's view matches actual live disk state",
+    "Because clients store all block-to-DataNode mappings locally instead",
+    "Because DataNodes encrypt block locations from the NameNode for security",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Because DataNodes continuously crash, reboot, and rebalance drives—rebuilding physical locations dynamically in RAM from startup Block Reports guarantees the NameNode's view matches actual live disk state.</strong></p>
+    <p>On a multi-thousand-node cluster, drives fail and hosts restart daily. Persisting physical block locations in the NameNode's WAL would create massive write churn during rebalancing and risk stale disk state after failovers. Asking every DataNode to report its authoritative local blocks via Block Reports on boot/heartbeat keeps the NameNode's in-memory cluster map 100% consistent with real hardware.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain HDFS's default 3-replica placement policy (Copy 1 local rack, Copy 2 remote rack, Copy 3 same remote rack) and why putting Copy 3 on a third distinct rack is usually avoided by default."
+  >
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Putting Copy 1 in Rack 1 and Copies 2 and 3 in Rack 2 survives both any single node failure and any single entire rack/switch outage (since at least one copy remains outside the failed rack). Placing Copy 3 in the <em>same</em> remote rack as Copy 2 keeps write traffic over the core inter-rack spine switch to <strong>just 1 cross-rack hop</strong> (Copy 1 -&gt; Copy 2), whereas Copy 2 -&gt; Copy 3 travels only within Rack 2's cheap Top-of-Rack switch! Placing Copy 3 on a third rack would double cross-rack core bandwidth on every cluster write for negligible extra durability.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A data engineering team streams 80 million tiny 8 KB IoT JSON files per day straight into HDFS without merging them. Within 3 months, the HDFS cluster has 85% free disk space across its DataNodes, yet the NameNode keeps crashing with OutOfMemoryError and metadata latencies exceed 2 seconds. What caused this, and how do you fix it?"
+  >
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>This is the classic <strong>HDFS Small-File Curse</strong>. Even though 80 million 8 KB files per day take only ~640 GB/day of disk space, after 90 days that is <code>7.2 billion</code> files and <code>7.2 billion</code> partial blocks in the NameNode! At ~750 bytes of JVM heap metadata per small file+3 replicas, that demands <code>~5.4 TB</code> of NameNode RAM—impossible for a single NameNode.</p>
+    <p><strong>Fixes:</strong> (1) Buffer incoming IoT streams in Kafka/Flink and flush compacted <strong>128–512 MB Parquet or Avro files</strong> every 5–15 minutes (shrinking file counts by 10,000x–50,000x); (2) Run compaction jobs on existing tiny files; or (3) transition analytics storage to S3-compatible object storage backed by Parquet + Apache Iceberg, which does not pin file trees inside single-JVM RAM.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A client writes a 256 MB file (2 blocks of 128 MB each, RF = 3) over 10 Gbps NICs (1,250 MB/s max throughput per link). Assuming negligible disk buffer latency, compare the minimum network transfer time of (a) HDFS daisy-chain pipelining (Client -> DN1 -> DN2 -> DN3) versus (b) naive client star fan-out where the client pushes all 3 replicas directly."
+  >
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>(a) HDFS Daisy-Chain Pipelining:</strong> The client transmits the 256 MB payload over its own 10 Gbps NIC only <strong>once</strong> (split into 64 KB packets flowing concurrently through DN1 -&gt; DN2 -&gt; DN3):</p>
+    <p><code>256 MB ÷ 1,250 MB/s ≈ 0.205 seconds (205 ms)</code> (+ negligible ~1 ms pipeline startup for the first 64 KB packet).</p>
+    <p><strong>(b) Naive Client Star Fan-Out:</strong> The client's single 10 Gbps uplink must transmit <code>3 × 256 MB = 768 MB</code>:</p>
+    <p><code>768 MB ÷ 1,250 MB/s ≈ 0.614 seconds (614 ms)</code> — <strong>3x slower</strong> due to client NIC saturation!</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Engineering Takeaways">
+- Distributed File Systems (GFS / HDFS) target high-throughput sequential streaming over petabyte directory trees with **compute-to-data locality**, cleanly separating an in-memory **NameNode** from streaming **DataNodes**.
+- Large `64–128 MB` chunks amortize disk seeks (`<1%` overhead), keep NameNode RAM bounded, and enable long sequential reads—while making HDFS unsuitable for billions of tiny uncompacted `KB` files.
+- Keeping physical `block -> DataNode` locations ephemeral via **Heartbeats and Block Reports** avoids stale on-disk metadata, while **2-rack `RF = 3` pipelined writes** isolate rack failures without multiplying client uplink traffic `3x`.
+- Modern cloud analytics increasingly pairs object storage (`S3`) + columnar formats (`Parquet`/`Iceberg`) when elastic compute decouples from storage, whereas DFS remains foundational for on-prem HPC/analytics and underlying cloud storage engines.
+</KeyTakeaways>

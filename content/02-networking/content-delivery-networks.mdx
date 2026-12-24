@@ -1,0 +1,366 @@
+---
+title: "Content Delivery Networks (CDNs)"
+description: "Master Anycast BGP and GeoDNS routing, edge PoPs, two-tier Origin Shield cache hit ratio and bandwidth savings math, request coalescing, Cache-Control semantics, dynamic acceleration, and safe cache invalidation."
+module: "02-networking"
+order: 11
+difficulty: "intermediate"
+readingTime: 18
+prerequisites: ["dns", "tcp-and-udp", "http-and-https", "reverse-proxies", "load-balancers", "latency-vs-throughput"]
+tags: ["networking", "cdn", "anycast", "origin-shield", "caching", "edge-computing"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain how **Anycast BGP** and **GeoDNS (with EDNS0 Client Subnet)** route users to the closest healthy CDN Edge Point of Presence (PoP).
+- Quantify how a **two-tier Edge + Origin Shield topology** improves effective **Cache Hit Ratio (CHR)**, collapses thundering-herd origin misses, and slashes cloud egress costs.
+- Design clean **cache keys, `Cache-Control` directives (`s-maxage`, `stale-while-revalidate`, `stale-if-error`), and `singleflight` request coalescing**.
+- Prevent catastrophic CDN failures including **personalized cache leaks, cache-key fragmentation (`Vary: User-Agent`), and global purge stampedes**.
+
+## Introduction
+
+Reverse proxies and load balancers inside `us-east-1` cannot repeal the speed of light. Light traveling through optical fiber slows down by a refractive index factor of ~`1.5`, moving at roughly **`200,000 km/s`**—meaning a round trip between Tokyo and Virginia (~`11,000 km` great-circle, longer over real undersea cables and routers) takes **`160–200 ms`** minimum. Every TCP handshake, TLS negotiation, and HTTP fetch pays that transoceanic latency tax.
+
+A **Content Delivery Network (CDN)** pushes reverse proxies and high-speed RAM/NVMe caches out to hundreds of geographically distributed **Edge Points of Presence (PoPs)** sitting directly inside or beside local consumer ISPs.
+
+Modern CDNs do far more than serve static PNGs. They terminate TCP/TLS within `10–20 ms` of users, cache public HTML/API fragments, shield origins against viral thundering herds via mid-tier **Origin Shields**, accelerate uncacheable dynamic API calls over warm persistent backbones, and absorb multi-terabit DDoS attacks before packets ever near your origin infrastructure.
+
+## The Problem Before the Solution
+
+Suppose you launch a global media and web platform hosted entirely in Virginia (`us-east-1`) serving `100,000` peak requests/second worldwide:
+
+1. **Speed-of-light handshake waterfall:** For a user in Tokyo (`180 ms` RTT to Virginia), loading a single page over fresh HTTPS requires TCP handshake (`180 ms`) + TLS 1.3 handshake (`180 ms`) + HTML response (`180 ms`) = **`540+ ms`** before the browser even discovers the page's JavaScript and hero image URLs!
+2. **Crushing cloud egress bills:** Serving `500 KB` average assets at `100,000 RPS` pushes `400 Gbps` directly out of your cloud VPC—costing millions of dollars per month in public cloud data-egress fees alone.
+3. **Edge-PoP miss amplification (without Origin Shield):** Even if you deploy `100` independent Edge PoPs, each PoP sees only `1%` of traffic (`1,000 RPS`). Long-tail images miss repeatedly at PoP #14, PoP #47, and PoP #82—and worse, when a viral video drops, all `100` PoPs experience simultaneous cold misses and hammer your origin server `100` times for the exact same file.
+
+## First-Principles Explanation
+
+### 1. How Traffic Finds the Nearest Edge PoP
+
+CDNs steer users to nearby edge caches using two complementary routing techniques:
+
+- **Anycast BGP Routing:** Every Edge PoP worldwide announces the **exact same IP prefix** (e.g., `198.51.100.0/24`) via BGP. Internet routers naturally forward packets along the shortest Autonomous System (AS) path to the closest live PoP. If a PoP suffers power loss or fails health checks, it withdraws its BGP announcement and routers seamlessly drain packets to the next-closest PoP within seconds.
+- **GeoDNS (+ EDNS0 Client Subnet):** Authoritative CDN nameservers return different PoP VIPs depending on the caller's region. Standard recursive DNS hides the end user's IP behind the resolver's IP (causing suboptimal routing if a user in Jakarta uses an American DNS forwarder), so **EDNS0 Client Subnet (ECS)** passes the user's truncated `/24` IP prefix to let GeoDNS steer accurately while allowing active capacity shifting when a single metro PoP fills up.
+
+### 2. Pull CDN vs. Push CDN
+
+- **Pull CDN (Lazy Origin-Fetch):** Edge PoPs start empty; on a cache miss, the PoP fetches the asset from your origin, stores it according to `Cache-Control` headers, and serves subsequent local users from RAM/NVMe. Zero upload pipeline required; ideal for web assets, thumbnails, and dynamic HTML/API caching.
+- **Push CDN (Proactive Pre-Population):** Your pipeline uploads huge static binaries or popular video catalogs directly to edge storage during off-peak hours. Ideal for massive predictable media libraries where a cache miss would overwhelm origin disks.
+
+### 3. Two-Tier Edge + Origin Shield + Request Coalescing
+
+Putting **100 flat edge PoPs** directly in front of one origin leaves two flaws: fragmented long-tail cache hit rates and simultaneous cold misses across 100 PoPs. Placing a **Regional Origin Shield (Mid-Tier L2 Cache)** close to the origin solves both:
+
+1. **Tier Aggregation:** All `100` edge PoPs forward their cache misses through the single shared Origin Shield instead of directly to origin servers. If Tokyo missed an image that Seoul already fetched 2 minutes ago, the Origin Shield serves it immediately—**origin sees zero hits**.
+2. **Request Coalescing (`Singleflight` / Collapsed Forwarding):** If `10,000` users at a PoP (or `100` PoPs hitting the Shield) simultaneously request an uncached viral asset during the `200 ms` fetch window, the cache holds `9,999` identical requests waiting in memory and dispatches **exactly 1** upstream request to the origin.
+
+### 4. Dynamic Site Acceleration (Even Without Caching)
+
+Even for uncacheable `POST /checkout` or `GET /api/me` requests, putting a CDN in front cuts latency dramatically:
+
+- Terminating TCP + TLS locally at `12 ms` RTT instead of `180 ms` eliminates **2 transoceanic RTTs** (`336 ms`) on connection setup.
+- The Edge PoP then ships the request to origin over **pre-warmed, congestion-tuned persistent HTTP/2/QUIC backbone pools**, avoiding slow-start ramp-up over lossy public internet hops.
+
+### 5. Cache Key Hygiene and Freshness Directives
+
+A CDN cache is just a key-value map—usually keyed by `(scheme, host, normalized_path, allowlisted_query_params, selected_vary_headers)`.
+
+- **`Cache-Control: public, max-age=60, s-maxage=3600`:** Browsers cache for `60 s` while shared CDN caches retain the asset for `1 hour`.
+- **`stale-while-revalidate=300`:** Serves an expired edge object *immediately* (`10 ms` TTFB!) while refreshing asynchronously from origin in the background—eliminating tail latency spikes on TTL expiry.
+- **`stale-if-error=86400`:** Keeps serving the cached version for up to `24 hours` if the origin returns `5xx` or times out—turning origin crashes into invisible background blips for read traffic.
+
+## Practical Worked Examples
+
+Let's compute the exact **Cache Hit Ratio (CHR)**, **origin request offload**, **cloud egress bill savings**, and **TTFB latency reduction** of a two-tier Edge + Origin Shield CDN.
+
+### Origin Shield Cache Hit Ratio and Egress Bandwidth Math
+
+Suppose a global platform delivers **`100,000` requests/second** peak (`500 KB` average payload) across **`100` Edge PoPs**:
+
+- Peak global bandwidth = `100,000 × 500 KB = 50 GB/s = 400 Gbps`.
+- Assume `24-hour` average throughput is `50%` of peak = `25 GB/s` (`200 Gbps`), which equals `25 GB/s × 2,592,000 s/month = 64.8 PB/month` (`64,800,000 GB`).
+- Cloud origin egress pricing = `$0.05/GB` (`$50,000/PB`).
+- **Flat Edge PoPs (L1)** achieve **`82%` Cache Hit Ratio** (`18%` miss rate) due to long-tail distribution across 100 cities.
+- Adding a **Regional Origin Shield (L2)** catches **`80%`** of those L1 edge misses before reaching the origin.
+
+<Calculation title="Origin Shield Cache Hit Ratio & Bandwidth Savings" summary="Effective CHR: 96.4% · Origin RPS: 100k -> 3.6k (5x lower than flat CDN) · Saves ~$3.12M/mo origin egress">
+--- Baseline A: Direct Origin (No CDN) ---
+Origin RPS = 100,000 RPS | Peak Origin Egress = 400 Gbps (50 GB/s)
+Monthly Origin Egress = 64,800,000 GB × $0.05/GB = $3,240,000/month
+
+--- Baseline B: Flat 100-PoP CDN (No Origin Shield, 82% L1 CHR) ---
+L1 Miss Rate = 1 - 0.82 = 18%
+Origin RPS = 100,000 × 0.18 = 18,000 RPS
+Peak Origin Egress = 400 Gbps × 0.18 = 72 Gbps (9.0 GB/s)
+Monthly Origin Egress = 64.8 PB × 0.18 = 11.664 PB -> $583,200/month
+
+--- Scenario C: Two-Tier Edge (82% L1 CHR) + Origin Shield (80% L2 CHR on Misses) ---
+Effective Origin Miss Rate = 0.18 × (1 - 0.80) = 0.18 × 0.20 = 3.6%
+Effective Global Cache Hit Ratio = 1 - 0.036 = 96.4%!
+Origin RPS = 100,000 × 0.036 = 3,600 RPS (5x reduction vs. unshielded CDN!)
+Peak Origin Egress = 400 Gbps × 0.036 = 14.4 Gbps (1.8 GB/s)
+Monthly Origin Egress = 64.8 PB × 0.036 = 2.3328 PB -> $116,640/month
+Additional Origin Egress Savings from Shield = $583,200 - $116,640 = $466,560/month (80% cut!)
+Total Origin Egress Reduction vs. Direct Origin = 96.4% ($3,123,360/month saved before CDN fees)
+</Calculation>
+
+### TLS + TTFB Latency Math (Tokyo User -> Virginia Origin)
+
+Compare a first-time user in Tokyo (`12 ms` RTT to Tokyo PoP, `180 ms` RTT to Virginia Origin with `20 ms` origin render):
+
+- **Direct to Virginia Origin:** TCP (`180 ms`) + TLS 1.3 (`180 ms`) + HTTP Req/Resp (`180 ms + 20 ms`) = **`560 ms` TTFB**.
+- **Edge PoP Cache Hit:** TCP (`12 ms`) + TLS 1.3 (`12 ms`) + Edge RAM Hit (`12 ms + 2 ms`) = **`38 ms` TTFB** (**`14.7×` faster**!).
+- **Edge PoP Dynamic Cache Miss (over pre-warmed Edge-to-Origin pool):** TCP (`12 ms`) + TLS 1.3 (`12 ms`) + Edge-to-Origin fetch (`180 ms + 20 ms`) + Edge-to-User (`12 ms`) = **`236 ms` TTFB** (**`2.4×` faster**—saving `324 ms` strictly from edge TLS/TCP termination!).
+
+## Step-by-Step Walkthrough
+
+Trace a global request for `https://cdn.example.com/images/shoe-42.webp?utm_source=email`:
+
+1. **Anycast BGP Routing:** The client resolves `cdn.example.com` to an Anycast VIP and BGP directs packets to the closest healthy Edge PoP in Frankfurt (`10 ms` RTT).
+2. **Edge TLS Termination:** Frankfurt PoP completes TLS 1.3 locally and checks WAF/rate-limit rules at the edge.
+3. **Cache Key Normalization:** The PoP constructs the canonical cache key: strips marketing query params (`utm_source`, `fbclid`), normalizes path casing, and keys `Accept: image/webp` cleanly (`format=webp` rather than raw `User-Agent` string).
+4. **L1 Edge Lookup & Singleflight Coalescing:** If Frankfurt PoP holds the object within `s-maxage`, it responds immediately with `Age: 412` and `X-Cache: HIT`. On miss, Frankfurt PoP acquires an in-memory **singleflight lock** for that cache key so 500 concurrent Frankfurt viewers trigger only one upstream miss request to the Origin Shield.
+5. **L2 Origin Shield Lookup:** The Regional Origin Shield in `us-east` checks its L2 NVMe cache. If another PoP already pulled `shoe-42.webp`, the Shield returns it immediately without waking origin servers. On L2 miss, the Shield coalesces global PoP requests into **1** origin fetch over a persistent HTTP/2 pool.
+6. **Origin Response & Stale Policies:** The origin serves `shoe-42.webp` with `Cache-Control: public, max-age=300, s-maxage=86400, stale-while-revalidate=600, stale-if-error=86400`. Both Shield and Frankfurt PoP populate their caches and stream the response back to the user.
+
+## Architecture Diagram
+
+The diagram below depicts a global Anycast Edge PoP tier feeding a Regional Origin Shield with request coalescing in front of origin infrastructure.
+
+<ArchitectureDiagram
+  title="Global Two-Tier CDN with Anycast Edge PoPs and Origin Shield"
+  caption="Anycast BGP directs regional users to nearby Edge PoPs for local TLS and L1 caching; Edge misses coalesce at a shared Regional Origin Shield (L2) before touching origin storage."
+>
+
+```mermaid
+flowchart LR
+  Tokyo["Tokyo User (12 ms to PoP)"] --> Anycast["Anycast BGP / GeoDNS Routing"]
+  Berlin["Berlin User (10 ms to PoP)"] --> Anycast
+  SaoPaulo["Sao Paulo User (18 ms to PoP)"] --> Anycast
+  Anycast --> PopTYO["Tokyo Edge PoP (TLS + L1 Cache + Coalescer)"]
+  Anycast --> PopFRA["Frankfurt Edge PoP (TLS + L1 Cache + Coalescer)"]
+  Anycast --> PopGRU["Sao Paulo Edge PoP (TLS + L1 Cache + Coalescer)"]
+  PopTYO -- "L1 Miss (18%)" --> Shield["Regional Origin Shield (L2 Cache + Singleflight)"]
+  PopFRA -- "L1 Miss (18%)" --> Shield
+  PopGRU -- "L1 Miss (18%)" --> Shield
+  Shield -- "L2 Miss (3.6% Total)" --> OriginALB["Origin ALB + App / Object Storage"]
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Anycast BGP / GeoDNS Routing:** Directs packets to the nearest healthy PoP and withdraws unhealthy PoPs automatically via BGP route health checks.
+- **Edge PoPs (`PopTYO`, `PopFRA`, `PopGRU`):** Terminate TLS locally, normalize cache keys, enforce WAF/bot protection, absorb DDoS floods, and serve L1 hits out of RAM/NVMe.
+- **Regional Origin Shield:** Aggregates misses across all global Edge PoPs into a single shared L2 cache with request coalescing, raising effective global CHR from ~`82%` to `96.4%` and preventing multi-PoP cold-miss storms.
+- **Origin ALB & Object Storage:** Serves only collapsed cache misses and uncacheable writes over persistent pre-warmed connections from the Origin Shield.
+- **Failure Behavior:** If `PopFRA` loses connectivity, BGP re-routes Berlin traffic seamlessly to Amsterdam or London PoPs within seconds. If `OriginALB` experiences a 10-minute outage, Edge PoPs and the Shield continue serving cached assets cleanly using `stale-if-error` instead of returning `502/504` errors to users.
+
+## Engineering Trade-Offs
+
+Select CDN caching topologies and invalidation primitives based on asset mutability, catalog tail size, and origin tolerance.
+
+<TradeOffTable
+  title="CDN Delivery and Caching Topology Trade-Offs"
+  caption="Adding an Origin Shield slightly increases cold-miss hop count for distant PoPs in exchange for dramatically higher global cache hit ratios and origin stability."
+>
+
+| Strategy | Effective Cache Hit Ratio | Origin Protection | Cold-Miss Latency | Best-Fit Workload |
+| :--- | :--- | :--- | :--- | :--- |
+| **No CDN (Origin Direct)** | `0%` edge offload | None (full traffic + DDoS hits origin) | `1×` origin RTT + `2` handshake RTTs | Strictly internal VPC services or zero-cache endpoints |
+| **Flat Pull CDN (No Shield)** | High for head assets (`75–85%`), weak on long tail | Vulnerable to `N`-PoP cold-miss stampedes | Fast local edge-to-origin single hop | Small static sites with very few popular files |
+| **Pull CDN + Origin Shield** | Very high (`93–98%+`) across long tail | Strong (`N` PoPs collapse to `1` origin fetch) | Adds `~2–15 ms` shield hop on cold misses | E-commerce catalogs, APIs, media thumbnails, global web apps |
+| **Push CDN (Pre-Warming)** | Near `99%+` for scheduled catalog | Complete isolation from cold user surges | Near zero misses for pushed files | Large game patches, VOD movie catalogs, OS updates |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified architecture — Cloudflare:** Operates an **Anycast network across 300+ cities**, terminating TLS at the edge via its Rust-based **Pingora** proxy, using **Tiered Cache / Regional Origin Shields** to collapse global misses, and running **Argo Smart Routing** to measure real-time backbone congestion for dynamic uncached paths.
+- **Verified architecture — Netflix Open Connect:** Rather than relying solely on generic internet transit, Netflix places custom **Open Connect Appliances (OCAs)** directly inside partner ISP data centers worldwide and **pushes** encoded video segments proactively during off-peak overnight hours—offloading >95% of video traffic before it ever crosses public transit backbones.
+- **Verified architecture — Fastly (Varnish + Surrogate-Keys):** Fastly runs Varnish-derived edge caches supporting **sub-150 ms global `Surrogate-Key` invalidation**—allowing e-commerce origins to tag cached product pages with `product-123` and purge only affected URLs globally when inventory sells out without dropping the rest of the cache.
+- **Teaching simplification vs. production reality:** Introductory diagrams often depict CDNs as passive static image buckets. In production, CDNs run programmable **Edge Workers** (handling A/B routing, JWT verification, and bot mitigation at `10 ms` distance), separate **cache-busting immutable URLs** (`/app.8f9c2a.js`) from tagged **API/HTML caches**, and aggressively strip noisy tracking query params before cache lookup.
+
+## Code / Pseudocode Example
+
+Below is a TypeScript Edge CDN cache node simulator demonstrating **normalized cache keys** (stripping marketing query params + canonicalizing `Vary`), **`stale-while-revalidate` / `stale-if-error` freshness**, and **`singleflight` request coalescing** so `1,000` concurrent misses trigger only **1** origin fetch.
+
+```ts
+interface OriginResponse {
+  status: number;
+  body: string;
+  maxAgeSec: number;
+  swrSec: number;
+  staleIfErrorSec: number;
+}
+
+interface CacheEntry {
+  body: string;
+  freshUntilMs: number;
+  swrUntilMs: number;
+  staleIfErrorUntilMs: number;
+}
+
+export class EdgeCdnCache {
+  private readonly store = new Map<string, CacheEntry>();
+  private readonly inFlight = new Map<string, Promise<CacheEntry>>();
+
+  constructor(private readonly fetchOrigin: (normalizedUrl: string) => Promise<OriginResponse>) {}
+
+  buildCacheKey(rawUrl: string, acceptHeader = ""): string {
+    const url = new URL(rawUrl);
+    // Strip marketing trackers so ?utm_source=... never fragments cache hit ratio
+    for (const param of ["utm_source", "utm_medium", "utm_campaign", "fbclid", "gclid"]) {
+      url.searchParams.delete(param);
+    }
+    url.searchParams.sort();
+    // Canonicalize Accept into coarse variant instead of raw Vary: User-Agent
+    const webp = acceptHeader.includes("image/webp") ? "webp" : "orig";
+    return `${url.origin}${url.pathname}?${url.searchParams.toString()}|${webp}`;
+  }
+
+  async handleRequest(rawUrl: string, acceptHeader = "", nowMs = Date.now()): Promise<{ body: string; cacheStatus: string }> {
+    const key = this.buildCacheKey(rawUrl, acceptHeader);
+    const cached = this.store.get(key);
+
+    if (cached && nowMs <= cached.freshUntilMs) {
+      return { body: cached.body, cacheStatus: "HIT" };
+    }
+
+    // Serve stale immediately while refreshing asynchronously in background
+    if (cached && nowMs <= cached.swrUntilMs) {
+      void this.revalidateSingleflight(key, rawUrl, nowMs).catch(() => undefined);
+      return { body: cached.body, cacheStatus: "STALE_REVALIDATING" };
+    }
+
+    try {
+      const fresh = await this.revalidateSingleflight(key, rawUrl, nowMs);
+      return { body: fresh.body, cacheStatus: "MISS" };
+    } catch (err) {
+      if (cached && nowMs <= cached.staleIfErrorUntilMs) {
+        return { body: cached.body, cacheStatus: "STALE_ON_ERROR" };
+      }
+      throw err;
+    }
+  }
+
+  private revalidateSingleflight(key: string, rawUrl: string, nowMs: number): Promise<CacheEntry> {
+    const existing = this.inFlight.get(key);
+    if (existing) return existing;
+
+    const task = (async () => {
+      const res = await this.fetchOrigin(rawUrl);
+      const entry: CacheEntry = {
+        body: res.body,
+        freshUntilMs: nowMs + res.maxAgeSec * 1000,
+        swrUntilMs: nowMs + (res.maxAgeSec + res.swrSec) * 1000,
+        staleIfErrorUntilMs: nowMs + (res.maxAgeSec + res.staleIfErrorSec) * 1000,
+      };
+      this.store.set(key, entry);
+      return entry;
+    })().finally(() => {
+      this.inFlight.delete(key);
+    });
+
+    this.inFlight.set(key, task);
+    return task;
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `handleRequest` accepts a URL and client `Accept` header, normalizes the cache key cleanly, checks fresh/SWR windows, and returns `{ body, cacheStatus }`.
+- **Design rationale:** `inFlight.get(key)` ensures that if `5,000` concurrent viewers miss the same expired hero image simultaneously, all `5,000` await the **single** upstream `fetchOrigin` promise (**request coalescing**). Meanwhile `STALE_REVALIDATING` eliminates origin round-trip latency entirely during soft expiry windows.
+- **Limitations:** Real CDN caches must respect `Cache-Control: private` / `no-store` / `Set-Cookie` (never caching private responses in shared storage!), implement LRU/LFU eviction under fixed RAM/NVMe caps, and avoid coalescing uncacheable personalized `POST` requests.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Caching Personalized Responses in Shared CDN Storage">
+If an origin accidentally omits `Cache-Control: private, no-store` on `/api/profile` or returns `Set-Cookie` while a CDN rule overrides caching to "Cache Everything," the Edge PoP caches User A's account balance or session token and serves it to User B! Never cache authenticated routes or responses containing `Set-Cookie` or `Authorization`-dependent bodies at a shared CDN PoP without explicit cryptographic edge-token checks or `private, no-store`.
+</Warning>
+
+- **Setting `Vary: User-Agent` or leaving raw query strings in cache keys:** There are tens of thousands of unique browser `User-Agent` strings and ad-click query strings (`?fbclid=...`, `?utm_campaign=...`). Including them unnormalized shatters cache hit ratios from `95%` down to under `10%`.
+- **Issuing wildcard `/*` cache purges during traffic peaks:** Wiping your entire CDN cache simultaneously sends a sudden `100%` miss flood across all PoPs straight into your origin database. Use **immutable content-hashed filenames** (`/bundle.3f8a91.js` with `max-age=31536000, immutable`) for deploys and granular **`Surrogate-Key` tags** for dynamic content.
+- **Assuming a CDN helps uncached APIs only if it caches JSON:** Even zero-cache dynamic APIs see dramatic `TTFB` drops via edge TLS termination (`10 ms` local handshake vs. `180 ms` origin handshake) and pre-warmed HTTP/2 edge-to-origin pools.
+
+## Failure Scenarios
+
+1. **Global Wildcard Purge Stampede:** An engineer runs a `purge(/*)` script right after pushing a CSS fix at peak traffic (`100,000 RPS`). Cache Hit Ratio plummets from `96%` to `0%` instantly; origin servers and databases crash under `25×` normal load even with Origin Shield. **Mitigation:** Never purge `/*` globally—deploy versioned content-hashed URLs for code/assets and rate-limited tag purges paired with `stale-while-revalidate`.
+2. **Cross-User Cache Poisoning / Data Leak:** A misconfigured CDN page rule caches `/graphql` or `/v1/me` ignoring `Authorization` headers, exposing private user records globally until emergency purge completes. **Mitigation:** Enforce explicit `Cache-Control: private, no-store` defaults on authenticated APIs, reject caching whenever `Set-Cookie` is present, and configure CDN rules on strict allowlisted `/public/*` prefixes.
+3. **Anycast PoP Blackhole or BGP Hijack:** A misconfigured metro PoP loses internal upstream connectivity while still announcing its BGP Anycast VIP, silently blackholing traffic for an entire city. **Mitigation:** Automate health-driven BGP route withdrawal so dead PoPs stop announcing prefixes within seconds and traffic drains cleanly to neighboring PoPs.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Your flat 80-PoP CDN achieves a 75% edge Cache Hit Ratio globally (25% miss rate to origin). You add a Regional Origin Shield that achieves an 80% cache hit ratio on the incoming edge misses. What is your new effective global Cache Hit Ratio (CHR) and how much does origin request load drop?"
+  options={[
+    "80% global CHR; origin requests drop by 20%.",
+    "95% global CHR; origin requests drop by 80% compared to the unshielded CDN (from 25% of traffic down to 5%).",
+    "75% global CHR; Origin Shield only reduces latency, not origin request count.",
+    "99% global CHR; origin requests drop by 95%.",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — 95% effective global CHR; origin requests drop by 80% vs. unshielded CDN.</strong></p>
+    <p>With an unshielded CDN, <code>25%</code> of user requests miss the edge and hit the origin. Adding an Origin Shield with an <code>80%</code> hit rate catches <code>80%</code> of that <code>25%</code> miss stream—letting only <code>0.25 × (1 - 0.80) = 0.05</code> (<strong>5%</strong>) reach the origin.</p>
+    <p>Thus effective global CHR rises to <code>1 - 0.05 =</code> <strong>95%</strong>, cutting origin request rate from <code>25%</code> down to <code>5%</code> (a <strong>5× or 80% reduction</strong> relative to the flat CDN!).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A user in Sydney connects to your API server in Frankfurt (190 ms WAN RTT, 25 ms origin processing). Calculate the first-request TTFB (TCP + TLS 1.3 + HTTP GET) for: (a) Direct connection to Frankfurt origin vs. (b) Dynamic uncacheable API pass-through via a Sydney CDN Edge PoP (10 ms user-to-PoP RTT) that maintains a pre-warmed persistent HTTP/2 connection pool to Frankfurt."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>(a) Direct to Frankfurt origin:</strong></p>
+    <p>TCP handshake (<code>190 ms</code>) + TLS 1.3 handshake (<code>190 ms</code>) + HTTP request/response (<code>190 ms + 25 ms</code> processing) = <code>570 + 25 =</code> <strong>595 ms TTFB</strong>.</p>
+    <p><strong>(b) Via Sydney CDN Edge PoP (warm pool to origin):</strong></p>
+    <p>User-to-PoP TCP (<code>10 ms</code>) + User-to-PoP TLS 1.3 (<code>10 ms</code>) + User-to-PoP HTTP leg (<code>10 ms</code> round-trip portion) + PoP-to-Origin over warm HTTP/2 pool (<code>190 ms + 25 ms</code>) = <code>10 + 10 + 10 + 190 + 25 =</code> <strong>245 ms TTFB</strong>.</p>
+    <p>Even for a <strong>0%-cached dynamic request</strong>, terminating TCP and TLS at the local Sydney PoP saves <code>595 - 245 =</code> <strong>350 ms (~59% faster TTFB)</strong> by eliminating two long-haul handshake RTTs!</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Marketing launches an ad campaign linking to `https://cdn.example.com/landing/hero.jpg?utm_campaign=spring_2026&fbclid=xyz123`. Within minutes, your CDN Cache Hit Ratio collapses from 94% to 18%, and origin database/storage CPU pegs at 100%. Why did the ad campaign crash your origin, and what two CDN configurations prevent it?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause: Cache-key fragmentation from unique ad tracking query parameters.</strong></p>
+    <p>Every individual user clicking a social ad arrives with a unique <code>fbclid</code> or tracking token. Because the CDN defaulted to including the full raw query string in its cache key, every user click computed a brand-new cache key, resulting in 100% cache misses straight to the origin.</p>
+    <p><strong>Two fixes:</strong> (1) Normalize CDN cache keys using an explicit <strong>query-parameter allowlist</strong> (or strip tracking params like <code>fbclid</code>, <code>gclid</code>, <code>utm_*</code> before cache lookup); and (2) enable <strong>Origin Shield + singleflight request coalescing</strong> alongside <code>stale-if-error</code> so sudden miss spikes collapse safely before hitting origin.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Why are immutable content-hashed URLs (e.g., `/assets/app.9c4e12.js` with `Cache-Control: public, max-age=31536000, immutable`) strongly preferred over fixed filenames (`/assets/app.js`) paired with wildcard CDN purges during deploys?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>With fixed filenames and purges, deploys cause global cache invalidation storms (sending miss floods to origin), risk propagation races where users fetch new HTML referencing old cached JS, and require managing purge API rate limits.</p>
+    <p>With <strong>content-hashed URLs</strong>, old HTML continues safely referencing <code>app.9c4e12.js</code> while new deploys publish <code>app.7b10af.js</code> as a brand-new URL—giving 1-year edge/browser caching, zero stale-JS/HTML version skew, and zero purge stampedes.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Synthesis">
+- CDNs overcome speed-of-light latency via **Anycast BGP** / **GeoDNS** routing to local **Edge PoPs** that terminate TCP/TLS within `10–20 ms` of users—accelerating both cached and dynamic API traffic.
+- Adding a **Regional Origin Shield (L2)** with **`singleflight` request coalescing** dramatically amplifies effective Cache Hit Ratio (`82%` flat -> `96.4%` shielded) and cuts origin RPS/egress by `5×` or more.
+- Pair **`s-maxage`**, **`stale-while-revalidate`**, and **`stale-if-error`** to eliminate cache-expiry tail spikes and keep serving read traffic gracefully during origin outages.
+- Prevent cache-key fragmentation by normalizing query strings and avoiding `Vary: User-Agent`, and guard authenticated endpoints strictly with `Cache-Control: private, no-store`.
+- Prefer **content-hashed immutable URLs** or granular **`Surrogate-Key` tag purges** over global wildcard `/*` invalidations.
+</KeyTakeaways>

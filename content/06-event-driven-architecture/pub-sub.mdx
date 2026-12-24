@@ -1,0 +1,327 @@
+---
+title: "Publish-Subscribe (Pub/Sub)"
+description: "Broadcast domain events to multiple independent services using Pub/Sub topics, durable subscriber queues, broker-side attribute filtering, and fan-out bandwidth math."
+module: "06-event-driven-architecture"
+order: 3
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["message-queues", "producers-and-consumers", "consistent-hashing"]
+tags: ["pub-sub", "fan-out", "topics", "event-routing", "filtering", "decoupling"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish **point-to-point message queues** from **Publish-Subscribe (Pub/Sub) fan-out**, and combine both into **Topic + Subscriber Queues** for microservice isolation.
+- Compare **ephemeral broadcast Pub/Sub** (Redis Pub/Sub) against **durable subscription pipelines** (SNS + SQS, Google Cloud Pub/Sub, Kafka consumer groups).
+- Design **topic hierarchies** and **broker-side attribute filter policies** to minimize wasted fan-out deliveries and downstream deserialization load.
+- Calculate **fan-out amplification**, broker egress bandwidth, and per-subscriber failure isolation storage requirements.
+
+## Introduction
+
+A point-to-point message queue solves 1-to-1 asynchronous handoff: one order produces one fulfillment task consumed by **one** worker. But modern systems rarely stop at a single downstream reaction. When a customer completes an order, Billing captures the invoice, Inventory decrements stock, Fraud scores risk, Loyalty awards points, Search updates popularity rankings, and Analytics streams revenue metrics.
+
+If the Order service calls all six services directly—or pushes onto six separate hard-coded queues—every new subscriber forces changes and redeploys inside the Order service. **Publish-Subscribe (Pub/Sub)** flips that dependency: the Order service publishes a single `OrderPlaced` event to a **topic**, completely unaware of who listens or how many subscribers react tomorrow.
+
+## The Problem Before the Solution
+
+Imagine a growing marketplace checkout service that originally pushed tasks onto a single `fulfillment-queue`. Over 18 months, five additional teams request notifications whenever an order completes:
+
+- First, engineers add five synchronous webhooks or five sequential `queue.send()` calls inside `OrderService.placeOrder()`.
+- Suddenly `OrderService` imports six client SDKs, owns six retry configurations, and experiences partial failures: Fraud's queue times out after Inventory's queue already accepted the message.
+- Worse, a junior engineer launches a new Notifications worker and accidentally points it at the existing `order-events` point-to-point queue alongside Billing! Now **competing consumer semantics** steal `50%` of events: Billing processes half the orders and Notifications processes the other half—leaving half your customers unbilled and the other half unnotified!
+
+Without a dedicated **Pub/Sub fan-out layer** separating event publication from per-service consumption groups, teams cannot add subscribers safely without breaking existing workflows.
+
+## First-Principles Explanation
+
+### 1. Queue vs Topic vs Topic-to-Queue Fan-Out
+
+Distinguish three core messaging topologies clearly:
+
+- **Point-to-Point Queue:** `1` message delivered to **1 of N competing workers** (work distribution).
+- **Pure Pub/Sub Topic:** `1` published message delivered to **all M subscribers** (broadcast).
+- **Hybrid Fan-Out (Topic + Subscriber Queues / Consumer Groups):** `1` published message fans out to **M logical subscriber services**, and inside each service, `N` competing worker pods load-balance that service's copy! This hybrid topology is the standard backbone of event-driven microservices.
+
+### 2. Ephemeral vs Durable Subscriptions
+
+Not all Pub/Sub brokers preserve events when a subscriber disconnects:
+
+- **Ephemeral (Fire-and-Forget) Pub/Sub:** Examples include **Redis `PUBLISH/SUBSCRIBE`** and raw WebSocket fan-out. Messages exist only in flight across active TCP sockets. If a subscriber pod restarts for `4 seconds`, every event published during those 4 seconds is **permanently lost** for that subscriber. Use ephemeral Pub/Sub strictly for live chat presence, UI invalidation hints, or real-time dashboards backed by periodic state sync.
+- **Durable Subscriptions:** Examples include **AWS SNS -> SQS**, **Google Cloud Pub/Sub**, **RabbitMQ Topic Exchanges -> Durable Queues**, and **Kafka Topics + Consumer Groups**. Each registered subscription holds a durable buffer (queue or committed consumer offset). If the Analytics service goes offline for `3 hours`, Billing and Inventory run unimpeded while Analytics' subscription safely retains every missed message until recovery.
+
+### 3. Routing Models: Wildcard Subjects vs Attribute Filters
+
+When a topic receives thousands of mixed events per second, subscribing every consumer to every message wastes network bandwidth and consumer CPU:
+
+- **Hierarchical Topic / Subject Wildcards (AMQP Topic Exchanges, NATS):** Producers publish to structured subjects like `orders.us.created` or `orders.eu.refunded`. Subscribers bind with wildcards (`*` matches one token, `#` or `>` matches zero or more tokens), such as `orders.*.created` or `orders.eu.#`.
+- **Broker-Side Attribute Filtering (SNS Filter Policies, Pub/Sub Filters):** Messages carry flat metadata attributes (`{ "region": "eu", "tier": "vip", "totalUsd": 450 }`). Subscribers attach predicate policies at the broker, so the broker drops non-matching events *before* pushing them onto downstream queues.
+
+<Callout type="important" title="Never Subscribe HTTP Endpoints Directly for Critical Workflows">
+Subscribing a raw service HTTP endpoint straight to a Pub/Sub push topic skips persistent per-subscriber buffering. If that service deploys slowly or suffers a 10-minute outage, the Pub/Sub broker exhausts short retry windows or stalls deliveries. Always fan out from a **Topic into per-service Durable Queues (or independent Consumer Groups)** so each service absorbs outages independently without noisy-neighbor cross-talk.
+</Callout>
+
+### 4. Fan-Out Amplification and Failure Isolation
+
+Pub/Sub shifts work from the producer to the **broker egress and subscriber storage**. A single `1 event/sec` publish across `20` subscribers generates `20 deliveries/sec` (**20x fan-out amplification**). Because subscribers progress at wildly different speeds—Fraud reacts in `20 ms`, whereas Data Warehouse batch loaders flush every `5 minutes`—**per-subscriber queues or independent offset pointers** are essential so the slowest subscriber never throttles faster peers.
+
+## Practical Worked Examples
+
+Let's calculate **fan-out delivery rate, broker egress bandwidth, and filter savings** for our e-commerce `OrderPlaced` topic.
+
+<Calculation title="Pub/Sub Fan-Out Amplification & Filtering Savings" summary="75,600 peak deliveries/s · 294 Mbps saved via filtering">
+
+**Inputs:**
+- Average publish rate: `2,000 events/sec` · Peak publish rate: `8,000 events/sec`
+- Serialized event payload (`1,500 B`) + attributes/envelope (`300 B`) = `1,800 bytes/event`
+- Subscribers: `12` independent microservices (`9` receive `100%` of events; `3` region/VIP services match only `15%` each)
+
+**Case A — Unfiltered Broadcast to All 12 Subscribers:**
+- Fan-out multiplier = `12x`
+- Peak egress delivery rate = `8,000 × 12 = 96,000 deliveries/sec`
+- Peak broker egress bandwidth = `96,000 × 1,800 B = 172,800,000 B/s = 172.8 MB/s` (`1.38 Gbps`)
+- Wasted deliveries dropped on consumer side = `3 × 0.85 × 8,000 = 20,400 events/sec`
+
+**Case B — Broker-Side Attribute Filter Policies:**
+- Effective fan-out multiplier = `(9 × 1.00) + (3 × 0.15) = 9.45x`
+- Peak egress delivery rate = `8,000 × 9.45 = 75,600 deliveries/sec`
+- Peak broker egress bandwidth = `75,600 × 1,800 B = 136,080,000 B/s = 136.08 MB/s` (`1.09 Gbps`)
+- **Savings:** `20,400 deliveries/sec` eliminated · `36.72 MB/s` (`293.8 Mbps`) network egress saved · zero useless JSON parsing in those 3 subscriber fleets!
+
+**Isolated Outage Storage (if 1 full-feed subscriber stops for 1 hour at peak):**
+- Unconsumed messages buffered = `8,000 × 3,600 s = 28,800,000 events`
+- Dedicated subscriber queue size = `28,800,000 × 1,800 B = 51.84 GB` (raw single-copy), while all other 11 services maintain `0` extra backlog.
+
+</Calculation>
+
+<WorkedExample title="Why Fan-Out Bandwidth Scales Differently From Point-to-Point Queues">
+Notice that in a point-to-point queue, adding 10 consumer pods does **not** multiply total broker egress—total deliveries stay equal to total ingress (`8,000/sec`). In Pub/Sub, adding 10 new **subscriber groups** multiplies total broker egress by `10x`! Always estimate `ingress_rate × average_matching_subscribers` when sizing topic brokers, network interfaces, and cloud data-transfer budgets.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Trace how a single `OrderPlaced` event reaches multiple services cleanly through a Topic + Subscriber Queues topology:
+
+1. **Single Publish Call:** Checkout service commits the order and publishes one `OrderPlaced` event (with attributes `region: "eu"`, `tier: "vip"`, `totalCents: 45000`) to the `orders-topic`.
+2. **Broker Routing & Filtering:** The Pub/Sub broker evaluates subscription bindings in parallel:
+   - `billing-sub` (no filter) -> matches -> forwards copy to `billing-queue`.
+   - `inventory-sub` (no filter) -> matches -> forwards copy to `inventory-queue`.
+   - `vip-concierge-sub` (filter `tier == "vip"`) -> matches -> forwards copy to `vip-concierge-queue`.
+   - `us-tax-sub` (filter `region == "us"`) -> **does not match** -> skipped without writing to `us-tax-queue`.
+3. **Independent Competing Consumption:** Billing runs 8 worker pods pulling from `billing-queue`; VIP Concierge runs 2 worker pods pulling from `vip-concierge-queue`.
+4. **Slow Subscriber Containment:** Suppose `analytics-queue` backs up by `400,000` messages during a warehouse maintenance window. `billing-queue` and `inventory-queue` stay completely empty and process orders in under `50 ms`.
+
+## Architecture Diagram
+
+The diagram below illustrates the standard **Topic Fan-Out + Per-Service Durable Queue** pattern with broker-side attribute filtering and independent competing consumer pools.
+
+<ArchitectureDiagram
+  title="Durable Pub/Sub Fan-Out with Attribute Filtering and Subscriber Isolation"
+  caption="Each subscriber service gets an isolated queue (or independent Kafka consumer group) fed by broker-side filters, enabling both 1-to-many broadcast and within-service horizontal scaling."
+>
+```mermaid
+flowchart LR
+  OrderAPI["Order Service (Single Publish)"] --> Topic["Orders Pub/Sub Topic (Filter Engine)"]
+  Topic -->|"All Events"| Q1["Billing Queue"]
+  Topic -->|"All Events"| Q2["Inventory Queue"]
+  Topic -->|"Filter: tier=vip"| Q3["VIP Concierge Queue"]
+  Topic -->|"Filter: region=us"| Q4["US Tax Queue"]
+  Q1 --> B1["Billing Workers (x8)"]
+  Q2 --> I1["Inventory Workers (x4)"]
+  Q3 --> V1["VIP Workers (x2)"]
+  Q4 --> T1["Tax Workers (x2)"]
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Publisher (`Order Service`):** Knows only the topic schema and name. Adding a new Fraud or Loyalty team requires **zero code changes** to Order Service.
+- **Topic Filter Engine:** Evaluates wildcard subject trees or attribute predicates right inside the broker before dispatching downstream.
+- **Subscriber Queues (`Q1`–`Q4`):** Provide independent durability, retry policies, visibility timeouts, and Dead Letter Queues tailored to each team's SLA.
+- **Competing Worker Fleets:** Scale independently per queue—Billing might scale to 8 pods while VIP Concierge runs 2 pods.
+
+### Failure Behavior
+
+- If **VIP Workers go offline for 30 minutes**, messages pile safely inside `VIP Concierge Queue` (`Q3`) without delaying `Billing` or `Inventory` by a single millisecond.
+- If a **published schema breaks** one subscriber (`Tax Workers` throws JSON parse errors), `Q4` isolates the failures and moves bad messages to Tax's DLQ without poisoning `Q1`–`Q3`.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Comparing Pub/Sub Implementation Topologies"
+  caption="Choose your Pub/Sub backbone based on durability needs, retention/replay requirements, and expected subscriber count."
+  headers={["Topology", "Durability & Offline Catchup", "Filtering & Routing", "Fan-Out Cost & Latency", "Best Use Cases"]}
+  rows={[
+    ["Ephemeral Socket Pub/Sub (Redis Pub/Sub)", "None; disconnected subscribers drop events silently", "Exact channel or glob pattern match", "Sub-millisecond RAM broadcast; drops if slow", "Live UI presence, chat room fan-out, cache-invalidation hints"],
+    ["Topic + Durable Queues (SNS + SQS, RabbitMQ Fanout/Topic)", "High; each subscriber queue persists independently", "Rich attribute filters or AMQP wildcard bindings", "Medium cost (paid per publish + per delivered copy)", "Microservice domain event fan-out with per-team SLAs and DLQs"],
+    ["Google Cloud Pub/Sub", "High; per-subscription unacked retention (up to 7+ days)", "SQL-like subscription filter expressions", "Low latency push/pull with managed scaling", "Cloud-native multi-service event distribution and data ingestion"],
+    ["Partitioned Event Log (Kafka + Consumer Groups)", "Very high; immutable log retained for days/months", "Topic-level routing; consumer filters in app code", "Cheap sequential multi-reader replay from page cache", "High-throughput streaming, replayable event pipelines, CDC"]
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **AWS SNS + SQS Fan-Out:** This is one of the most common verified patterns in production AWS backends: applications publish once to an **SNS Topic** with **Message Filter Policies**, fanning out into dedicated **SQS Queues** owned by separate microservices. Each team manages its own SQS visibility timeout, alarm thresholds, and Dead Letter Queue.
+- **Redis Pub/Sub vs Redis Streams:** Engineers frequently confuse the two. Legacy **Redis `PUBLISH`/`SUBSCRIBE`** is purely ephemeral (zero disk persistence, zero replay, zero ACKs)—if a worker reconnects after 2 seconds, events are gone. **Redis Streams (`XADD` / `XREADGROUP`)** behaves like a lightweight persistent log supporting consumer groups, ACKs, and replay.
+- **Kafka Consumer Groups as Durable Pub/Sub:** When multiple *different* consumer groups (`group = billing`, `group = analytics`, `group = search`) subscribe to the same Kafka topic, Kafka acts as a durable Pub/Sub bus where every group independently tracks its own offset across retained log segments without duplicating stored payloads per subscriber!
+
+## Code / Pseudocode Example
+
+Below is TypeScript implementing a **Topic Router** supporting AMQP-style subject wildcards (`*` matches one dot-delimited segment, `#` matches zero or more remaining segments) plus attribute filter predicates, fanning out into isolated subscriber queues.
+
+```ts
+interface DomainEvent<T = unknown> {
+  id: string;
+  subject: string; // e.g., "orders.eu.created"
+  attributes: Record<string, string | number | boolean>;
+  payload: T;
+}
+
+interface Subscription {
+  name: string;
+  subjectPattern: string; // e.g., "orders.*.created" or "orders.#"
+  attributeFilter?: Record<string, string | number | boolean>;
+  queue: DomainEvent[];
+}
+
+export function matchesSubject(pattern: string, subject: string): boolean {
+  const pTokens = pattern.split(".");
+  const sTokens = subject.split(".");
+  let i = 0;
+
+  while (i < pTokens.length) {
+    if (pTokens[i] === "#") return true; // matches zero or more trailing tokens
+    if (i >= sTokens.length) return false;
+    if (pTokens[i] !== "*" && pTokens[i] !== sTokens[i]) return false;
+    i++;
+  }
+  return i === sTokens.length;
+}
+
+export class PubSubRouter {
+  private readonly subscriptions: Subscription[] = [];
+
+  subscribe(
+    name: string,
+    subjectPattern: string,
+    attributeFilter?: Record<string, string | number | boolean>,
+  ): DomainEvent[] {
+    const queue: DomainEvent[] = [];
+    this.subscriptions.push({ name, subjectPattern, attributeFilter, queue });
+    return queue;
+  }
+
+  publish(event: DomainEvent): string[] {
+    const deliveredTo: string[] = [];
+
+    for (const sub of this.subscriptions) {
+      if (!matchesSubject(sub.subjectPattern, event.subject)) continue;
+
+      if (sub.attributeFilter) {
+        const matchesAll = Object.entries(sub.attributeFilter).every(
+          ([k, expected]) => event.attributes[k] === expected,
+        );
+        if (!matchesAll) continue;
+      }
+
+      // Enqueue an isolated copy per matching subscriber queue
+      sub.queue.push({ ...event, attributes: { ...event.attributes } });
+      deliveredTo.push(sub.name);
+    }
+
+    return deliveredTo;
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `subscribe(name, subjectPattern, attributeFilter)` registers a named subscriber queue and returns its dedicated queue buffer. `publish(event)` tests every subscription against both `matchesSubject` and `attributeFilter`, pushing an isolated event copy into every matching subscriber queue and returning the matched subscriber names.
+- **Design rationale:** Splitting the event copy per subscriber prevents one service from mutating attributes seen by another and isolates queue growth per team. Evaluating routing predicates inside the broker avoids pushing irrelevant messages over the network.
+- **Limitations:** `publish()` linearly scans all `S` subscriptions (`O(S)` per event). Production brokers handling tens of thousands of distinct subscriptions replace linear scans with **trie / radix trees** for subject patterns and inverted indexes for attribute filters. Furthermore, an in-memory `DomainEvent[]` array lacks persistence and visibility timeouts; real systems forward matched events into durable queues (like SQS or Raft-backed Quorum Queues).
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Putting Two Different Services in the Same Consumer Group">
+A remarkably common bug in Kafka and RabbitMQ occurs when a new microservice copies an existing service's configuration—including the exact same `group.id` (or shares the same single queue name). Instead of both services receiving every event (Pub/Sub), they become **competing consumers**, silently stealing half the events from each other! Every distinct logical subscriber service must own its own unique consumer group ID or dedicated queue.
+</Warning>
+
+- **Using Redis `PUBLISH/SUBSCRIBE` for financial or stateful workflows:** Ephemeral Pub/Sub silently drops events whenever a subscriber restarts, deploys, or momentarily disconnects over the network.
+- **Unbounded schema coupling (fat-event leaks):** Publishing massive internal database row dumps to a global topic couples every subscriber to internal table refactors and increases fan-out bandwidth dramatically. Publish lean, versioned domain events with clear contracts.
+- **Ignoring fan-out cost explosions:** Subscribing 40 downstream workflows to a high-frequency firehose (`100,000 events/sec`) creates `4,000,000 deliveries/sec` if broker-side filtering is skipped.
+
+## Failure Scenarios
+
+1. **Noisy-Neighbor Backlog Exhaustion (Shared Buffer Broker):** In a shared single-instance broker without per-queue isolation limits, one crashed subscriber holding `50 million` unacknowledged messages consumes all broker RAM/disk, crashing healthy subscribers on completely different topics. **Mitigation:** Enforce per-queue max retention/bytes limits, isolate critical topics on separate clusters, or use log-based brokers where slow consumers only track an 8-byte offset rather than duplicating data on disk.
+2. **Zombie Subscription Leak:** A retired microservice deletes its worker pods without deleting its durable subscription queue. The broker dutifully buffers `100%` of future events for months until disk alerts fire. **Mitigation:** Set max message retention TTLs (for example, `4–14 days`) and alert on subscriptions whose consumer count is zero while queue age climbs.
+3. **Thundering Herd on Simultaneous Subscriber Wakeup:** If 15 services all listen to the same topic and each tries to fetch missing full entity details back from the Origin Order API (`GET /orders/:id`) simultaneously upon receiving a thin event (`{ "orderId": "..." }`), every published order triggers `15x` read amplification against the Order DB! **Mitigation:** Include essential immutable event state in the event payload (event-carried state transfer) or serve shared reads from a cache/read replica.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="You publish 3,000 events/sec (each 2 KB) to a topic with 8 durable subscribers. Three subscribers receive 100% of events, while five subscribers apply broker-side filters matching 20% of events. What is the peak broker egress bandwidth?"
+  options={[
+    "48 MB/s",
+    "24 MB/s",
+    "12 MB/s",
+    "6 MB/s",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — 24 MB/s.</strong></p>
+    <p>Calculate the effective fan-out factor: <code>(3 × 1.00) + (5 × 0.20) = 3 + 1 = 4.0x</code>. Total delivered events/sec = <code>3,000 × 4.0 = 12,000 deliveries/sec</code>. Multiply by payload size: <code>12,000 × 2 KB = 24,000 KB/s = 24 MB/s</code> (about <code>192 Mbps</code>). Without broker filtering, egress would be <code>3,000 × 8 × 2 KB = 48 MB/s</code>.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Engineers built a Pub/Sub notification pipeline using Redis PUBLISH/SUBSCRIBE. During a routine rolling deployment of the Email Worker pods (taking 15 seconds per pod), 400 user signup welcome emails disappear completely with zero errors logged. Why did this happen and how do you fix it?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause: Ephemeral subscription semantics in Redis Pub/Sub.</strong></p>
+    <p>Standard Redis <code>PUBLISH/SUBSCRIBE</code> delivers messages only to sockets actively connected at the instant <code>PUBLISH</code> executes. During the 15-second restart window, no Email Worker socket subscribed to the channel, so Redis discarded those 400 signup events silently with zero persistence or error.</p>
+    <p><strong>Fixes:</strong> Replace Redis Pub/Sub with a <strong>durable Pub/Sub mechanism</strong>—such as <strong>Redis Streams</strong> with consumer groups (<code>XADD</code> + <code>XREADGROUP</code>), <strong>AWS SNS + SQS</strong>, <strong>RabbitMQ durable topic queues</strong>, or a <strong>Kafka topic</strong>—so events wait safely on disk while worker pods restart.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="How does the Topic + Subscriber Queues pattern simultaneously satisfy BOTH broadcast (every service gets the event) AND competing consumers (each service scales horizontally)?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The <strong>Topic</strong> sits upstream and duplicates each matching event once into <strong>one dedicated queue per logical service</strong> (1-to-many broadcast across services). Downstream, each service runs a pool of identical worker pods pulling from <em>its own</em> dedicated queue using competing-consumer leases (1-of-N work distribution within a service).</p>
+    <p>Because each service owns a separate queue (or unique Kafka consumer group), Fraud can scale to 12 pods while Billing runs 4 pods—and neither steals events from the other.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="design"
+  difficulty="intermediate"
+  prompt="Twenty microservices subscribe to a thin 'ProductUpdated' event containing only { productId }. Whenever a bulk catalog import updates 10,000 products, all 20 services immediately call GET /products/:id on the Catalog Service, knocking PostgreSQL offline. How do you eliminate this 20x callback stampede?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause: Fan-out read amplification triggered by ultra-thin events.</strong> Every <code>10,000</code> writes causes <code>10,000 × 20 = 200,000</code> synchronous HTTP/DB callbacks simultaneously.</p>
+    <p><strong>Design fixes:</strong> (1) Adopt <strong>Event-Carried State Transfer</strong>—embed the updated product fields (or changed attributes snapshot) directly inside the event so subscribers need zero callbacks back to Catalog Service; (2) if payloads are huge, publish a read-only snapshot to a shared cache/CDN/object store before emitting the event; or (3) apply rate-limited batching and jittered consumer prefetch on non-urgent subscribers.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- **Pub/Sub decouples publishers from subscribers**, letting new downstream workflows subscribe to domain events without modifying producer services.
+- Combine **Topics with per-service Durable Queues (or distinct Consumer Groups)** to get both cross-service broadcast and within-service competing consumer scaling.
+- **Avoid ephemeral Pub/Sub** (like raw Redis `PUBLISH/SUBSCRIBE`) whenever offline catch-up or delivery guarantees matter.
+- Use **broker-side subject wildcards and attribute filters** to slash fan-out amplification and protect network/CPU capacity, and monitor zombie subscriptions and callback stampedes closely.
+</KeyTakeaways>

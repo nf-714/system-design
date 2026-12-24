@@ -1,0 +1,479 @@
+---
+title: "Design Instagram"
+description: "Architect a global photo-sharing and visual feed platform: direct-to-object-storage pre-signed uploads, multi-resolution image pipelines, shard-embedded 64-bit IDs, immutable CDN caching, and hybrid visual feeds."
+module: "09-case-studies"
+order: 12
+difficulty: "intermediate"
+readingTime: 26
+prerequisites: ["news-feed", "object-storage", "cdn-caching", "database-indexes", "partitioning-and-sharding"]
+tags: ["case-study", "instagram", "media-pipeline", "cdn", "pre-signed-url", "sharding", "object-storage"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Design a visual social platform comparable to **Instagram**, enabling hundreds of millions of users to upload photos and short carousels, apply lightweight metadata (captions, location tags, user tags), follow creators, scroll an endless visual **Home Feed**, browse **24-hour ephemeral Stories**, and discover content via **Search & Explore**.
+
+Unlike text-first microblogging (Twitter / X), Instagram's dominant engineering constraint is **high-bandwidth binary media ingestion, transformation, and global edge delivery** paired with **low-latency metadata assembly**. Every single Home Feed viewport renders dozens of megabytes of adaptive imagery alongside user profiles, captions, and engagement state—meaning routing image bytes through application servers or querying relational databases for blobs would fail immediately.
+
+## 2. Clarifying Assumptions
+
+- **Scale:** `500 million` Daily Active Users (DAU), `1.2 billion` Monthly Active Users (MAU).
+- **Upload volume:** `100 million` photos/carousel frames uploaded daily (`~1,157` uploads/s avg).
+- **Media sizes:** Raw camera uploads average `3 MB`; after server-side transcoding into responsive WebP/AVIF variants (`1080w`, `640w`, `320w`, `150w` thumbnails), combined stored derivatives + archived normalized master average `2.5 MB` per uploaded image.
+- **Feed & Stories scope:** Design photo/carousel uploads, Home Feed, User Profile Grid, Likes/Comments, and 24-hour Stories. Full multi-minute adaptive HLS video Reels pipelines share mechanics covered in the YouTube case study.
+
+## 3. Functional Requirements
+
+1. **Direct Media Upload & Publishing:** Users upload high-resolution images reliably over cellular networks, add captions/location tags, and publish posts.
+2. **Multi-Resolution Image Delivery:** Clients receive device-appropriate image URLs (small thumbnails for profile grids, crisp `1080w` WebP/AVIF for main feed cards).
+3. **Asymmetric Follow & Home Feed:** Users follow creators and load a paginated visual feed combining recent posts from followed accounts.
+4. **Profile Grid & Post Detail:** Users view an author's reverse-chronological photo grid and expand individual posts with likes and nested comments.
+5. **Ephemeral Stories (24h TTL):** Users publish temporary photo stories visible to followers for exactly `24 hours`, ordered cleanly by unseen priority.
+
+## 4. Non-Functional Requirements
+
+- **High Reliability & Media Durability (`99.999999999%` object durability):** Once a photo upload commits, raw/master media objects must survive hardware and datacenter failures via erasure-coded object storage.
+- **Fast Image Load Time (`p95` under `150 ms` per photo fetch):** Images must serve from nearby CDN Edge PoPs with hit ratios above `95%`.
+- **Fast Feed Metadata Assembly (`p99` under `200 ms`):** Resolving the feed skeleton (post IDs, author handles, CDN variant URLs, like counts) must never block on heavy image processing.
+- **Privacy by Default (EXIF Stripping):** All uploaded photos must strip camera GPS coordinates and sensitive EXIF metadata before becoming publicly accessible.
+- **High Availability (`99.99%` for reads):** Feed browsing and image rendering stay online across single-zone failures; eventual consistency (`1–5 s`) is acceptable for feed propagation and aggregate like counts.
+
+## 5. Capacity Estimation
+
+Quantify upload ingress, multi-variant media storage, metadata DB growth, and CDN egress bandwidth.
+
+<Calculation title="Media Ingress, Storage, Metadata DB, and CDN Egress" summary="1.16k uploads/s · 250 TB/day storage · 416 Gbps avg CDN egress · 87k peak feed QPS">
+1. Upload Write Traffic:
+   - Daily photo uploads = 100,000,000 photos/day
+   - Average upload rate = 100,000,000 / 86,400 s ≈ 1,157 uploads/s
+   - Peak upload rate (3x evening/weekend spike) ≈ 3,500 uploads/s
+   - Raw upload ingress bandwidth (3 MB avg raw upload):
+     Avg = 1,157 * 3 MB * 8 bits ≈ 27.8 Gbps (Peak ≈ 84 Gbps)
+
+2. Media Storage Growth (5-Year Horizon):
+   - Total stored size per photo (normalized master + 1080w/640w/320w/150w WebP/AVIF) = 2.5 MB
+   - Daily storage = 100,000,000 * 2.5 MB = 250 TB/day
+   - Yearly storage = 250 TB * 365 = 91.25 PB/year
+   - 5-Year net media storage ≈ 456.25 PB (before erasure coding; ~684 PB raw disk with Reed-Solomon 1.5x overhead)
+
+3. Metadata Database Growth:
+   - 1 post metadata record (post_id, user_id, caption, location_id, variants JSON, timestamps) ≈ 1 KB
+   - Daily metadata = 100,000,000 * 1 KB = 100 GB/day ≈ 36.5 TB/year (~182.5 TB over 5 years)
+   - Social graph + likes + comments add ~200 TB over 5 years -> ~400 TB logical metadata
+
+4. Read Traffic (Feed API & Image CDN):
+   - Feed metadata refreshes: 500M DAU * 5 feed refreshes/day = 2,500,000,000 requests/day
+   - Average feed API QPS = 2,500,000,000 / 86,400 s ≈ 28,935 QPS (Peak 3x ≈ 86,800 QPS)
+   - Image loads across Feed + Profile Grids + Stories: 500M DAU * 50 photos/day = 25,000,000,000 image fetches/day
+   - Average image CDN QPS = 25,000,000,000 / 86,400 s ≈ 289,352 req/s (Peak 3x ≈ 868,000 req/s)
+   - Average adaptive served payload = 180 KB (mix of 150w grid thumbs & 1080w feed WebP)
+   - Global CDN egress = 289,352 * 180 KB * 8 bits ≈ 416.7 Gbps avg (Peak ≈ 1.25 Tbps!)
+</Calculation>
+
+## 6. Core Entities
+
+- **User:** Account ID, username, avatar CDN key, follower/following counts, and private-account flag.
+- **MediaUpload:** Tracking object for the two-phase upload pipeline (`media_id`, `owner_id`, `upload_state: PENDING | PROCESSING | READY | FAILED`, raw object key, generated variant URLs, perceptual hash).
+- **Post:** Published entry referencing `1..10` `READY` media assets, caption, optional location ID, and author ID—identified by a **shard-embedded 64-bit compound ID**.
+- **FollowEdge:** Asymmetric `(follower_id, followee_id)` relationship.
+- **StoryItem:** Ephemeral media pointer with explicit `expires_at = created_at + 24h`.
+- **Comment & Like:** Engagement records attached to a `post_id`.
+
+## 7. Database Schema Design
+
+Store binary pixels strictly in Object Storage (`S3 / GCS`), keeping relational/wide-column databases focused on compact indexed metadata:
+
+1. **Logical Shard Routing via Compound 64-bit `post_id` (PostgreSQL Shards):**
+   - Pack `post_id` as: **`41-bit epoch timestamp` | `13-bit logical_shard_id` (up to `8,192` logical shards mapped onto physical hosts) | `10-bit per-millisecond sequence`**.
+   - **Massive operational benefit:** When a client opens `GET /v1/posts/{postId}`, the API layer bit-shifts `postId` to extract `logical_shard_id` directly in `O(1)`—eliminating cross-shard scatter queries or a centralized lookup directory!
+2. **`posts` Table (Sharded by Author's `logical_shard_id`):**
+   - `post_id BIGINT PRIMARY KEY`
+   - `author_id BIGINT NOT NULL` (co-located on the same logical shard as `post_id`!)
+   - `caption TEXT`
+   - `media_variants_json JSONB` (immutable CDN paths + aspect ratios)
+   - `location_id BIGINT NULL`
+   - `created_at_ms BIGINT NOT NULL`
+   - Composite index `(author_id, post_id DESC)` renders a user's entire Profile Grid in a single fast index range scan!
+3. **`media_uploads` Table (Short-lived upload state machine):**
+   - `media_id UUID PRIMARY KEY`, `owner_id BIGINT`, `status VARCHAR(16)`, `raw_s3_key TEXT`, `variants_json JSONB`, `moderation_status VARCHAR(16)`, `created_at TIMESTAMP`.
+4. **`post_likes` & `comments` Tables:**
+   - Co-located on the **same shard as `post_id`** (extracted directly from the `post_id` bits!) so fetching a post alongside its top `20` comments executes on **one shard**.
+
+## 8. API Design
+
+### Step 1 of Upload: Request Pre-Signed Direct Upload URL (`POST /v1/media/upload-urls`)
+
+```json
+{
+  "contentType": "image/jpeg",
+  "contentLengthBytes": 3145728,
+  "checksumSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+}
+```
+
+Response (`201 Created`):
+
+```json
+{
+  "mediaId": "med_01J9ZBX94K",
+  "uploadUrl": "https://upload-bucket.s3.amazonaws.com/raw/9012/med_01J9ZBX94K.jpg?X-Amz-Signature=...",
+  "expiresInSec": 600,
+  "maxBytes": 15728640
+}
+```
+
+### Step 2 of Upload: Client Puts Bytes Directly to Object Storage
+
+Client sends `HTTP PUT` straight to `uploadUrl` with binary image bytes. API servers touch **0 bytes** of the `3 MB` image payload!
+
+### Step 3 of Upload: Commit Post (`POST /v1/posts`)
+
+```json
+{
+  "mediaIds": ["med_01J9ZBX94K"],
+  "caption": "Morning light over Kyoto.",
+  "locationId": "loc_kyoto_771",
+  "idempotencyKey": "cli-88a1-49d0"
+}
+```
+
+Response (`201 Created` once `media_id` passes fast validation, or `202 Accepted` while final variants settle):
+
+```json
+{
+  "postId": "728491029384710291",
+  "status": "PUBLISHED",
+  "media": [
+    {
+      "mediaId": "med_01J9ZBX94K",
+      "aspectRatio": 0.8,
+      "variants": {
+        "thumb150": "https://cdn.example.net/i/med_01J9ZBX94K/150w.webp",
+        "feed640": "https://cdn.example.net/i/med_01J9ZBX94K/640w.webp",
+        "full1080": "https://cdn.example.net/i/med_01J9ZBX94K/1080w.webp"
+      }
+    }
+  ]
+}
+```
+
+### Fetch Home Feed (`GET /v1/feed/home?cursor=728491029384710291&limit=20`)
+
+Returns paginated feed items including author snippets, device-appropriate CDN variant URLs, like counters, and `nextCursor`.
+
+## 9. Initial Naive Architecture
+
+Early prototypes send photo bytes straight into application servers (`multipart/form-data`), write raw files to network disk, and run live SQL `JOIN`s to render feeds.
+
+<ArchitectureDiagram
+  title="Initial Naive Instagram Prototype Architecture"
+  caption="API servers proxy 100% of binary upload and download traffic while a single relational database handles both feeds and media paths."
+>
+```mermaid
+flowchart LR
+  Mobile["Mobile Clients"] -->|"Multipart Upload & Image GET"| LB["Load Balancer"]
+  LB --> API["API Servers (Buffer Bytes + Resize Inline)"]
+  API -->|"Store Raw & Resized Files"| NAS["Shared Media NAS Server"]
+  API -->|"SQL JOIN Feed & Metadata"| MainDB["Single PostgreSQL Instance"]
+```
+</ArchitectureDiagram>
+
+## 10. End-to-End Request Flow
+
+1. Client uploads a `3 MB` JPEG via `POST /posts` (`multipart/form-data`) directly to an API server.
+2. The API server buffers all `3 MB` in memory, spawns an inline resizing library (`libvips` / `ImageMagick`) blocking the request thread for `400–900 ms`, writes files to shared NAS, and inserts rows into `MainDB`.
+3. Every follower refreshing their feed queries `MainDB` with a `JOIN` across `follows` and `posts`, then downloads full-size JPEGs directly through the API/NAS tier.
+
+## 11. Bottlenecks in the Initial Design
+
+1. **API Thread & Bandwidth Exhaustion on Uploads:** Buffering `84 Gbps` peak raw uploads through stateless API nodes saturates memory and worker sockets—preventing lightweight feed/like APIs from responding!
+2. **Synchronous CPU Starvation During Image Resizing:** Decoding and re-encoding `3,500` JPEGs/sec inside web request workers pins CPUs and causes `504 Gateway Timeout` spikes.
+3. **Origin Bandwidth Collapse (`1.25 Tbps` Peak Egress):** Serving `25 billion` daily image fetches from a single NAS/datacenter destroys NIC links and adds `200+ ms` cross-continent RTT.
+4. **Slow Unsharded Feed Queries & Unstripped EXIF Privacy Risk:** Relational `JOIN`s degrade as `posts` hits billions of rows, and serving raw uploads leaks user GPS coordinates!
+
+## 12. Incremental Architectural Evolution
+
+### Stage 1 — Pre-Signed Direct-to-S3 Uploads & Immutable Global CDN
+
+Eliminate API media proxying completely! API servers issue cryptographically signed, size-bounded S3/Object-Storage `PUT` URLs. Mobile clients upload directly into a `raw-uploads` staging bucket, and read traffic routes exclusively to **global Anycast CDN Edge PoPs** caching immutable content-addressed variant keys (`Cache-Control: public, max-age=31536000, immutable`).
+
+### Stage 2 — Event-Driven Image Processing Pipeline & Hybrid Feed Cache
+
+As soon as a client finishes uploading bytes to the raw staging bucket, Object Storage emits an `ObjectCreated` event onto Kafka, triggering a dedicated stateless **Media Worker Fleet** (`libvips` / C++ SIMD encoders) to strip EXIF metadata, check perceptual hashes (safety/deduplication), generate responsive WebP/AVIF/JPEG widths (`150w`, `320w`, `640w`, `1080w`), and flip `media_uploads.status = READY`. Meanwhile, **Hybrid Feed Fan-Out** (push into Redis for normal creators, pull merge for mega-celebrities) accelerates Home Feed assembly under `100 ms`.
+
+<ArchitectureDiagram
+  title="Stage 2 Evolution: Pre-Signed Direct Upload and Async Media Pipeline"
+  caption="Binary upload bytes bypass API servers entirely via S3 pre-signed URLs; object events trigger isolated image-processing workers before CDN publication."
+>
+```mermaid
+sequenceDiagram
+  participant App as "Mobile Client"
+  participant API as "Upload Control API"
+  participant RawS3 as "Raw Staging Bucket"
+  participant Queue as "Kafka Media Queue"
+  participant Worker as "Image Resize Workers"
+  participant PubS3 as "Published Media Bucket & CDN"
+
+  App->>API: "1. POST /v1/media/upload-urls (hash, size)"
+  API-->>App: "2. Return signed PUT URL (max 15 MB)"
+  App->>RawS3: "3. Direct HTTP PUT image bytes (bypasses API)"
+  RawS3->>Queue: "4. Emit ObjectCreated event"
+  Queue->>Worker: "5. Strip EXIF, scan hash, encode 150w..1080w WebP"
+  Worker->>PubS3: "6. Store immutable variants + update status=READY"
+  App->>API: "7. POST /v1/posts (mediaIds, caption)"
+  API-->>App: "8. 201 Created + CDN variant URLs"
+```
+</ArchitectureDiagram>
+
+### Shard-Embedded Photo ID & Two-Phase Media Commit (TypeScript)
+
+```ts
+// 64-bit compound ID: [41-bit ms timestamp | 13-bit logical shard (0..8191) | 10-bit seq]
+export class ShardEmbeddedIdGenerator {
+  private static readonly EPOCH = 1704067200000n;
+  private seq = 0n;
+  private lastTs = -1n;
+
+  nextId(logicalShardId: number): string {
+    if (logicalShardId < 0 || logicalShardId >= 8192) {
+      throw new Error("Logical shard ID must be in [0, 8191]");
+    }
+    let now = BigInt(Date.now());
+    if (now === this.lastTs) {
+      this.seq = (this.seq + 1n) & 1023n;
+      if (this.seq === 0n) {
+        while (now <= this.lastTs) now = BigInt(Date.now());
+      }
+    } else {
+      this.seq = 0n;
+    }
+    this.lastTs = now;
+    const id =
+      ((now - ShardEmbeddedIdGenerator.EPOCH) << 23n) |
+      (BigInt(logicalShardId) << 10n) |
+      this.seq;
+    return id.toString();
+  }
+
+  static extractLogicalShard(postId: string): number {
+    return Number((BigInt(postId) >> 10n) & 8191n);
+  }
+}
+
+export interface MediaRecord {
+  mediaId: string;
+  ownerId: string;
+  status: "PENDING" | "PROCESSING" | "READY" | "FAILED";
+  variants?: { thumb150: string; feed640: string; full1080: string };
+}
+
+export class PostPublishService {
+  constructor(
+    private readonly idGen: ShardEmbeddedIdGenerator,
+    private readonly userShardMap: (userId: string) => number,
+    private readonly mediaStore: { getMany(ids: string[]): Promise<MediaRecord[]> },
+    private readonly postShardClient: {
+      insertPost(shardId: number, post: { postId: string; authorId: string; caption: string; media: MediaRecord[] }): Promise<void>;
+    },
+    private readonly events: { publish(topic: string, payload: unknown): Promise<void> },
+  ) {}
+
+  async publishPost(authorId: string, mediaIds: string[], caption: string): Promise<string> {
+    if (mediaIds.length === 0 || mediaIds.length > 10) {
+      throw new Error("Posts require 1 to 10 media attachments");
+    }
+    const mediaRecords = await this.mediaStore.getMany(mediaIds);
+    for (const rec of mediaRecords) {
+      if (rec.ownerId !== authorId) throw new Error("Unauthorized media ownership");
+      if (rec.status !== "READY") throw new Error(`Media ${rec.mediaId} not ready: ${rec.status}`);
+    }
+
+    const logicalShard = this.userShardMap(authorId);
+    const postId = this.idGen.nextId(logicalShard);
+
+    await this.postShardClient.insertPost(logicalShard, {
+      postId,
+      authorId,
+      caption,
+      media: mediaRecords,
+    });
+    await this.events.publish("post.created", { postId, authorId });
+    return postId;
+  }
+}
+```
+
+**Design rationale & limitations:** Embedding `logicalShardId` inside bits `10..22` of `postId` routes every post fetch, comment lookup, and like write directly to the exact database shard without a global lookup table (`extractLogicalShard`), while keeping all posts for an author co-located for fast Profile Grid scans. Note that if a single celebrity posts millions of likes/comments on one post, co-locating comments on the author's shard concentrates write load—requiring hot-shard splitting or dedicated comment/counter write buffers.
+
+## 13. Caching Strategy
+
+- **Edge CDN (Anycast PoPs + Origin Shield):** Serves `95%+` of all `289k–868k` req/s image traffic! Every media variant uses an immutable content-derived path (`/i/{mediaId}/{hash}_1080w.webp`) with `Cache-Control: public, max-age=31536000, immutable`—eliminating cache invalidation bugs. Origin Shield collapses cold PoP misses for regional viral reels/photos into single Object Storage fetches.
+- **Home Feed ID Cache (`Redis ZSET`):** Stores up to `500` recent `postId` pointers per active viewer (`500M` active users -> `~300M` active daily caches at `500 * 16 B` = `2.4 TB` raw, `~4.8 TB` with overhead across `96` shards).
+- **Stories Ring Buffer (`Redis ZSET` with score = `created_at_ms`):** On read, filter `ZRANGEBYSCORE story:{authorId} (now - 24h) +inf` and run `ZREMRANGEBYSCORE` lazily or via TTL so 24-hour expiry requires zero heavy SQL delete sweeps!
+- **Post & User Hydration Cache (`Memcached / Redis`):** Caches rendered post JSON and user badges (`avatar`, `handle`) for `15–60 min`, with L1 API-local short-TTL (`5 s`) caches absorbing mega-celebrity hot post bursts.
+
+## 14. Asynchronous Processing & Queues
+
+- **Media Processing Pipeline:** Decouples CPU-heavy image decoding, EXIF scrubbing, multi-resolution WebP/AVIF encoding, and automated safety classification from synchronous HTTP calls. If the user taps "Post" while the `3 MB` upload is still resizing (`~400 ms` total!), the client either polls `GET /v1/media/{id}` briefly or waits for a silent WebSocket/push notification before publishing `POST /v1/posts`.
+- **Feed Fan-Out Queue:** Processes `post.created` events using the hybrid push (`< 10k` followers) / pull (`>= 10k` followers) pattern.
+- **Orphaned Upload Garbage Collector:** Daily batch worker deletes `raw-uploads` objects whose `media_uploads` state stayed `PENDING` for more than `24 hours` (e.g., user abandoned upload mid-flight).
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Logical Shards Mapped to Physical Clusters (`8,192` logical shards across e.g. `128` physical PostgreSQL primaries):** Because `post_id` embeds the `logicalShardId` (not physical server IP!), engineers can rebalance hot shards by migrating logical shards (`0..8191`) across physical database hosts and updating a lightweight shard-directory routing map in memory—zero ID renumbering required!
+- **Replication:** Each PostgreSQL primary replicates synchronously to an in-region standby (zero RPO failover) and asynchronously to read replicas serving profile grids and comment pagination.
+- **Media Tiering (Hot SSD -> Cold Erasure-Coded Object Storage):** Newly uploaded photos (`0–30 days`, accounting for `85%+` of views) live on faster SSD-backed object tiers and warm CDN PoPs; older photos automatically transition to dense erasure-coded cold object storage (`RS(10,4)` = `1.4x` overhead vs `3x` replication, saving `~240 PB` over 5 years!).
+
+## 16. Consistency Model
+
+- **Photo Upload & Post Commit:** **Strong consistency** on `media_uploads` status transition and `posts` creation so a published post never references missing or half-processed variants.
+- **Home Feed Propagation:** **Eventual consistency** (`1–5 s` fan-out lag); authors see their own newly published photo immediately on their Profile Grid via read-your-writes / optimistic local insert.
+- **Likes & View Counters:** **Eventual consistency** via sharded buffered increments; individual viewer like toggles remain strongly consistent for that viewer (`user_likes` lookup).
+
+## 17. Failure Handling and Recovery
+
+- **Client Mid-Upload Cellular Drop:** Support S3 **Multipart Upload** (`UploadPart` in `512 KB–5 MB` chunks) for larger carousels/videos so losing LTE at 80% resumes from chunk 8 instead of restarting from 0%.
+- **Media Worker Crash or Corrupted Image File:** Dead-letter queue (`media.dlq`) isolates malformed/malicious image binaries (preventing "poison pill" files from crashing worker pools repeatedly—mitigating `libwebp` / `libjpeg` parser CVEs inside sandboxed containers!).
+- **CDN PoP / Origin Shield Failure:** DNS/BGP Anycast routes viewers transparently to the next-closest healthy PoP; `stale-if-error` preserves popular feed images if an origin bucket experiences transient 5xx.
+
+## 18. Security Considerations
+
+- **Pre-Signed URL Hardening:** Policy conditions strictly enforce `content-length-range` (`<= 15 MB`), allowed `Content-Type` (`image/jpeg`, `image/png`, `image/heic`), single-use random `raw_key`, and `10-minute` expiration—preventing attackers from uploading `50 GB` arbitrary payloads into your bucket!
+- **Sandboxed Image Parsing + EXIF Stripping:** Decode untrusted user images inside strict seccomp/gVisor micro-sandboxes and re-encode clean pixel buffers, wiping GPS coordinates, device serial numbers, and embedded parser exploits.
+- **Private Account Authorization:** Private creators' images must NOT use guessable CDN paths without **signed short-lived CDN tokens/cookies** (`Signed URL` / `CloudFront Signed Cookie`), or else anyone holding a forwarded CDN URL could bypass private-account restrictions!
+
+## 19. Observability
+
+- **Upload Funnel Metrics:** `presign_issued_count`, `s3_upload_completion_rate`, `image_transcode_p99_ms`, `media_dlq_rate`.
+- **CDN & Read Metrics:** `cdn_edge_hit_ratio` (alert if drops below `93%`), `origin_shield_egress_gbps`, `feed_read_p99_ms`, `shard_replication_lag_ms`.
+- **Structured Tracing:** Correlate `mediaId` -> `postId` -> `traceparent` across client upload, Kafka event, transcode worker, and post publish API so support/on-call can trace why a specific photo failed processing in seconds.
+
+## 20. Trade-Offs and Alternatives
+
+<TradeOffTable
+  title="Instagram Media & Metadata Architectural Trade-Offs"
+  caption="Every major choice targets high binary throughput, cost-effective petabyte storage, and privacy safety."
+>
+
+| Design Choice | Option Selected | Alternative Rejected | Trade-Off & Justification |
+| :--- | :--- | :--- | :--- |
+| **Upload Path** | Pre-signed Direct-to-Object-Storage `PUT` | API Server Multipart Proxy | API proxy doubles bandwidth and ties up threads on slow cellular links. Direct upload scales independently at S3/GCS edge. |
+| **Sharding Key & ID** | Shard-embedded 64-bit `post_id` (co-located by `author_id`) | Random UUIDv4 + Global Lookup Table | Eliminates extra lookup hop on post/comment reads and clusters profile grids on one shard; requires logical-to-physical mapping for rebalancing. |
+| **Image Format & Sizing** | Pre-generated WebP/AVIF widths (`150w`..`1080w`) | Dynamic on-the-fly CDN resizing only | Pre-generating core 4 widths avoids origin CPU spikes on viral hits while keeping CDN cache keys compact (4 keys vs infinite query params). |
+| **Cold Media Durability** | Erasure Coding `RS(10,4)` (`1.4x` overhead) | `3x` full replication (`3.0x` overhead) | Saves hundreds of petabytes at 450+ PB scale with minimal extra latency on rare cold reads. |
+| **Private Media CDN** | Signed CDN URLs/Cookies on private posts | Unauthenticated immutable public URLs | Unsigned URLs leak private accounts' photos if forwarded; signed URLs add tiny token-signing CPU on feed hydration for strict privacy. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Production Instagram Architecture"
+  caption="Separates binary direct-upload/CDN data flows from lightweight shard-routed metadata, Redis hybrid feeds, and 24-hour Stories."
+>
+```mermaid
+flowchart LR
+  Clients["Mobile & Web Clients"] -->|"Image GET (Signed/Public)"| CDN["Global Anycast CDN + Origin Shield"]
+  Clients -->|"Direct Binary PUT"| RawBucket["Raw Upload Object Bucket"]
+  Clients -->|"HTTPS JSON API"| GW["API Gateway (Auth & Rate Limit)"]
+
+  RawBucket -->|"ObjectCreated Event"| MediaQueue["Kafka Media Pipeline"]
+  MediaQueue --> ImgWorkers["Sandboxed Image Workers (EXIF Strip + WebP)"]
+  ImgWorkers --> PubBucket["Published Media Object Storage (RS Cold Tier)"]
+  PubBucket --> CDN
+
+  GW --> UploadSvc["Upload Control Service"]
+  GW --> PostSvc["Post & Story Service"]
+  GW --> FeedSvc["Feed & Profile Service"]
+
+  UploadSvc --> MetaDB["Sharded PostgreSQL (Shard-Embedded IDs)"]
+  ImgWorkers -->|"Mark READY"| MetaDB
+  PostSvc --> MetaDB
+  PostSvc -->|"Publish Event"| FeedQueue["Kafka Fan-Out Bus"]
+  FeedQueue --> Fanout["Hybrid Fan-Out Workers"]
+  Fanout --> RedisFeed["Redis Home Feed & 24h Story ZSETs"]
+
+  FeedSvc --> RedisFeed
+  FeedSvc --> RedisHydrate["Redis Post & User Cache"]
+  FeedSvc -.->|"Cache Miss"| MetaDB
+```
+</ArchitectureDiagram>
+
+### Real-World Production Context vs. Teaching Architecture
+
+- **Verified industry patterns:** Instagram Engineering publicly documented **PostgreSQL sharding using logical-shard-embedded 64-bit IDs** (`41-bit ts | 13-bit shard | 10-bit seq`, initially mapping thousands of logical shards onto dozens of PostgreSQL servers), **Redis/Memcached** feed/hydration caching, **Cassandra** migration for ultra-high-volume feeds/activities, and **pre-signed direct uploads + adaptive CDN media delivery**.
+- **Teaching simplification:** Production Instagram also operates ML-ranked Home & Explore feeds (combining multi-task engagement models and visual embedding similarity via FAISS/vector search) and separate video Reels transcoding pipelines; here we isolate the photo/carousel upload, shard-embedded routing, and Story TTL architecture cleanly.
+
+## 22. Requirement Verification
+
+- **Direct Upload & Privacy:** Pre-signed direct `PUT` eliminates API media buffering; sandboxed re-encoding guarantees EXIF GPS scrubbing before publication.
+- **Global Media Latency (`p95 < 150 ms`):** `150w..1080w` WebP variants cached at Edge PoPs deliver sub-50 ms hits across `95%+` of requests.
+- **Feed Latency (`p99 < 200 ms`):** Redis precomputed feed IDs + shard-embedded `post_id` routing resolve feeds in 1–2 round trips.
+- **Durability & Cost:** Erasure-coded Object Storage achieves 11-nines durability while cutting multi-hundred-petabyte cold storage cost in half vs. 3x replication.
+
+## 23. Interview Follow-Up Questions
+
+1. **How do you implement "Explore" (visual discovery of posts from unfollowed creators)?**
+   - **Reasoning:** Run an offline + nearline **two-tower embedding retrieval pipeline**: embed images/captions and user engagement histories into `128-d` vectors, index recent popular/quality posts in an Approximate Nearest Neighbor (ANN) vector index (e.g., HNSW / IVF-PQ), retrieve top `500` candidates, and rank them by predicted engagement + topical diversity.
+2. **What happens if a user creates a post with 10 high-resolution photos and taps "Share" before processing finishes?**
+   - **Reasoning:** Start uploading each selected photo *in the background* the instant the user enters the caption screen (speculative pre-upload!). By the time the user finishes typing a caption (`5–15 seconds`), 9 out of 10 times all `mediaIds` are already `READY`, making `POST /v1/posts` feel instantaneous! If one photo is still `PROCESSING`, show a graceful "Uploading/Finalizing" state or commit an intent record finalized asynchronously by workers.
+3. **Why embed `logicalShardId` in `post_id` instead of hashing `post_id` directly with consistent hashing?**
+   - **Reasoning:** Consistent hashing on random `post_id` scatters one author's `500` photos across `500` different shards, turning every Profile Grid request into an expensive scatter-gather across all database shards! Embedding the *author's* `logicalShardId` inside every `post_id` preserves both `O(1)` lookup by `post_id` AND single-shard sequential scans by `author_id`.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Why does Instagram issue pre-signed Object Storage URLs for mobile photo uploads instead of accepting binary uploads directly on API servers?"
+  options={[
+    "Object storage does not support HTTPS encryption",
+    "Direct uploads avoid buffering multi-megabyte payloads on stateless API servers, decoupling slow cellular upload bandwidth from low-latency API compute",
+    "Pre-signed URLs automatically strip EXIF GPS tags inside the mobile browser",
+    "Pre-signed URLs remove the need for any media database metadata",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Direct uploads avoid buffering multi-megabyte payloads on stateless API servers.</strong></p>
+    <p>Mobile uploads over flaky 3G/4G networks hold connections open for seconds. Proxying 84 Gbps of peak photo bytes through API servers would exhaust worker sockets, memory, and double ingress/egress network costs. Direct S3/GCS uploads isolate slow binary transfer at object storage edge endpoints while leaving API servers free for fast sub-100 ms JSON metadata calls.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Suppose your image processing pipeline stores 4 WebP variants plus an archived normalized master totaling 2.5 MB per uploaded photo for 100M daily uploads. Compare raw physical disk consumed per year under 3x replication versus RS(10,4) erasure coding (1.4x overhead)."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <ul>
+      <li><strong>Logical media growth per day:</strong> <code>100,000,000 × 2.5 MB = 250 TB/day</code>.</li>
+      <li><strong>Logical media growth per year:</strong> <code>250 TB × 365 = 91.25 PB/year</code>.</li>
+      <li><strong>With 3x replication:</strong> <code>91.25 PB × 3 = 273.75 PB/year</code> raw storage.</li>
+      <li><strong>With RS(10,4) erasure coding (1.4x):</strong> <code>91.25 PB × 1.4 = 127.75 PB/year</code> raw storage — saving <strong>146 PB/year</strong> of disk capacity while tolerating up to 4 concurrent drive/rack failures per stripe!</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A privacy audit reveals that although your app blocks unfollowed users from seeing a private account's Home Feed posts, anyone who copies a photo's CDN URL and shares it in a group chat can still view the private photo forever. Fix this architectural leak without routing photo bytes back through API servers."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause:</strong> Private photos are served on public immutable CDN URLs without edge authorization.</p>
+    <p><strong>Fix:</strong> Separate public and private media delivery paths (or key prefixes <code>/priv/...</code> vs <code>/pub/...</code>). For private accounts, keep public CDN caching disabled on unsigned paths and have the Feed/Post API issue <strong>short-lived HMAC/RSA Signed CDN URLs or Signed Cookies</strong> (e.g., 15-minute TTL scoped to the authorized viewer or session) verified right at the CDN Edge PoP! Edge PoPs still serve bytes at 10–25 ms with 95%+ hit rates without touching origin API servers.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Keep binary bytes off application servers: use **pre-signed direct uploads** for writes and **Anycast CDNs with immutable content-hashed variants** for reads.
+- Always process untrusted uploads inside **sandboxed async media workers** to strip EXIF GPS privacy leaks and generate responsive WebP/AVIF widths.
+- **Shard-embedded 64-bit IDs** give both `O(1)` shard lookup by `post_id` and single-shard range scans by `author_id` for profile grids.
+- Use **erasure coding (`RS`)** on cold petabyte media tiers and **short-lived CDN signed URLs** to enforce private-account access control at edge speed.
+</KeyTakeaways>

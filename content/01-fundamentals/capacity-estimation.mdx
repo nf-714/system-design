@@ -1,0 +1,356 @@
+---
+title: "Capacity Estimation"
+description: "Build complete end-to-end production capacity plans across QPS, compute nodes, cache RAM, replicated storage, IOPS, and network bandwidth with realistic headroom."
+module: "01-fundamentals"
+order: 10
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["back-of-the-envelope-calculations", "horizontal-vs-vertical-scaling"]
+tags: ["fundamentals", "capacity-planning", "qps", "storage", "bandwidth", "headroom"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Produce a structured **five-dimension capacity plan**: Traffic (QPS), Compute, Memory/Cache, Storage/IOPS, and Bandwidth.
+- Distinguish **steady-state averages** from **diurnal peaks**, **burst multipliers**, and **cache-miss origin storms**.
+- Account for real-world multipliers often skipped in naive estimates: **index amplification**, **replication factor**, **Redis metadata overhead**, and **`N+2` / zone-loss headroom**.
+- Translate capacity bottlenecks directly into concrete architectural decisions (CDNs, read replicas, sharding, and rate limits).
+
+## Introduction
+
+Back-of-the-envelope calculations (Lesson 9) give you 60-second order-of-magnitude instincts. **Capacity estimation** turns those instincts into an actionable engineering blueprint: *How many API instances do we deploy? How much Redis RAM prevents eviction thrashing? How many terabytes of NVMe storage will five years of replicated data consume? And will our origin egress bill bankrupt us if our CDN hit rate dips?*
+
+Every production tier fails along one of five finite physical resources: **CPU cycles**, **memory bytes**, **disk capacity/IOPS**, **network bandwidth**, or **concurrency/connection limits**. Structured capacity estimation exposes whichever resource saturates first—before customers discover it during launch day.
+
+## The Problem Before the Solution
+
+Imagine launching a short-form **Video Clips & Social Comments** platform expecting **10 million daily active users (DAU)**.
+
+An engineer estimates capacity casually by taking averages:
+- *"10M users watch 20 clips/day = 200M views/day ÷ 86,400 = 2,315 QPS. Two big servers can handle 2,315 QPS, and raw video metadata is tiny!"*
+
+Within 48 hours of launch, four catastrophic capacity blind spots trigger outages:
+
+1. **Diurnal + Event Peak Collapse:** Evening prime-time traffic hits **4× average** (`~9,260 QPS`), and a celebrity livestream push notification sends a 10-minute **8× spike** (`~18,500 QPS`), crushing the "average-sized" 2-server fleet.
+2. **Cache-Miss Origin Egress Meltdown:** The engineer sized origin bandwidth assuming a 95% CDN hit ratio. When a CDN purge resets edge caches simultaneously, origin egress spikes **20×** (from `5%` origin miss to `100%` origin miss), saturating origin NICs instantly.
+3. **Storage & Index Explosion:** Raw JSON rows totaled `12 TB` over 5 years, so the team bought a `15 TB` database disk—forgetting B-tree indexes (`+35%`), PostgreSQL WAL/bloat (`+25%`), and `3×` synchronous/replica storage (`~58 TB` actual footprint needed!).
+4. **IOPS Starvation Before Disk Full:** The disk was only 40% full, yet heavy write ingestion + uncached timeline queries maxed out the cloud disk's `3,000 IOPS` limit, stalling all reads.
+
+## First-Principles Explanation
+
+A disciplined capacity plan evaluates **five explicit pillars** in order, carrying outputs from earlier steps into downstream tiers:
+
+### Pillar 1: Traffic Estimation (Average, Peak, & Burst QPS)
+
+Split every workload into **Reads** and **Writes** (and separate lightweight metadata calls from heavy media transfers):
+- `Average QPS = Daily Requests / 86,400`
+- `Peak QPS = Average QPS * Peak Multiplier` (typically `2.5x–4x` for consumer web apps; `5x–10x` for regional push-notification bursts).
+- Always model **Amplification**: 1 user `POST` may trigger `3` downstream calls (auth check + metadata write + fan-out queue publish).
+
+### Pillar 2: Compute Sizing (CPU Cores & Fault-Tolerant Nodes)
+
+Never size compute for `100%` CPU—remember Lesson 5's queueing hockey stick (`60%–70%` target ceiling):
+- `Base Nodes = ceil(Peak QPS / (Safe Single-Node QPS))`
+- Add fault tolerance across `Z` availability zones: `Total Nodes = ceil(Base Nodes * Z / (Z - 1))` for full single-zone survival, or `Base Nodes + 2` minimum for `N+2` resilience.
+
+### Pillar 3: Memory & Cache Sizing
+
+Size cache RAM around the **hot working set** (Zipf 80/20 rule or strict time window like "last 24 hours of active clips"), multiplied by **memory overhead** (`1.3x–1.5x` for Redis hash tables, keys, pointers, and fragmentation) plus **20% eviction buffer** so LRU never thrashing-evicts hot keys prematurely.
+
+### Pillar 4: Persistent Storage, Indexes, & IOPS
+
+Storage grows linearly over retention time `T` (e.g., 5 years):
+- `Raw Data = Daily New Records * Bytes per Record * Days`
+- `Indexed Node Storage = Raw Data * (1 + Index Overhead ~0.30) * (1 + Operational Headroom ~0.25)`
+- `Cluster Disk Footprint = Indexed Node Storage * Replication Factor (typically 3x)`
+- Verify **IOPS**: random uncached reads/writes per second must stay safely under SSD provisioned IOPS (`3,000–64,000 IOPS`).
+
+### Pillar 5: Network Bandwidth (Ingress vs. Egress + Origin Miss Storm)
+
+Media-heavy systems exhibit extreme **egress asymmetry** (`10:1` to `100:1` read-to-write bytes):
+- Compute **Client Edge Bandwidth** (served largely by CDN).
+- Compute **Origin Fallback Bandwidth** under both normal `95%` cache hit (`5%` miss) and degraded `50%` cache hit (`50%` miss—10× higher origin load!).
+
+<Callout type="important" title="Always Separate Metadata Capacity From Media Blob Capacity">
+Never store 5 MB video clips inside your relational database! Size **Metadata Storage** (PostgreSQL/DynamoDB: KB per row, high IOPS, transactional) completely separately from **Blob Storage** (S3/Object Storage + CDN: MB per object, sequential throughput, cheap per-GB cost).
+</Callout>
+
+## Practical Worked Examples
+
+Let's execute a complete, five-pillar capacity plan for our **Short-Form Video Clips Platform** (`10M DAU`) from first principles.
+
+<WorkedExample title="Full 5-Pillar Capacity Plan: 10M DAU Video Clips Platform">
+**Assumptions:**
+- **DAU:** `10,000,000` users/day.
+- **Reads:** Each user watches `20` clips/day (`200M` clip plays/day) and loads `20` metadata payloads (`2 KB` JSON each).
+- **Writes:** `5%` of DAU upload `1` clip/day (`500,000` video uploads/day, `10 MB` average raw + transcoded chunks) and users post `10,000,000` comments/day (`500 bytes` each).
+- **Peak Multiplier:** `3×` normal evening peak; `6×` viral spike headroom for stateless APIs.
+- **Retention:** `5 years` (`1,825 days`), `3×` database replication, `95%` CDN cache hit on video segments, `80%` Redis hit on metadata.
+</WorkedExample>
+
+<Calculation title="Complete 5-Pillar Capacity Calculations" summary="Peak 7k Read QPS · 214 GB Redis · 14.2 TB DB (3x) · 18.2 PB Media">
+1. Pillar 1 — Traffic (QPS):
+   Daily metadata reads  = 200,000,000 ÷ 86,400 ≈ 2,315 avg QPS  -> 3× Peak = 6,945 QPS
+   Daily comment writes  = 10,000,000 ÷ 86,400  ≈ 116 avg QPS    -> 3× Peak = 348 QPS
+   Daily video uploads   = 500,000 ÷ 86,400     ≈ 5.8 avg/s      -> 3× Peak = 17.4 uploads/s
+   Total Metadata Peak QPS ≈ 7,300 QPS (with 6× burst headroom ≈ 14,600 QPS)
+
+2. Pillar 2 — Stateless API Compute Sizing:
+   Assume one 8-vCPU API pod handles 1,500 metadata QPS safely at 65% CPU utilization:
+   Normal Peak (7,300 QPS): ceil(7,300 ÷ 1,500) = 5 active pods
+   Survive 1 full AZ failure across 3 zones (keep 5 pods across 2 zones -> 3 pods/zone = 9 pods)
+   Burst Autoscale Ceiling (14,600 QPS): ceil(14,600 ÷ 1,500) = 10 active pods (+ zone buffer = 15 pods)
+
+3. Pillar 3 — Memory / Redis Cache Sizing (Hot Metadata + Sessions):
+   Suppose 100M active clips/profiles exist; top 20% hot working set = 20,000,000 metadata records × 2 KB = 40 GB raw
+   Plus 10M daily user sessions (1 KB each) = 10 GB raw -> 50 GB raw payload
+   Apply 1.4× Redis overhead + 1.25× eviction safety = 50 GB × 1.75 = 87.5 GB active RAM
+   Replicate (Primary + Replica across AZs): 87.5 GB × 2 = 175 GB total cluster RAM (say 3× 64-GB shards = 192 GB!)
+
+4. Pillar 4 — Persistent Storage (5 Years = 1,825 Days):
+   A) Metadata + Comments Relational/NoSQL Store:
+      - New clip metadata/day: 500,000 × 2 KB = 1 GB/day
+      - New comments/day: 10,000,000 × 500 B = 5 GB/day
+      - Total raw DB growth = 6 GB/day -> 5 years = 6 GB × 1,825 = 10,950 GB ≈ 10.95 TB raw
+      - Add 30% indexes + 20% WAL/vacuum headroom -> 10.95 TB × 1.5 = 16.4 TB per replica
+      - With 3× replication -> 49.2 TB total DB storage across primary + 2 replicas!
+   B) Media Blob Storage (Object Storage S3/GCS):
+      - 500,000 uploads/day × 10 MB = 5,000,000 MB/day = 5 TB/day
+      - 5 years = 5 TB × 1,825 = 9,125 TB ≈ 9.13 PB (or ~18.25 PB if storing 2× encoded bitrates!)
+      - Object storage handles durability internally via erasure coding (no manual 3× DB disk sizing needed).
+
+5. Pillar 5 — Network Bandwidth (Video Egress Dominates!):
+   Video Upload Ingress (Avg): 5 TB/day ÷ 86,400 s ≈ 57.9 MB/s × 8 ≈ 463 Mbps (Peak 3× ≈ 1.39 Gbps)
+   Video Play Egress (Avg): 200M plays × 5 MB avg watched ÷ 86,400 = 1,000 TB/day ÷ 86,400 ≈ 11.57 GB/s!
+   Convert to bits/s: 11.57 GB/s × 8 ≈ 92.6 Gbps average -> Peak 3× ≈ 278 Gbps Edge Egress!
+   With 95% CDN Edge Cache Hit Rate:
+   - CDN serves ~264 Gbps at edge PoPs!
+   - Origin Object Store serves 5% cache-miss backhaul = ~13.9 Gbps peak origin egress!
+</Calculation>
+
+Look at what those five numbers reveal instantly:
+- **Databases don't fail on video metadata:** `7,300` peak QPS (reduced to `~1,460` DB QPS after 80% Redis caching!) and `~348` comment writes/sec fit comfortably on a strong single primary PostgreSQL + 2 read replicas until multi-year growth exceeds `~16 TB`, at which point comments shard cleanly by `clip_id`.
+- **Bandwidth completely dominates architecture:** `278 Gbps` peak video egress makes a **CDN mandatory from day one**—trying to serve `278 Gbps` from origin application nodes would melt network interfaces and cloud egress budgets immediately.
+
+## Step-by-Step Walkthrough
+
+Apply this repeatable 5-step checklist when producing a capacity review document or interview estimate:
+
+1. **Step 1 — Pin Down Behavioral & Payload Assumptions:** State DAU, read/write action rates per user, average payload sizes (separating lightweight metadata from heavy media/blobs), and retention years explicitly before doing math.
+2. **Step 2 — Calculate Average, Peak, and Burst QPS:** Compute daily totals ÷ `86,400` (`≈ 10^5`), then multiply by diurnal peak (`3×`) and burst margin (`5×–10×`).
+3. **Step 3 — Size Stateful Tiers (Cache RAM + 5-Year Storage + IOPS):** Compute working-set cache RAM (`× 1.4` overhead), 5-year disk growth (`× 1.5` index/bloat `× 3` replicas), and verify whether single-node disk/IOPS or write QPS requires sharding.
+4. **Step 4 — Size Bandwidth (Edge vs. Origin Miss Path):** Calculate `Mbps`/`Gbps` (`Bytes/s × 8`), verify CDN offload ratios, and explicitly check the degraded origin-miss scenario (e.g., if CDN hit drops from `95%` to `70%`).
+5. **Step 5 — Size Compute With Zone-Loss Headroom:** Divide peak QPS by safe per-node capacity (at `65%` target utilization) and add fault-domain buffer (`ceil(N * Z / (Z - 1))`) so losing an availability zone never collapses surviving pods.
+
+## Architecture Diagram
+
+The diagram below links each of the **5 capacity pillars** directly to the infrastructure tier responsible for absorbing it—showing how CDN, Redis, Stateless Pods, Sharded Storage, and Object Stores protect one another.
+
+<ArchitectureDiagram
+  title="Mapping the 5 Capacity Pillars Across Production Infrastructure Tiers"
+  caption="Every capacity bottleneck maps to a specialized layer: CDN absorbs 264 Gbps video egress, Redis absorbs 80% of metadata reads, 9+ stateless pods absorb CPU/TLS load across 3 zones, and Object Storage holds multi-petabyte blobs."
+>
+
+```mermaid
+flowchart LR
+  Users["10M DAU Clients (278 Gbps Peak)"] -->|"264 Gbps Served at Edge (95% Hit)"| CDN["Global CDN Edge PoPs"]
+  CDN -->|"13.9 Gbps Origin Miss Backhaul"| BlobOrigin["Object Storage (9-18 PB Erasure Coded)"]
+
+  Users -->|"7.3k Peak Metadata/Comment QPS"| LB["Multi-AZ Load Balancer"]
+  LB --> API["Stateless API Fleet (9-15 Pods across 3 AZs)"]
+  API -->|"80% Read Hit (~5.6k QPS)"| Redis["Redis Cluster (192 GB RAM across 3 Shards)"]
+  API -->|"Cache Miss Reads (~1.4k QPS)"| ReadReps["2x Read Replicas (16 TB Disk Each)"]
+  API -->|"348 Peak Writes/s"| PrimaryDB["Primary DB (16 TB Indexed + WAL)"]
+  PrimaryDB -->|"Async Replication"| ReadReps
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities, Flow, and Failure Behavior
+
+- **Global CDN Edge PoPs:** Absorbs 95% of video segment traffic (`~264 Gbps`), cutting origin egress costs and keeping video startup latency under `30 ms`.
+- **Stateless API Fleet (3 AZs):** Scales elastically from 5 baseline pods to 15 burst pods (`N+zone` protected).
+- **Redis Cluster (`3 × 64 GB` shards):** Shields PostgreSQL from `~5,600` repetitive metadata reads/second, holding hot keys comfortably below `70%` memory occupancy.
+- **Primary DB + 2 Read Replicas:** Stores `~16.4 TB` per node (`~49.2 TB` total across 3 nodes), handling `348` peak comment/metadata writes/sec cleanly while isolating read misses onto replicas.
+- **Failure & Degradation Behavior:** If `Redis` restarts cold, cache miss rate jumps temporarily from `20%` to `100%`, pushing `7,000 QPS` onto `ReadReplicas`—making **single-flight request coalescing** and **read replica headroom** essential during cold starts. If a CDN PoP purges coldly, rate-limited origin shield caches protect `BlobOrigin` from sudden `10×` backhaul spikes.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Capacity Provisioning Trade-Offs: Headroom vs. Cost vs. Elasticity"
+  caption="Over-provisioning wastes monthly cloud spend; under-provisioning triggers latency cascades during traffic spikes or node failures."
+>
+
+| Capacity Decision | Conservative / Over-Provisioned | Lean / Auto-Scaled | Engineering Trade-Off |
+| :--- | :--- | :--- | :--- |
+| **Compute Headroom** | Run `50%` peak headroom statically 24/7 | Target `65%` utilization + autoscaling | Autoscaling takes `60–180 s` to warm; static buffer absorbs instant 2× spikes immediately at higher baseline cost |
+| **Cache Working-Set Ratio** | Cache `50%` of total dataset (`250 GB` RAM) | Cache `10%–20%` hot working set (`90 GB` RAM) | Diminishing returns above Zipf knee; extra RAM costs steeply vs. modest hit-rate lift (`92% -> 96%`) |
+| **Database Storage Sizing** | Pre-allocate 5-year disk + `3×` replicas | Auto-expanding cloud volumes (`+1.5×` current) | Pre-allocating 5 years of idle SSD wastes years of IOPS/GB spend; track monthly growth rate instead |
+| **CDN Origin Shielding** | Dedicated intermediate caching tier (`Origin Shield`) | Direct CDN-to-S3 backhaul per PoP | Origin Shield cuts origin duplicate fetches by 5×–10× at slight extra edge hop latency (`~5–10 ms`) |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified industry practice:** Large cloud teams rarely rely solely on static "one-time launch calculations." Teams at companies like **Netflix**, **Meta**, and **Shopify** run **continuous load testing and chaos traffic replay** (like Shopify's Black Friday flash-sale readiness drills) because real bottleneck ceilings—such as lock contention, garbage collection pauses, or kernel conntrack table limits—frequently appear well before raw CPU reaches `100%`.
+- **Nuance on cloud elasticity:** Modern managed storage (Aurora, DynamoDB, S3, Cloud Storage) expands storage automatically rather than requiring a 5-year disk purchase on Day 1. Still, estimating **5-year storage** matters critically for **architecture selection** (`10 TB` fits unsharded PostgreSQL; `500 TB` demands sharding or wide-column/object architectures early) and **financial cost forecasting**.
+
+## Code / Pseudocode Example
+
+Below is a TypeScript **5-Pillar Capacity Planner** automating QPS, `N+zone` compute sizing, Redis overhead, 5-year replicated storage, and CDN miss-storm bandwidth calculations:
+
+```ts
+export interface WorkloadSpec {
+  dau: number;
+  readsPerUserDay: number;
+  writesPerUserDay: number;
+  peakMultiplier: number;
+  readPayloadBytes: number;
+  writePayloadBytes: number;
+  hotReadFraction: number;     // e.g. 0.20 of active items
+  activeCatalogItems: number;
+  avgRecordBytes: number;
+  retentionYears: number;
+  replicationFactor: number;
+  cdnHitRate: number;          // e.g. 0.95 for static/media, 0 for dynamic API
+  nodeSafeQps: number;
+  availabilityZones: number;
+}
+
+export interface CapacityPlan {
+  peakReadQps: number;
+  peakWriteQps: number;
+  computeNodesWithZoneRedundancy: number;
+  redisTotalClusterRamGB: number;
+  dbClusterDiskTB: number;
+  edgePeakBandwidthGbps: number;
+  originPeakBandwidthGbps: number;
+}
+
+export function buildCapacityPlan(spec: WorkloadSpec): CapacityPlan {
+  const SEC_PER_DAY = 86_400;
+  const avgReadQps = (spec.dau * spec.readsPerUserDay) / SEC_PER_DAY;
+  const avgWriteQps = (spec.dau * spec.writesPerUserDay) / SEC_PER_DAY;
+
+  const peakReadQps = Math.ceil(avgReadQps * spec.peakMultiplier);
+  const peakWriteQps = Math.ceil(avgWriteQps * spec.peakMultiplier);
+  const totalPeakQps = peakReadQps + peakWriteQps;
+
+  // Compute: N nodes needed, scaled so losing 1 full AZ keeps N healthy nodes online
+  const activeNodesNeeded = Math.ceil(totalPeakQps / spec.nodeSafeQps);
+  const survivingZones = Math.max(1, spec.availabilityZones - 1);
+  const nodesPerZone = Math.ceil(activeNodesNeeded / survivingZones);
+  const computeNodesWithZoneRedundancy = nodesPerZone * spec.availabilityZones;
+
+  // Cache RAM: hot working set * 1.75 (Redis pointer + fragmentation + 25% buffer) * 2 (primary+replica)
+  const rawHotBytes = spec.activeCatalogItems * spec.hotReadFraction * spec.avgRecordBytes;
+  const redisTotalClusterRamGB = Number(((rawHotBytes * 1.75 * 2) / 1e9).toFixed(2));
+
+  // Storage: daily writes * days * 1.5 (indexes + WAL headroom) * replicationFactor
+  const dailyWriteBytes = spec.dau * spec.writesPerUserDay * spec.writePayloadBytes;
+  const totalDays = spec.retentionYears * 365;
+  const dbClusterDiskTB = Number(
+    ((dailyWriteBytes * totalDays * 1.5 * spec.replicationFactor) / 1e12).toFixed(2),
+  );
+
+  // Bandwidth: (Bytes/s * 8 bits) -> Gbps
+  const peakEgressBytesPerSec = peakReadQps * spec.readPayloadBytes;
+  const edgePeakBandwidthGbps = Number(((peakEgressBytesPerSec * 8) / 1e9).toFixed(2));
+  const originPeakBandwidthGbps = Number(
+    (edgePeakBandwidthGbps * (1 - spec.cdnHitRate)).toFixed(2),
+  );
+
+  return {
+    peakReadQps,
+    peakWriteQps,
+    computeNodesWithZoneRedundancy,
+    redisTotalClusterRamGB,
+    dbClusterDiskTB,
+    edgePeakBandwidthGbps,
+    originPeakBandwidthGbps,
+  };
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `buildCapacityPlan` takes a structured `WorkloadSpec` and calculates exact peak QPS, zone-survivable node count, replicated Redis RAM, multi-year replicated DB disk TB, and both edge and origin-miss network bandwidth in `Gbps`.
+- **Design rationale:** Encoding multipliers explicitly (`1.75×` cache overhead, `1.5×` index/WAL expansion, `Z / (Z - 1)` zone loss buffer) prevents teams from silently shipping fragile "raw payload = disk size" budgets.
+- **Limitations:** Assumes uniform request cost (`nodeSafeQps`) across reads and writes, whereas complex write transactions often consume `5×–10×` more DB CPU/IOPS than simple cached reads. Also does not explicitly compute disk **IOPS** or **TLS handshake CPU** for sudden reconnect storms—which should always be verified separately for write-heavy databases and WebSocket gateways.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Sizing Capacity Strictly Around 99% Cache Hit Without Modeling Cold Misses">
+If your architecture survives only when Redis or CDN has a 98% hit rate, any cache restart, eviction bug, or deploy purge will multiply database/origin load by 50× and cause total collapse.
+</Warning>
+
+- **Forgetting write amplification and indexes:** Storing 3 secondary B-tree indexes on a high-churn table can double disk storage and triple write IOPS compared to raw row size.
+- **Ignoring read-to-write asymmetry in bandwidth:** In social feeds, e-commerce catalogs, and video platforms, reads outnumber writes by `10:1` to `100:1`, making **egress bandwidth** vastly larger than ingress bandwidth.
+- **Ignoring connection and file descriptor limits:** Even with 40% free CPU, a database hitting `max_connections = 500` rejects traffic instantly unless connection pooling (e.g., PgBouncer) is sized cleanly via Little's Law.
+
+## Failure Scenarios
+
+1. **Cold Cache Database Stampede:** A Redis node crashes and promotes an empty replacement, shifting cache hit rate from `90%` to `0%` momentarily. Database QPS surges `10×`, driving CPU to `100%` and locking up primary writes. Mitigation: size read replicas for degraded fallback, use TTL jitter, and apply single-flight request coalescing.
+2. **IOPS Exhaustion Before Storage Exhaustion:** A logging database uses only 2 TB of its 10 TB volume, yet unindexed queries trigger heavy random disk reads exceeding provisioned `3,000 IOPS`, stalling transaction commits. Mitigation: estimate IOPS alongside GBs, keep hot indexes inside RAM buffer pools, and separate OLTP from analytics.
+3. **Egress Cost / NIC Saturation on CDN Cache Bust:** A query-string bug (`?timestamp=...`) bypasses CDN cache keys on every image request, driving origin traffic from `5%` (`14 Gbps`) to `100%` (`278 Gbps`) and saturating origin gateways. Mitigation: normalize CDN cache keys strictly and configure rate-limiting origin shields.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="Your application generates 20 GB/day of raw PostgreSQL rows. Allowing 30% for B-tree indexes, 20% for WAL/bloat headroom (total 1.5x per copy), and 3x replication across 1 primary and 2 replicas, roughly how much total cluster storage is needed for 5 years (1,825 days)?"
+  options={[
+    "~36.5 TB",
+    "~54.8 TB",
+    "~109.5 TB",
+    "~164.3 TB",
+  ]}
+  correctIndex={3}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: D — ~164.3 TB.</strong></p>
+    <p>Step 1: Raw 5-year data = <code>20 GB/day × 1,825 days = 36,500 GB = 36.5 TB</code>.</p>
+    <p>Step 2: Apply <code>1.5×</code> index &amp; WAL headroom per copy: <code>36.5 TB × 1.5 = 54.75 TB</code> per database node.</p>
+    <p>Step 3: Multiply by <code>3×</code> replication factor: <code>54.75 TB × 3 = 164.25 TB ≈ 164.3 TB</code> total disk provisioned across the 3 nodes (plus backup snapshots).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A video service averages 100 Gbps of edge video egress during peak hours with a 96% CDN cache hit rate. An engineering bug alters media URLs so CDN hit rate drops suddenly to 60%. By what factor does origin bandwidth traffic jump, and what is the new origin egress in Gbps?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Calculation:</strong></p>
+    <p>Normally at <code>96%</code> CDN hit rate, origin handles the <code>4%</code> miss fraction: <code>100 Gbps × 0.04 = 4 Gbps</code>.</p>
+    <p>When CDN hit rate drops to <code>60%</code>, the miss fraction jumps to <code>40%</code>: <code>100 Gbps × 0.40 = 40 Gbps</code>.</p>
+    <p><strong>Impact:</strong> Origin egress jumped by <strong>10×</strong> (<code>40% ÷ 4% = 10</code>)—from 4 Gbps to 40 Gbps—even though total user video watching didn't change by a single bit! This shows why origin tiers must always be protected against cache-miss storms.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why is a single server's disk IOPS ceiling often hit long before its storage capacity (TB) fills up?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Storage capacity (TB) grows with total historical data volume, whereas <strong>IOPS (Input/Output Operations Per Second)</strong> depends on real-time concurrent read/write QPS and cache misses. Even a small 500 GB database on a multi-terabyte cloud volume can exhaust a baseline <code>3,000 IOPS</code> quota immediately if poorly indexed queries scan cold pages or heavy concurrent writes trigger frequent WAL fsyncs and random B-tree index updates.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways>
+- Always structure capacity estimation across **5 pillars**: Traffic (QPS), Compute, Memory/Cache, Storage/IOPS, and Bandwidth.
+- Size compute for **peak bursts + `Z / (Z - 1)` zone-loss survival**, never 24-hour averages or `100%` utilization.
+- Include realistic multipliers: **1.4×–1.75×** for Redis memory overhead, **1.5×** for DB indexes/WAL, and **3×** for database replication.
+- Separate metadata databases from media blob stores early, and always test **origin miss-storm bandwidth** in case CDN or cache hit rates drop sharply.
+</KeyTakeaways>

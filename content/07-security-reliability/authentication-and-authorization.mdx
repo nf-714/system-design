@@ -1,0 +1,339 @@
+---
+title: "Authentication and Authorization"
+description: "Design scalable identity verification and fine-grained access control—comparing password hashing costs, MFA/WebAuthn, RBAC, ABAC, and Zanzibar-style ReBAC graphs with local policy caching."
+module: "07-security-reliability"
+order: 1
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["what-is-system-design", "stateful-vs-stateless-services", "api-gateways", "cache-aside"]
+tags: ["security", "authentication", "authorization", "rbac", "abac", "rebac", "zanzibar"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish **Authentication (AuthN)** from **Authorization (AuthZ)** and place **Policy Enforcement Points (PEPs)** and **Policy Decision Points (PDPs)** cleanly in a distributed architecture.
+- Size authentication compute fleets against **Argon2id/bcrypt CPU budgets** and isolate login verification from general API traffic.
+- Compare **RBAC**, **ABAC**, and **ReBAC (Zanzibar-style relationship graphs)** across latency, expressiveness, revocation speed, and operational overhead.
+- Design bounded-staleness permission caching (using consistency tokens like **Zookies**) so rapid read paths do not serve newly revoked permissions.
+
+## Introduction
+
+Every protected request in a distributed system asks two fundamentally different questions before executing business logic: **Who are you?** (**Authentication**, or **AuthN**) and **Are you allowed to perform this action on this specific resource?** (**Authorization**, or **AuthZ**).
+
+At small scale, both checks live in one middleware function querying a `users` table and checking `if (user.role === "admin")`. At distributed scale—spanning dozens of microservices, shared collaborative workspaces, mobile clients, and machine-to-machine workloads—naive identity architectures quickly fracture into three production failures: CPU exhaustion on login endpoints, duplicated authorization logic that leaks tenant data, and stale permission caches that let fired employees keep reading documents for hours.
+
+## The Problem Before the Solution
+
+Imagine scaling a B2B collaborative workspace platform from `5,000` users on a single monolith to `20` microservices serving `80,000` requests/second across millions of nested folders, documents, and shared channels:
+
+1. **AuthN CPU self-DoS:** Password logins run `Argon2id` inside the main API deployment. When a morning login surge or credential-stuffing burst arrives, expensive memory-hard hashing saturates every pod's CPU and memory—stalling completely unrelated `GET /documents` calls.
+2. **Coarse-grained role collapse:** Early **Role-Based Access Control (RBAC)** (`admin`, `editor`, `viewer`) breaks down the moment customers demand *"Alice is an editor on Folder A, a viewer on Document B inside Folder A, and blocked from external shares unless MFA is active."* Encoding per-resource roles into JWT claims blows up token sizes or goes stale immediately.
+3. **N+1 permission graph queries:** Splitting authorization out of the monolith forces every microservice to run recursive SQL `WITH RECURSIVE` folder-hierarchy queries (`doc -> parent_folder -> workspace -> org`) on every read request—turning a `2 ms` Redis-backed document fetch into a `25 ms` database bottleneck.
+4. **Revocation lag vs. cache hit rate:** Developers slap a `15-minute` TTL cache in front of permissions to save the database. When an administrator removes a contractor from a sensitive deal room, that contractor can still read documents for 14 minutes and 59 seconds until the cache expires.
+
+Solving these problems requires treating AuthN and AuthZ as distinct, architected subsystems with explicit latency, CPU, and consistency guarantees.
+
+## First-Principles Explanation
+
+### 1. Authentication (AuthN): Proving Identity Safely
+
+Authentication binds an incoming caller to a verified **principal** (a human user, an API client, or an internal microservice workload). Production systems rely on four complementary mechanisms:
+
+- **Password Verification (Memory-Hard KDFs):** Passwords must never be stored in plaintext or fast hashes like SHA-256 (which modern GPUs crack at tens of billions of hashes/second). Instead, systems store salted **Argon2id** (preferred), **scrypt**, or **bcrypt** digests intentionally tuned to take `50–150 ms` of CPU and tens of megabytes of RAM per attempt.
+- **Multi-Factor Authentication (MFA):** Something you know (password) paired with something you possess—time-based one-time passwords (**TOTP**), push approvals, or phishing-resistant **WebAuthn / FIDO2 Passkeys** bound cryptographically to the origin domain (`example.com`).
+- **Cryptographic Workload Identity:** Microservices do not log in with passwords; they authenticate via short-lived X.509 certificates (**mTLS / SPIFFE**) or signed OIDC workload tokens.
+- **Step-Up Authentication:** Sensitive actions (wire transfers, changing MFA devices, exporting API keys) require a fresh authentication timestamp (`auth_time`) even if the user already holds a valid session.
+
+<Callout type="info" title="AuthN Happens Rarely; AuthZ Happens on Every Request">
+A user authenticates once every hours, days, or weeks when obtaining a session or token. By contrast, **authorization** executes on almost every API call, gRPC hop, and event handler—often tens or hundreds of thousands of times per second. Decoupling their compute pools and latency budgets is essential.
+</Callout>
+
+### 2. Authorization (AuthZ): PEP vs. PDP Separation
+
+Clean distributed security separates **where** enforcement occurs from **how** decisions are computed:
+
+- **Policy Enforcement Point (PEP):** The API gateway, BFF, or service handler that intercepts a request, extracts `{ principal, action, resource, context }`, queries a policy engine, and either forwards the call or rejects it with `403 Forbidden`. (Returning `404` instead of `403` is common when resource existence itself is sensitive.)
+- **Policy Decision Point (PDP):** The engine that evaluates access rules against identity claims, attributes, and relationship data, returning `ALLOW` or `DENY`.
+
+You can deploy the PDP in three physical topologies:
+1. **Embedded Library / Sidecar PDP (e.g., OPA, Cedar):** Policy rules compile into memory alongside the service (`0.05–0.3 ms` evaluation, zero network hop), updated asynchronously by a control plane.
+2. **Centralized Authorization Service (e.g., Zanzibar / SpiceDB):** A dedicated distributed graph engine stores fine-grained resource relationships globally and serves `Check(user, relation, object)` RPCs.
+3. **Hybrid Edge + Centralized:** Coarse API scope/tenant validation runs at the API Gateway PEP (`0.1 ms`), while fine-grained object ownership checks run inside the domain service or sidecar/Zanzibar PDP.
+
+### 3. Access Control Models: RBAC, ABAC, and ReBAC
+
+- **RBAC (Role-Based Access Control):** Maps `Principal -> Role -> Permissions`. Simple and fast, ideal for organization-wide capabilities (`billing_admin`), but suffers **role explosion** when permissions vary per individual folder or document.
+- **ABAC (Attribute-Based Access Control):** Evaluates predicates over attributes of the subject, resource, action, and environment—for example: `allow if user.department == doc.department AND request.ip in corp_cidr AND time in business_hours`. Powerful for compliance rules, but hard to answer *"list every document Alice can see"* without evaluating predicates across every row.
+- **ReBAC (Relationship-Based Access Control / Google Zanzibar):** Models permissions as a directed graph of **relationship tuples**:
+  - `org:acme#member@user:alice`
+  - `folder:q4#parent@org:acme#`
+  - `doc:roadmap#parent@folder:q4#`
+  - `doc:roadmap#viewer@folder:q4#viewer`
+  Permission checking becomes a graph reachability query (`Check(user:alice, viewer, doc:roadmap)`), naturally supporting nested sharing, groups-within-groups, and reverse-index lookups (*"which users can access this document?"*).
+
+### 4. Solving Cache Staleness with Consistency Tokens (Zookies)
+
+How do you cache expensive ReBAC graph walks without allowing a newly removed user to read a document? Google Zanzibar solved this with **Zookies** (opaque consistency timestamps/tokens):
+
+1. Whenever a resource or permission tuple changes (`Remove user:bob from doc:secret`), the authorization service records the transaction timestamp `T_write` and stores `latest_zookie = T_write` alongside the document metadata (or returns it to the writer).
+2. When `GET /docs/secret` executes, the caller or document service passes `zookie = T_write` to `Check(user:bob, viewer, doc:secret, at_least=T_write)`.
+3. Any cached decision whose snapshot timestamp `T_cache` is older than `T_write` (`T_cache < T_write`) is bypassed immediately for a fresh graph read (`>= T_write`), while unchanged documents (`99.9%` of reads) happily serve from fast cache snapshots!
+
+## Practical Worked Examples
+
+Let's quantify both **Argon2id AuthN CPU sizing** under a login spike and **ReBAC permission check offloading** with Zookie-bounded caching.
+
+<Calculation title="AuthN Argon2id Compute Sizing vs. Isolated Login Pool" summary="2,400 logins/sec = 412 vCPUs + 26.4 GiB RAM · Must isolate from core API">
+Scenario:
+- Morning login burst: 2,400 password logins/second
+- Argon2id parameters: 64 MiB memory per hash, 1 thread, 120 ms CPU time/verification
+- Target peak CPU utilization headroom: 70%
+
+1. Dedicated CPU Cores Required for Password Hashing:
+- Active CPU-seconds per second = 2,400 logins/s × 0.120 s = 288 full cores
+- Provisioned vCPUs at 70% headroom = 288 ÷ 0.70 ≈ 412 vCPUs
+
+2. Active Memory Footprint During Verification:
+- Concurrent in-flight Argon2id hashes (Little's Law) = 2,400 × 0.120 = 288 concurrent hashes
+- Active Argon2 working RAM = 288 × 64 MiB = 18,432 MiB = 18.0 GiB (plus ~8 GiB runtime overhead)
+- With 412 vCPUs provisioned for 70% headroom, reserve ~26.4 GiB just for hashing buffers!
+
+3. Architectural Consequence:
+- If password verification shares threads with a 32-vCPU general API fleet serving 20,000 GET/sec, even a tiny 300 login/sec burst consumes 36 cores (>100% CPU) and crashes general API p99 latency.
+- Isolating POST /login onto an autoscaling AuthN pool with per-account/edge rate limits protects the entire product.
+</Calculation>
+
+Now compute the database offload and tail latency impact of adding a **Zookie-guarded ReBAC cache** on a collaborative SaaS platform:
+
+<Calculation title="ReBAC Graph Lookup Fan-Out and Cache Hit Math" summary="300k graph DB reads/s -> 6k reads/s (98% offload) · Avg AuthZ 3.6 ms -> 0.22 ms">
+Scenario:
+- Total API read/write traffic requiring fine-grained AuthZ: 100,000 checks/second
+- Average relationship graph depth per cold Check: 3 tuple hops (doc -> folder -> group -> user)
+- Latency per uncached tuple hop (indexed KV/SQL store): 1.2 ms
+- Cold Check latency = 3 × 1.2 ms = 3.6 ms (sequential or partially parallelized)
+- Zookie cache hit rate (permissions change far less often than document reads): 98%
+- Local/Redis AuthZ cache lookup latency: 0.15 ms
+
+1. Uncached ReBAC Graph Store Load:
+- Tuple queries/second = 100,000 checks/s × 3 hops = 300,000 queries/second
+- Added AuthZ latency on every API call = 3.6 ms (and 8–15 ms at p99)
+
+2. With 98% Zookie-Guarded Cache Hit Rate:
+- Cache hits = 98,000 checks/s × 0.15 ms
+- Cache misses / forced Zookie refreshes = 2,000 checks/s × 3 hops = 6,000 tuple queries/second
+- Tuple store QPS reduction = (300,000 - 6,000) ÷ 300,000 = 98.0% DB load saved!
+- Weighted average AuthZ latency = (0.98 × 0.15 ms) + (0.02 × 3.6 ms) = 0.147 + 0.072 = 0.219 ms (~94% faster!)
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Trace a user login followed by a collaborative document read end to end:
+
+1. **Isolated Login (AuthN):** A user submits credentials to `POST /auth/login`. After passing edge bot checks, the request routes to the **isolated AuthN Service**, fetches the user's salt + Argon2id hash, verifies it (`~120 ms` CPU), checks WebAuthn/TOTP if enabled, and issues a short-lived signed session token or JWT (`sub=user:alice`, `tenant=org:acme`, `auth_time`).
+2. **Ingress PEP (Edge Coarse Check):** Alice later calls `GET /v1/docs/doc_991`. The **API Gateway (PEP)** verifies her token signature locally (`0.1 ms`), confirms `org:acme` matches the tenant route, and injects trusted identity headers (`X-Principal: user:alice`) after stripping any client-forged `X-Principal` headers.
+3. **Service Metadata + Zookie Lookup:** The `Documents` service loads `doc_991`'s header metadata (`parent_folder=fld_42`, `acl_zookie=173504200041`).
+4. **PDP Policy Evaluation (Fine-Grained AuthZ):** `Documents` calls its **Authorization PDP** (`Check(user:alice, viewer, doc:doc_991, min_zookie=173504200041)`):
+   - If the PDP cache holds a decision computed at snapshot `>= 173504200041`, it returns `ALLOW` or `DENY` in `0.15 ms`.
+   - If permissions were just modified (`acl_zookie > cached_snapshot`), the PDP bypasses the stale entry, walks the fresh tuple graph (expanding nested groups via precomputed set indexes), caches the new decision tagged with the new snapshot timestamp, and returns the fresh result.
+5. **Fail-Closed Enforcement:** If the PDP times out or errors, the PEP **fails closed** (`403` / `503`), never defaulting to `ALLOW`.
+
+## Architecture Diagram
+
+The diagram below shows the physical separation between **isolated AuthN login pools**, **coarse Edge PEPs**, **in-process/sidecar PDPs**, and a **Zookie-consistent ReBAC Tuple Store**.
+
+<ArchitectureDiagram
+  title="Separated AuthN Compute and Zookie-Consistent AuthZ Pipeline"
+  caption="Password hashing (Argon2id) is isolated from hot API request paths, while API services enforce authorization through cached local PDPs backed by a consistent relationship tuple store."
+>
+
+```mermaid
+flowchart LR
+  Client["Client Apps (Web & Mobile)"] --> EdgeGW["API Gateway PEP (Token Verify & Coarse Scope)"]
+  EdgeGW -- "POST /auth/login" --> AuthN["Isolated AuthN Pool (Argon2id + WebAuthn MFA)"]
+  AuthN --> CredDB["Credential Store (Salted Hashes & Passkeys)"]
+  EdgeGW -- "GET /docs/991" --> DocSvc["Documents Service (Domain PEP)"]
+  DocSvc --> SidecarPDP["PDP Cache & Policy Engine (OPA / Cedar / ReBAC Client)"]
+  SidecarPDP -- "Cache Miss or Stale Zookie" --> AuthZStore["Central ReBAC Tuple Store (Zanzibar / SpiceDB)"]
+  DocSvc --> DocDB["Documents DB (Stores acl_zookie per Resource)"]
+  AuthZStore -. "Tuple Change Log & Zookie Updates" .-> SidecarPDP
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities, Scaling, and Failure Behavior
+
+- **API Gateway PEP:** Validates identity tokens locally without making synchronous calls to `AuthN`, strips untrusted incoming internal headers, and enforces coarse tenant/rate limits. Scales horizontally with stateless compute.
+- **Isolated AuthN Pool:** Runs memory-hard password verification (`Argon2id`) and WebAuthn ceremonies in a dedicated autoscaling group capped with per-IP/per-account quotas. If login traffic spikes `10x`, `DocSvc` reads continue uninterrupted.
+- **Sidecar / Client PDP:** Evaluates RBAC/ABAC policy bundles (OPA/Cedar) or caches ReBAC Check results tagged with snapshot timestamps. Scales linearly alongside each microservice pod.
+- **Central ReBAC Tuple Store:** Stores `object#relation@subject` tuples in a strongly consistent partitioned store (backed by Raft/Spanner-style timestamps or CockroachDB/PostgreSQL MVCC) and maintains inverted Leopard-style group indexes for deep nested groups.
+- **Failure Behavior:** If `AuthZStore` becomes unreachable, cached decisions with valid `acl_zookie` still serve reads if configured for bounded availability—or, for strict security domains (banking, healthcare), uncached checks **fail closed (`503`)** rather than risking unauthorized access.
+
+## Engineering Trade-Offs
+
+Selecting the right authorization model depends on hierarchy depth, query volume, and revocation urgency.
+
+<TradeOffTable
+  title="Authorization Model Comparison"
+  caption="Start with RBAC for coarse tenant capabilities, layer ABAC for compliance predicates, and adopt ReBAC when arbitrary nested resource sharing emerges."
+>
+
+| Model | Latency Profile | Expressiveness | Revocation Speed | Operational Complexity | Best Fit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **RBAC (Roles in DB/Cache)** | Very fast (`under 0.2 ms` cached) | Low—coarse roles; explodes on per-file ACLs | Immediate if stateful; delayed if inside JWT | Low—simple join tables | Admin panels, coarse org roles |
+| **ABAC (OPA / Cedar Rules)** | Very fast (`0.05–0.3 ms` sidecar) | High for context (IP, time, geo, tag rules) | Fast via policy bundle push (`seconds`) | Medium—hard to invert ("list accessible items") | Compliance gates, cloud IAM policies |
+| **ReBAC (Zanzibar / SpiceDB)** | Fast cached (`0.2 ms`), moderate cold (`3–8 ms`) | Highest—arbitrary folders, teams, org inheritance | Bounded-instant via Zookie consistency tokens | High—distributed graph store + tuple sync | Google Drive, GitHub, Figma, Notion sharing |
+| **Token-Embedded Scopes** | Zero remote lookup (`0.05 ms` local) | Very low—only static coarse scopes (`read:repo`) | Slow—persists until token expiry unless blocklisted | Lowest on resource servers | OAuth third-party APIs, short-lived service tokens |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified architecture — Google Zanzibar:** Published in USENIX ATC 2019, Google's global authorization system backs Drive, YouTube, Cloud IAM, and Calendar, handling over `10 million` client queries per second at sub-10 ms `p95` latency using globally distributed Spanner timestamps (**Zookies**) to prevent the **"new enemy" stale-cache privilege bug** alongside **Leopard** transitive group-indexing trees.
+- **Verified architecture — AWS Cedar and OPA:** Open Policy Agent (OPA, Cloud Native Computing Foundation) and AWS Cedar (used in Amazon Verified Permissions) run compiled policy bundles locally as sidecars or embedded libraries so services evaluate complex ABAC/RBAC expressions in sub-millisecond memory without network round trips.
+- **Teaching simplification vs. production reality:** Introductory tutorials often recommend encoding all user permissions inside a JWT or relying on a single `10-minute` Redis cache. In production multi-tenant apps, encoding per-resource ACLs in JWTs hits HTTP header size limits within dozens of objects, and naive TTL caches create security CVEs whenever permissions are revoked.
+
+## Code / Pseudocode Example
+
+Below is TypeScript pseudocode demonstrating a **PEP + Zookie-aware ReBAC PDP** check with fail-closed semantics and safe header forwarding:
+
+```ts
+interface CheckRequest {
+  principalId: string;
+  action: "viewer" | "editor" | "owner";
+  resourceId: string;
+  minZookie: number; // Written by DocDB whenever ACLs change
+}
+
+interface CachedDecision {
+  allowed: boolean;
+  snapshotVersion: number;
+  expiresAtMs: number;
+}
+
+export class AuthorizationClient {
+  private readonly cache = new Map<string, CachedDecision>();
+
+  constructor(
+    private readonly queryGraph: (req: CheckRequest) => Promise<{ allowed: boolean; snapshotVersion: number }>,
+  ) {}
+
+  async isAuthorized(req: CheckRequest): Promise<boolean> {
+    const cacheKey = `${req.principalId}:${req.action}:${req.resourceId}`;
+    const now = Date.now();
+    const cached = this.cache.get(cacheKey);
+
+    // Only trust cache if its snapshot is at least as fresh as the resource's ACL write version
+    if (cached && cached.expiresAtMs > now && cached.snapshotVersion >= req.minZookie) {
+      return cached.allowed;
+    }
+
+    try {
+      const fresh = await this.queryGraph(req);
+      this.cache.set(cacheKey, {
+        allowed: fresh.allowed,
+        snapshotVersion: fresh.snapshotVersion,
+        expiresAtMs: now + 60_000, // 60s max local TTL even without Zookie bump
+      });
+      return fresh.allowed;
+    } catch {
+      // Security invariant: never fail open on authorization infrastructure errors
+      return false;
+    }
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `isAuthorized` takes `{ principalId, action, resourceId, minZookie }` and returns a boolean authorization verdict.
+- **Design rationale:** Comparing `cached.snapshotVersion >= req.minZookie` guarantees zero stale `ALLOW` verdicts immediately after a permission revocation, while still letting `98%+` of reads hit local RAM when `minZookie` hasn't advanced. Catching errors and returning `false` enforces **fail-closed** defense.
+- **Limitations:** A single in-memory `Map` lacks bounded LRU eviction (production caches must cap memory with LRU/W-TinyLFU) and does not show **singleflight coalescing** when many concurrent requests miss the same freshly bumped `minZookie` at once. Also, `queryGraph` needs a bounded timeout (`e.g., 50 ms`) so slow graph calls don't block worker threads indefinitely.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Failing Open When AuthZ Services Degrade">
+Configuring a PEP middleware to catch a PDP timeout and fall back to "allow request to keep availability high" turns any brief Redis or AuthZ outage into a total security breach. Authorization must always fail closed (`403` or `503`), isolating availability via local bounded-staleness caches rather than bypassing security checks.
+</Warning>
+
+- **Confusing Authentication with Authorization:** Checking `if (req.user)` only proves the caller logged into *some* account. Without checking `resource.tenantId === req.user.tenantId` and resource-level relations, any valid user can access any tenant's objects (**BOLA**).
+- **Trusting client-supplied internal headers:** If an internal service trusts `X-User-Id` directly from HTTP requests without stripping/overwriting it at the edge gateway or enforcing mTLS, external callers can spoof `X-User-Id: admin`.
+- **Running Argon2id/bcrypt on the main API thread pool:** Synchronous or unbounded password hashing inside event-loop workers (Node.js) or shared API containers enables trivial CPU exhaustion attacks.
+
+## Failure Scenarios
+
+1. **The "New Enemy" Stale Permission Bug:** An engineer deletes Bob from `doc:budget`, then Alice pastes sensitive numbers into `doc:budget`. Because Bob's cached permission decision from 5 minutes ago didn't track the ACL write version (`minZookie`), Bob reads the new sensitive edit. **Mitigation:** Persist and pass resource `acl_zookie` on reads and bypass any cached verdict older than `acl_zookie`.
+2. **AuthN Hashing Spike Starving Core Reads:** A password-reset campaign or bot burst doubles login traffic, pegging shared API CPUs at 100% due to Argon2id. **Mitigation:** Isolate `/login` and `/register` onto dedicated worker pools with strict concurrency limits and pre-hash bot filtering.
+3. **Dual-Write ACL Drift:** The Documents service writes a new folder parent to `DocDB` (`UPDATE docs SET parent_id = ...`), then crashes before publishing the tuple update to `AuthZStore`, leaving permissions permanently orphaned. **Mitigation:** Use a transactional outbox worker to reliably synchronize tuple mutations, or treat `AuthZStore` as the single source of truth for parent links.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Your identity service verifies passwords using Argon2id tuned to 100 ms of CPU time and 64 MiB of RAM per check. During a sudden burst of 1,500 login attempts/second, what is the minimum number of fully saturated CPU cores and concurrent Argon2 working memory required just to sustain the verification rate?"
+  options={[
+    "15 cores and 960 MiB of RAM",
+    "150 cores and 9.38 GiB of RAM",
+    "1,500 cores and 96 GiB of RAM",
+    "4 cores and 256 MiB of RAM because Argon2id is I/O-bound",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — 150 cores and 9.38 GiB of RAM.</strong></p>
+    <p>By Little's Law, <code>1,500 checks/s × 0.100 s = 150</code> concurrent verification operations in flight at every instant. Each active operation consumes 1 core and 64 MiB of working memory, yielding <code>150 cores</code> (before 30% safety headroom) and <code>150 × 64 MiB = 9,600 MiB ≈ 9.38 GiB</code> of concurrent hashing memory.</p>
+    <p>This illustrates why Argon2id verification is strictly CPU- and memory-bound—never I/O-bound—and must be isolated from general read APIs.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Explain the architectural difference between a Policy Enforcement Point (PEP) and a Policy Decision Point (PDP), and why separating them matters in a microservice architecture."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The <strong>Policy Enforcement Point (PEP)</strong> sits directly on the request path (e.g., an API gateway or service handler); it extracts caller claims, action, and target resource, invokes the decision engine, and enforces the result by allowing traffic or returning <code>403 Forbidden</code>.</p>
+    <p>The <strong>Policy Decision Point (PDP)</strong> evaluates the actual policy rules or relationship tuples (such as OPA, Cedar, or a Zanzibar graph engine) and outputs <code>ALLOW</code> or <code>DENY</code>. Separating them avoids duplicating authorization rule logic across Go, Java, and TypeScript microservices while keeping policy updates, audit logging, and caching centralized and consistent.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="A product team caches ReBAC permission results in Redis with a flat 5-minute TTL. During a security audit, an admin revokes a contractor's folder access, yet the contractor successfully downloads a newly uploaded file 90 seconds later. How do you fix this without removing the cache?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Replace blind TTL caching with <strong>bounded-staleness Zookie consistency tokens</strong>:</p>
+    <p>1. Whenever a permission tuple or group membership mutates, have the authorization store issue an increasing monotonic timestamp/version token (a <strong>Zookie</strong>) and attach that token to the affected resource's metadata (<code>acl_zookie</code>).</p>
+    <p>2. Tag every cached authorization verdict with the snapshot version at which it was computed.</p>
+    <p>3. On read, require <code>cached.snapshotVersion &gt;= resource.acl_zookie</code>. Any cache entry computed before the revocation is bypassed immediately for a fresh graph read, while untouched resources continue hitting Redis at 98%+ efficiency.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="design"
+  difficulty="advanced"
+  prompt="You are designing authorization for a multi-tenant healthcare API. Doctors can read patient charts ONLY if (a) they belong to the same hospital org, (b) they are assigned to the patient's care team (which may be nested via clinic groups), AND (c) the request originates from an approved hospital subnet or active emergency break-glass flag. Which authorization model(s) should you combine, and where should each check run?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Combine <strong>three layers cleanly</strong> rather than forcing one pattern to do everything:</p>
+    <p>1. <strong>Edge API Gateway PEP (Token + Coarse Tenant RBAC):</strong> Verify the caller's token locally and assert coarse org membership (<code>user.orgId == route.orgId</code>).</p>
+    <p>2. <strong>Embedded Sidecar PDP (ABAC via OPA/Cedar):</strong> Evaluate environmental compliance predicates—<code>request.ip in hospital_cidrs OR emergency_break_glass == true</code>—and emit mandatory audit logs for break-glass overrides.</p>
+    <p>3. <strong>ReBAC Relationship Engine (Zanzibar/SpiceDB):</strong> Evaluate nested care-team membership (<code>patient:123#assigned_team@clinic:cardio#member@doctor:bob</code>) with strict Zookie freshness so removing a doctor from a clinic revokes chart access immediately.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- **Authentication** verifies identity; **Authorization** evaluates per-request permissions across **PEPs** and **PDPs**.
+- Isolate expensive memory-hard **Argon2id** password hashing into dedicated, rate-limited pools so login bursts cannot starve general API compute.
+- Match the authorization model to the domain: **RBAC** for coarse roles, **ABAC** for contextual compliance rules, and **ReBAC (Zanzibar)** for nested resource-sharing graphs.
+- Use **Zookie consistency tokens** alongside authorization caches so immediate permission revocations take effect without sacrificing 98%+ cache hit ratios.
+</KeyTakeaways>

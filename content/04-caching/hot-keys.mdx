@@ -1,0 +1,389 @@
+---
+title: "Hot Keys and Skewed Traffic"
+description: "Understand Zipfian workload skew, single-shard CPU/NIC bottlenecks under consistent hashing, dynamic heavy-hitter detection, L1 near-caches, and N-way salted key splitting."
+module: "04-caching"
+order: 10
+difficulty: "advanced"
+readingTime: 16
+prerequisites: ["redis-and-memcached", "consistent-hashing", "partitioning-and-sharding", "cache-stampedes"]
+tags: ["caching", "hot-keys", "skew", "zipf", "local-cache", "key-splitting"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why **consistent hashing** and horizontal cache sharding fail to protect against **single hot-key skew**.
+- Quantify when a hot key breaks **single-shard CPU limits** versus **network interface (NIC) egress saturation**.
+- Detect emerging hot keys in real time using **streaming heavy-hitter sketches (Count-Min / probabilistic sampling)** without blocking Redis with `KEYS *`.
+- Apply **L1 in-process near-caching**, **N-way salted key replication**, and **write-sharded sub-counters** for read-hot and write-hot workloads.
+
+## Introduction
+
+Consistent hashing solves horizontal scaling when traffic spreads evenly across millions of keys: adding more cache shards splits both storage and QPS proportionally. Unfortunately, real-world user attention is profoundly unequal. Breaking news, celebrity posts, viral livestreams, flash-sale product pages, and global configuration flags follow extreme **Zipfian skew**—where 0.01% of keys attract 50% or more of all traffic.
+
+When one single key concentrates tens of thousands of requests per second, horizontal sharding stops helping. Every lookup for `hash("drop:sneaker-99")` routes deterministically to **one** primary cache shard—melting that single node's CPU or network card while dozens of peer shards sit nearly idle.
+
+## The Problem Before the Solution
+
+Suppose your platform operates a **20-shard Redis Cluster** capable of `2,400,000 QPS` aggregate throughput under uniform traffic. Each shard runs on a host with a `10 Gbps` network interface and Redis's single-threaded command loop (~`120,000 GET/sec` limit for medium payloads).
+
+At 12:00 PM, a creator with 40 million followers posts a live merchandise drop (`product:drop-777`, serialized size `20 KB`):
+
+1. **Single-shard routing:** Consistent hashing maps `product:drop-777` exclusively to **Shard #14**.
+2. **NIC saturation before CPU exhaustion:** `80,000 requests/second` hit Shard #14 for that single `20 KB` payload. Egress traffic on Shard #14 hits `12.8 Gbps`—exceeding its `10 Gbps` NIC!
+3. **Collateral outage:** Even though total cluster CPU is under 5% and the other 19 shards are healthy, TCP send buffers on Shard #14 overflow. Latency for *all 500,000 unrelated keys* hashed onto Shard #14 jumps from `0.8 ms` to `450 ms+`, triggering cluster health-check timeouts and spurious failovers that only move the same `12.8 Gbps` meltdown onto Shard #14's replica!
+
+Notice the painful lesson: **scaling out from 20 shards to 100 shards accomplishes zero relief for a single hot key.**
+
+## First-Principles Explanation
+
+### Zipfian Workload Skew
+
+Human popularity workloads typically obey a **Zipf power law**, where the frequency of the `k`-th most popular item scales proportionally to `1 / k^s` (often `s ≈ 0.8–1.2`). In a 10-million-key catalog under `s = 1.0`, the #1 hottest item receives twice the traffic of #2, ten times #10, and **1,000 times** #1,000.
+
+Two distinct hardware bottlenecks fail independently under skew:
+
+1. **CPU / Event-Loop Saturation:** Single-threaded command execution (such as Redis's main loop) tops out on ops/sec regardless of small payload size (e.g., `150,000 INCR/sec` or `80,000 Lua/ZSET ops/sec`).
+2. **NIC / Bandwidth Saturation:** Large cached blobs (`10–100 KB`) saturate network links (`10 Gbps` or `25 Gbps`) at surprisingly modest QPS (`50k–80k QPS`) long before CPU hits 100%.
+
+### Why Read Replicas Alone Aren't Always Enough
+
+Attaching `R` read replicas per shard multiplies read QPS by `R + 1` (e.g., 3 replicas give 4× capacity). However, read replicas break down in three scenarios:
+
+1. **Extreme skew (`100×` normal shard load):** Spinning up 100 replicas for every shard just to survive one viral key is prohibitively expensive.
+2. **Replication lag:** Async replication (`10–100 ms` lag) breaks workflows requiring fresher consistency after writes.
+3. **Write-hot keys:** All writes (`INCR`, `ZADD`, `LPUSH`) still funnel to the **single primary** of that shard!
+
+### Four Core Hot-Key Mitigation Patterns
+
+1. **L1 In-Process Application Near-Cache:** Store the top hot keys locally inside each API pod's RAM (using a tiny bounded LRU/W-TinyLFU map with short `2–10 s` TTL). Even a 5-second L1 TTL across 50 API pods reduces Redis traffic for a `100,000 QPS` hot key down to `10 QPS`! Best when brief `2–5 s` staleness (or Pub/Sub eviction) is acceptable.
+2. **N-Way Salted Key Replication (for Read-Hot Keys):** When a key is flagged hot, replicate its value across `N` salted keys: `product:drop-777#0` through `product:drop-777#(N-1)`. Because each salted key hashes independently around the consistent-hash ring, reads pick a random suffix `[0, N)` and spread load cleanly across `N` shards! Writers/invalidators update or delete all `N` copies (pipelined).
+3. **Write-Sharded Sub-Keys (for Write-Hot Keys):** For massive write bursts like live video likes (`150,000 INCR/sec` on `likes:stream:9`), partition writes across `N` sub-counters `likes:stream:9#0..#(N-1)` chosen randomly per increment. Readers sum all `N` keys via `MGET` (or a periodic `1 s` background aggregator writes the rolled-up sum to a display key).
+4. **Dynamic Heavy-Hitter Detection:** Paying `N×` write fan-out or duplicating L1 memory for *all* 10 million keys wastes resources when only `50` keys are hot. Lightweight streaming detectors—**Count-Min Sketch** or **Space-Saving Top-K** inside API clients/proxies, or Redis LFU's `--hotkeys` diagnostic—flag only keys crossing an RPS threshold (e.g., `> 1,000 req/s`) so replication or L1 promotion activates dynamically.
+
+## Practical Worked Examples
+
+Let's quantify the NIC bottleneck math and compare **Salted Key Splitting** against **L1 Near-Caching**, plus **Write-Sharded Counters**.
+
+<Calculation title="Single-Shard NIC Saturation vs. Salting and L1 Near-Cache" summary="12.8 Gbps meltdown -> 1.6 Gbps (8-way salt) -> 1.28 Mbps (L1)">
+Cluster baseline:
+- 20 Redis shards, each with a 10 Gbps NIC (~1,000 MB/s usable payload egress) and 120,000 GET/s CPU cap
+- Hot key payload size: 20,000 bytes (20 KB = 160,000 bits)
+- Hot key traffic: 80,000 QPS across 40 stateless API pods (2,000 QPS per pod)
+
+1. Unmitigated Single-Shard Routing:
+- All 80,000 QPS hit Shard #14 (below 120k CPU cap, so CPU alerts haven't even fired yet!).
+- Egress bandwidth = 80,000 * 20,000 B * 8 bits/B = 12,800,000,000 bits/s = 12.8 Gbps!
+- Result: 12.8 Gbps > 10 Gbps NIC -> Severe packet loss, TCP retransmits, p99 spike!
+
+2. Mitigation A: 8-Way Salted Key Splitting (N = 8):
+- Key stored at drop-777#0 .. drop-777#7 across ~8 distinct shards.
+- Per-shard QPS = 80,000 / 8 = 10,000 QPS
+- Per-shard egress = 12.8 Gbps / 8 = 1.6 Gbps (16% NIC utilization — safe!).
+- Trade-off: Updates now pipeline 8 SET/DEL operations instead of 1.
+
+3. Mitigation B: L1 In-Process Near-Cache (40 Pods, 5-second TTL):
+- Each pod misses L1 once every 5 seconds -> 1/5 = 0.2 QPS per pod.
+- Total Redis QPS across 40 pods = 40 * 0.2 = 8 QPS!
+- Total Redis bandwidth = 8 * 160,000 bits = 1.28 Mbps (a 10,000x network reduction!).
+- Trade-off: Up to 5s staleness per pod unless paired with Pub/Sub invalidation, plus 20 KB * 40 = 800 KB RAM cluster-wide per hot key.
+</Calculation>
+
+Now compute **Write-Sharded Sub-Counter Math** for a viral livestream reaction counter:
+
+<Calculation title="Write-Hot Counter Sharding Across 16 Sub-Keys" summary="150,000 INCR/s on 1 shard -> 9,375 INCR/s per shard">
+Workload: 150,000 concurrent viewers tapping "like" -> 150,000 INCR/sec on one stream ID.
+Single Redis primary core capacity for atomic INCR: ~100,000 ops/sec (saturated at 150k!).
+
+Split counter into N = 16 salted sub-keys (`likes:stream9#0` .. `likes:stream9#15`):
+- Write rate per shard = 150,000 / 16 = 9,375 INCR/sec (< 10% core CPU!).
+- Background aggregator polls `MGET` on 16 sub-keys every 500 ms (32 ops/sec total!) and writes rolled-up total to `likes:stream9:total` (or L1-cached display key).
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Watch how a dynamic hot-key pipeline detects and isolates a sudden celebrity spike automatically without manual pager intervention:
+
+1. **Baseline Normal Traffic:** Keys route via standard consistent hashing directly to L2 Redis (`hash(key)`). Every API pod maintains a lightweight probabilistic **sliding-window Heavy-Hitter Detector** sampling incoming cache requests (`O(1)` per lookup).
+2. **Threshold Crossing:** Within 3 seconds of a viral push notification, Pod #1..#40 each observe `product:drop-777` exceeding `200 req/s` locally (`> 8,000 QPS` fleet-wide).
+3. **Automatic L1 Promotion (Zero Coordination):** Each API pod automatically promotes `product:drop-777` into its bounded L1 in-memory cache (`maxEntries = 5,000`, short `TTL = 3 s` with `±20%` jitter, `Singleflight` coalesced). Instantly, Redis traffic drops from `80,000 QPS` to `~13 QPS`!
+4. **Optional L2 Salted Fan-Out (for Large Payloads or Strict TTLs):** If L1 cannot be used (e.g., strict `200 ms` freshness or huge payload count), a control plane marks `product:drop-777` in a tiny hot-key registry (`hot_keys = { "product:drop-777": 8 }`). Writers mirror updates across `#0..#7` via Redis pipelining while readers sample `random(0, 7)`.
+5. **Graceful Decay:** Twenty minutes later, traffic cools below the threshold. L1 entries expire naturally, salted replicas age out via TTL, and the system returns cleanly to standard `1×` consistent-hash keys.
+
+## Architecture Diagram
+
+The diagram below shows how **Dynamic Heavy-Hitter Detection**, **L1 Near-Caches**, and **N-Way Salted Sharding** protect an L2 Redis Cluster from single-shard NIC/CPU collapse.
+
+<ArchitectureDiagram
+  title="Hot Key Protection with Heavy-Hitter Detection, L1 Near-Cache, and Key Salting"
+  caption="Local heavy-hitter trackers inside API pods promote viral keys to bounded L1 memory while N-way salted key replication distributes residual L2 load across multiple consistent-hashed shards."
+>
+```mermaid
+flowchart LR
+  Clients["Skewed Client Traffic (80,000 QPS on Key X)"] --> LB["Load Balancer"]
+  LB --> Pod1["API Pod 1 (L1 Near-Cache + Top-K Detector)"]
+  LB --> Pod2["API Pod 2 (L1 Near-Cache + Top-K Detector)"]
+  Pod1 -->|"Cold / L1 Miss (0.2 QPS/pod)"| Router["Consistent-Hash Salted Router"]
+  Pod2 -->|"Cold / L1 Miss (0.2 QPS/pod)"| Router
+  Router -->|"Key X#0"| ShardA["Redis Shard A (Normal Load)"]
+  Router -->|"Key X#1"| ShardB["Redis Shard B (Normal Load)"]
+  Router -->|"Key X#2"| ShardC["Redis Shard C (Normal Load)"]
+  PubSub["Invalidation Pub/Sub"] -.->|"Flush Hot L1 Copy"| Pod1
+  PubSub -.->|"Flush Hot L1 Copy"| Pod2
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Top-K / Heavy-Hitter Detector:** Tracks per-key access velocity locally (or via proxy telemetry) in bounded memory (`O(1)` update cost, never allocating unbounded strings for cold tail keys).
+- **L1 Near-Cache:** Bounded TinyLFU/LRU in-process memory cache (`maxBytes` enforced!) holding only detected hot entries with short jittered TTLs (`2–5 s`).
+- **Consistent-Hash Salted Router:** Consults a small hot-key salt config (`saltFactor = N`) and rewrites `key` -> `key#rand(0..N-1)` on reads and fans out to `0..N-1` on writes.
+- **Redis Shards A/B/C:** Receive balanced traffic across distinct hash slots instead of pinning viral objects on a single host.
+
+### Communication Patterns, Scaling, and Failure Behavior
+
+- **Communication patterns:** L1 hits execute in nanoseconds inside application memory (`0` network RTT). Only residual L1 misses (`~13 QPS`) cross the network to L2 shards.
+- **Scaling behavior:** L1 caching scales **linearly with API pod count**—adding 40 more API pods during a surge adds zero proportional load on any hot key's origin shard when paired with `Singleflight` + L1!
+- **Failure behavior:** If a Redis shard holding `Key X#1` temporarily fails over, readers hitting `#1` fail-open or retry once onto `#2` (`random retry`), keeping user availability unaffected while the single shard recovers.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Hot Key Mitigation Strategies Compared"
+  caption="Every mitigation trades off write amplification, L1 memory footprint, staleness, and operational complexity."
+>
+
+| Mitigation Strategy | Read Scaling Limit | Write-Hot Support | Freshness / Consistency | Memory Overhead | Complexity |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Raw Consistent Hashing** | Capped by 1 shard (`10 Gbps` / `1 core`) | Capped by 1 shard | High (single source in L2) | `1×` | Lowest |
+| **Read Replicas per Shard** | `(R + 1)×` shard limit | No (writes still hit 1 primary) | Replication lag (`10–100 ms`) | `(R + 1)×` entire shard | Low–Medium |
+| **L1 In-Process Near-Cache** | Scales infinitely with API pods | Read-only (not for write counters) | Short `L1 TTL` (`2–10 s`) or Pub/Sub | Bounded per pod (only hot keys) | Medium |
+| **N-Way Salted Key Splitting** | `N×` shard limit | No (`N×` write amplification!) | Possible brief inconsistency across `N` copies | `N×` for hot keys only | Medium |
+| **Write-Sharded Sub-Keys** | Depends on `MGET` rollup | `N×` write capacity! | Eventual (`rollup` interval) | `N` small counters per hot key | Medium |
+| **Dynamic Top-K + L1/Salting** | Scales across pods + shards | Handles both via selective routing | Configurable per hot key class | Minimal (targets top 0.01% only) | High |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified Redis tooling:** Redis 4.0+ supports LFU eviction (`volatile-lfu` / `allkeys-lfu`) using a probabilistic Morris counter inside each object header, enabling `redis-cli --hotkeys` (which uses non-blocking `SCAN` + `OBJECT FREQ`) to pinpoint hot keys in production without freezing the server like `KEYS *`.
+- **Verified industry architectures:** **Netflix EVCache** replicates hot items across zones and caches locally; **Twitter/X** and **Weibo** documented separating celebrity read paths from normal timelines using multi-tier local caches plus replicated Redis read pools; **Cloudflare** and **Envoy/Twemproxy** proxy tiers track per-key request rates at the edge before forwarding to backend shards.
+- **Teaching simplification:** In our TypeScript example below, `HotKeyDetector` uses a decaying periodic counter map for clarity. At multi-million QPS proxy scale, engineers use fixed-memory probabilistic sketches (**Count-Min Sketch** or **HeavyKeeper**) so millions of one-hit cold keys never bloat the detector's own heap memory.
+
+## Code / Pseudocode Example
+
+Below is TypeScript implementing a **bounded sliding-window `HotKeyDetector`** paired with a **`HotKeyAwareCacheClient`** that automatically activates **L1 near-caching** (with `Singleflight` miss coalescing) and **N-way salted L2 key distribution** when a key crosses the hot threshold.
+
+```ts
+export class BoundedHotKeyDetector {
+  private readonly counts = new Map<string, number>();
+  private windowStartedAtMs = Date.now();
+
+  constructor(
+    private readonly windowMs = 5_000,
+    private readonly hotThresholdHits = 500,
+    private readonly maxTrackedKeys = 10_000,
+  ) {}
+
+  recordAccess(key: string, nowMs: number = Date.now()): boolean {
+    if (nowMs - this.windowStartedAtMs >= this.windowMs) {
+      this.counts.clear();
+      this.windowStartedAtMs = nowMs;
+    }
+
+    let current = this.counts.get(key) ?? 0;
+    if (current === 0 && this.counts.size >= this.maxTrackedKeys) {
+      // Sample-evict oldest Map entry in O(1) to keep detector memory strictly bounded
+      const oldestKey = this.counts.keys().next().value;
+      if (oldestKey !== undefined) this.counts.delete(oldestKey);
+    }
+
+    current += 1;
+    this.counts.set(key, current);
+    return current >= this.hotThresholdHits;
+  }
+
+  isHot(key: string): boolean {
+    return (this.counts.get(key) ?? 0) >= this.hotThresholdHits;
+  }
+}
+
+interface L1Entry<T> {
+  value: T;
+  expiresAtMs: number;
+}
+
+export class HotKeyAwareCacheClient<T> {
+  private readonly l1Cache = new Map<string, L1Entry<T>>();
+  private readonly inflight = new Map<string, Promise<T | null>>();
+
+  constructor(
+    private readonly detector: BoundedHotKeyDetector,
+    private readonly l2Cluster: {
+      get(key: string): Promise<T | null>;
+      set(key: string, value: T, ttlSec: number): Promise<void>;
+      setManyPipelined(entries: Array<{ key: string; value: T; ttlSec: number }>): Promise<void>;
+    },
+    private readonly maxL1Entries = 2_000,
+    private readonly l1TtlMs = 3_000,
+    private readonly saltFanout = 8,
+  ) {}
+
+  async get(key: string, nowMs: number = Date.now()): Promise<T | null> {
+    const isHot = this.detector.recordAccess(key, nowMs);
+
+    // 1. Check L1 near-cache first when present
+    const l1 = this.l1Cache.get(key);
+    if (l1 && l1.expiresAtMs > nowMs) {
+      // Refresh LRU position by re-inserting
+      this.l1Cache.delete(key);
+      this.l1Cache.set(key, l1);
+      return l1.value;
+    }
+    if (l1) this.l1Cache.delete(key);
+
+    // 2. Coalesce concurrent pod-local misses via singleflight
+    const existing = this.inflight.get(key);
+    if (existing) return existing;
+
+    const promise = (async (): Promise<T | null> => {
+      // If key is hot, read from a randomly salted L2 replica first (fallback to primary key)
+      let value: T | null = null;
+      if (isHot) {
+        const shardIdx = Math.floor(Math.random() * this.saltFanout);
+        value = await this.l2Cluster.get(`${key}#${shardIdx}`);
+      }
+      if (value === null) {
+        value = await this.l2Cluster.get(key);
+      }
+
+      if (value !== null && isHot) {
+        this.putL1(key, value, nowMs);
+      }
+      return value;
+    })().finally(() => {
+      this.inflight.delete(key);
+    });
+
+    this.inflight.set(key, promise);
+    return promise;
+  }
+
+  async set(key: string, value: T, ttlSec: number): Promise<void> {
+    if (this.detector.isHot(key)) {
+      const entries = [{ key, value, ttlSec }];
+      for (let i = 0; i < this.saltFanout; i++) {
+        entries.push({ key: `${key}#${i}`, value, ttlSec });
+      }
+      await this.l2Cluster.setManyPipelined(entries);
+      this.putL1(key, value, Date.now());
+      return;
+    }
+    await this.l2Cluster.set(key, value, ttlSec);
+  }
+
+  private putL1(key: string, value: T, nowMs: number): void {
+    if (this.l1Cache.size >= this.maxL1Entries && !this.l1Cache.has(key)) {
+      const oldest = this.l1Cache.keys().next().value;
+      if (oldest !== undefined) this.l1Cache.delete(oldest);
+    }
+    // Add ±20% jitter to L1 TTL so pods do not refresh in lockstep
+    const jitteredTtl = this.l1TtlMs * (0.8 + Math.random() * 0.4);
+    this.l1Cache.set(key, { value, expiresAtMs: nowMs + jitteredTtl });
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `BoundedHotKeyDetector.recordAccess(key)` increments a windowed frequency counter bounded at `10,000` keys and returns `true` once hits cross `hotThresholdHits`. `HotKeyAwareCacheClient.get(key)` serves hot keys directly from a bounded LRU `l1Cache` (`3 s` jittered TTL), falling back through pod-local coalescing to `N`-way salted L2 keys (`key#0..7`) and the base key.
+- **Design rationale:** Combining bounded L1 memory (`maxL1Entries = 2,000`), jittered short L1 TTL, local `inflight` coalescing, and automatic salted fan-out keeps both cold keys (`1×` storage, `0` L1 bloat) and hot keys (zero shard melting) optimal.
+- **Limitations:** When `set()` is called on *one* API pod, other pods' L1 caches still retain old values up to `l1TtlMs` (`~3.6 s` max) unless paired with Redis Pub/Sub invalidation. Also, a fixed-window reset every `5_000 ms` momentarily clears counts at window boundaries—production detectors use dual-sliding windows or exponential decay (like Redis LFU's Morris counter) to stay smooth across boundaries.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Adding More Consistent-Hashing Shards Does Not Solve a Single Hot Key">
+If Shard #3 crashes because <code>config:global</code> receives 150,000 QPS, splitting the cluster from 10 shards to 100 shards leaves <code>hash("config:global")</code> on <strong>1 shard</strong>. That 1 shard still gets 150,000 QPS while 99 shards remain underutilized.
+</Warning>
+
+- **Allocating unbounded L1 caches inside API pods:** Caching *every* key in Node/JVM heap quickly triggers garbage collection pauses and pod `OOMKilled` loops. Always cap L1 strictly by entry count or byte budget and store only hot keys.
+- **Assuming small QPS cannot break a Redis shard:** Even `40,000 QPS`—well under Redis's CPU ops ceiling—saturates a `10 Gbps` NIC if the cached payload is `35 KB` (`40,000 × 35 KB × 8 = 11.2 Gbps`). Always compute `QPS × payload_bytes × 8`!
+- **Running `KEYS *` or unthrottled diagnostics during a hot-key incident:** Running `KEYS *` during an active shard meltdown freezes Redis completely and guarantees total outage. Use passive metrics, proxy sampling, or `SCAN` with small `COUNT`.
+
+## Failure Scenarios
+
+1. **L1 Cache Stale Split-Brain Across Pods:** During a flash-sale inventory flip (`inStock: true -> false`), Pod 1 refreshes early (`false`), while Pod 2's 10-second L1 cache keeps returning `inStock: true`, sending frustrated buyers into checkout errors. **Mitigation:** Keep L1 TTL very short (`1–3 s`), broadcast explicit L1 evictions via Redis Pub/Sub on state flips, and validate final stock atomically in the DB at checkout.
+2. **Salted Key Partial Write Inconsistency:** Updating `8` salted copies (`key#0..#7`) via separate non-atomic calls fails midway after updating `#0..#3`, leaving users flickering between old and new data on successive page refreshes! **Mitigation:** Pipeline `SET`/`DEL` across replicas with short TTLs, or store a small version pointer (`key:ver`) so stale salted reads self-heal, or rely on L1 + single L2 key with read replicas.
+3. **Read-Replica Failover Cascade:** A viral key saturates both Primary and 2 Read Replicas on Shard #4; when one replica drops out, its `33%` traffic shifts onto the remaining replica and primary, collapsing all three within seconds (classic cascading overload). **Mitigation:** Enable L1 near-caching at the API tier first so L2 shards never ride near 80%+ utilization on hot keys.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Your 16-shard Redis Cluster handles 1.2M QPS smoothly on average. During a breaking-news alert, one 25 KB article JSON key hits 60,000 QPS, causing severe timeouts on Shard #9 while CPU on Shard #9 is only 45%. What is the most likely bottleneck?"
+  options={[
+    "Consistent hashing ran out of virtual nodes across 16 shards",
+    "Network egress bandwidth on Shard #9 reached 12 Gbps, saturating a 10 Gbps NIC",
+    "Redis LRU eviction ran O(N) scans on every read",
+    "TCP slow start blocked keep-alive connections across all 16 shards",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Network egress bandwidth reached 12 Gbps, saturating a 10 Gbps NIC.</strong></p>
+    <p>Compute the egress bitrate: <code>60,000 req/s × 25,000 bytes × 8 bits/byte = 12,000,000,000 bits/s = 12 Gbps</code>. Even though 60k simple <code>GET</code>s only use ~45% of a single Redis core's CPU, shipping 25 KB payloads 60,000 times per second exceeds a 10 Gbps NIC—dropping packets and spiking latency for every key residing on Shard #9.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="advanced"
+  prompt="A live sporting event generates 240,000 cheering-tap increments/second (`INCR`) on one match key, while a single Redis primary core maxes out at 100,000 INCR/sec. If you shard the write key across N salted sub-keys so each shard stays under 30% of its INCR capacity (<=30,000 INCR/sec), what minimum integer N do you need, and how do readers observe the total?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <ul>
+      <li><strong>Target per-shard limit:</strong> <code>30% × 100,000 = 30,000 INCR/sec</code>.</li>
+      <li><strong>Minimum sub-keys <code>N</code>:</strong> <code>240,000 / 30,000 = 8</code> sub-keys (<code>cheer:match1#0 .. #7</code>). In practice, choosing <code>N = 12</code> or <code>16</code> leaves margin for slight hash collisions across shards.</li>
+      <li><strong>How readers observe the total:</strong> Either a background worker runs <code>MGET</code> over the <code>N</code> sub-keys every ~500 ms and writes the summed display key (plus L1 cache!), or low-QPS readers sum the <code>N</code> sub-keys directly.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Compare L1 in-process near-caching against N-way salted L2 key replication: when would you choose L1 near-caching, and when would you choose salted L2 keys?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Choose L1 in-process near-caching</strong> for extremely high read QPS (`100k+ QPS`) where small `1–5 s` staleness (or Pub/Sub invalidation) is acceptable and the hot working set fits comfortably in a small capped slice of pod RAM (e.g., top 1,000 objects).</p>
+    <p><strong>Choose N-way salted L2 keys</strong> when individual API pods cannot spare RAM for large cached objects, pods restart/scale too frequently for warm L1, or you want tighter shared consistency across pods without L1 Pub/Sub fan-out.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You enable a naive L1 in-memory cache inside your 30 API pods that caches EVERY response read from Redis for 60 seconds without an entry cap or heavy-hitter filter. Within two hours, pods start getting OOMKilled. Diagnose why and fix the design."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Diagnosis:</strong> Real-world workloads have a massive long tail of cold keys alongside a few hot keys. Caching <em>every</em> read across 30 pods forces every pod to mirror a huge slice of the total working set in application heap RAM, causing memory exhaustion and GC thrashing.</p>
+    <p><strong>Fix:</strong> (1) Gate L1 promotion behind a bounded <strong>heavy-hitter detector</strong> so only the top ~0.01–1% hot keys enter L1; (2) enforce a strict capacity cap (<code>maxEntries</code> or <code>maxBytes</code>) using LRU/W-TinyLFU eviction inside L1; and (3) keep L1 TTLs short (`2–5 s`) with jitter.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- Zipfian traffic skew defeats uniform consistent hashing: one viral key can saturate a single shard's **CPU** or **NIC bandwidth** regardless of cluster shard count.
+- Always calculate **egress bitrate (`QPS × payload_bytes × 8`)** alongside ops/sec when sizing cache shards.
+- **L1 near-caching** scales hot reads proportionally with API pod count (`~10 QPS` total to L2) when bounded strictly by size, jittered short TTL, and heavy-hitter filtering.
+- Use **N-way salted keys** for read-hot keys needing shared L2 storage, and **write-sharded sub-counters** with periodic rollups for write-hot keys.
+</KeyTakeaways>

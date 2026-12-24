@@ -1,0 +1,528 @@
+---
+title: "Design Twitter / X"
+description: "Architect a global real-time microblogging platform: asymmetric follow graphs, hybrid push/pull timeline fan-out, 64-bit Snowflake IDs, partitioned real-time search, and streaming trend detection."
+module: "09-case-studies"
+order: 11
+difficulty: "advanced"
+readingTime: 28
+prerequisites: ["news-feed", "partitioning-and-sharding", "hot-keys", "pub-sub", "rate-limiting"]
+tags: ["case-study", "twitter", "timeline", "hybrid-fanout", "snowflake", "redis", "kafka", "search"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Design a global, real-time microblogging and public conversation platform comparable to **Twitter / X**. Users post short text updates (tweets/posts) optionally accompanied by images, short videos, links, and hashtags; follow other accounts asynchronously without mutual approval; read a personalized, reverse-chronological (or ranked) **Home Timeline** aggregating posts from followed accounts; search recent posts in near real time; and inspect **Trending Topics** across regions.
+
+The core engineering challenge is **extreme read-to-write asymmetry coupled with heavy-tailed social graph fan-out**. Most users follow a few hundred accounts and read their timeline far more often than they post, whereas a small fraction of celebrity, news, and institutional accounts carry tens of millions of followers. An architecture that handles normal accounts effortlessly will collapse the moment a breaking news event triggers a wave of posts from high-follower accounts alongside global read spikes.
+
+## 2. Clarifying Assumptions
+
+Before sketching components, establish explicit product and scale boundaries:
+
+- **Scale:** `300 million` Daily Active Users (DAU) out of `500 million` Monthly Active Users (MAU).
+- **Content shape:** Posts contain up to `280` characters of UTF-8 text (plus up to `4` images or `1` short video clip).
+- **Graph asymmetry:** Median user has `~200` followers and follows `~200` accounts; top `0.05%` celebrity accounts have `10,000` to `150,000,000` followers.
+- **Timeline semantics:** We design primarily for a fresh, reverse-chronological **Following Timeline** with sub-second delivery, while cleanly supporting an optional lightweight ranking pass over the top candidate window.
+- **Out of scope for deep design:** Ad auction bidding pipelines, full-length long-form Spaces audio streaming, and end-to-end encrypted direct messaging (covered in dedicated messaging case studies).
+
+## 3. Functional Requirements
+
+1. **Post Creation & Deletion:** Users can publish posts with text, mentions, hashtags, replies/reposts, and media attachments, and delete their own posts.
+2. **Follow / Unfollow Graph:** Users can asymmetrically follow or unfollow any public account (or request follow on protected accounts).
+3. **Home Timeline:** Users retrieve a paginated feed of recent posts authored or reposted by accounts they follow, delivered in near real time.
+4. **User Profile Timeline:** Retrieve all posts authored by a specific user in reverse chronological order.
+5. **Engagement Counters:** Users can like, repost, and bookmark posts, seeing fast approximate counts on feed cards and accurate state on their own interactions.
+6. **Real-Time Search & Trends:** Users can query keywords/hashtags across recent posts (with sub-minute indexing freshness) and view regional trending topics.
+
+## 4. Non-Functional Requirements
+
+- **High Availability (`99.99%` for timeline reads):** Timeline reads and post ingestion must survive single-host and single-availability-zone failures without global outages. Eventual consistency is acceptable for feed propagation and view/like counters, whereas user authentication and tweet deletion visibility must converge quickly.
+- **Low Read Latency (`p99` under `200 ms`):** Loading the top `50` tweets of a Home Timeline must complete in under `200 ms` at the 99th percentile.
+- **Fast Write-to-Feed Propagation (`p95` under `5 seconds`):** A newly published tweet must appear in followers' Home Timelines within a few seconds.
+- **High Durability:** Once `POST /v1/tweets` returns `201 Created`, the post record must never be silently lost across disk or node crashes.
+- **Burst Tolerance:** Major global breaking events (World Cup goals, elections, outages) generate `5x` to `10x` traffic spikes over baseline.
+
+## 5. Capacity Estimation
+
+Quantify traffic, fan-out amplification, storage, and memory before picking databases or cache topologies.
+
+<Calculation title="Traffic, Fan-Out Amplification, Storage, and RAM Sizing" summary="5.8k write QPS · 35k read QPS · 55 PB/yr media · ~2.5 TB timeline RAM">
+1. User & Post Traffic:
+   - DAU = 300,000,000 users
+   - Daily posts created = 500,000,000 posts/day (~1.67 posts/DAU/day)
+   - Average post write QPS = 500,000,000 / 86,400 s ≈ 5,787 writes/s (~5,800 QPS)
+   - Peak write QPS (3x diurnal multiplier) ≈ 17,400 writes/s (10x global event burst ≈ 58,000 writes/s)
+
+2. Timeline Read Traffic:
+   - Each DAU loads Home Timeline 10 times/day = 3,000,000,000 reads/day
+   - Average timeline read QPS = 3,000,000,000 / 86,400 s ≈ 34,722 reads/s (~35,000 QPS)
+   - Peak timeline read QPS (3x) ≈ 104,000 reads/s
+
+3. Fan-Out Write Amplification (Why Pure Push Breaks):
+   - If avg followers = 200: 5,800 writes/s * 200 = 1,160,000 fan-out operations/s
+   - Extreme celebrity (80,000,000 followers) posts 1 tweet:
+     Pure push requires 80,000,000 timeline list insertions for ONE tweet!
+     Even at 1,000,000 Redis ops/s cluster-wide, a single tweet consumes 80 seconds of full-cluster write capacity.
+   - Hybrid fan-out (cutoff = 10,000 followers; top 0.05% accounts excluded from push):
+     Avg pushed followers drops to ~120 -> 5,800 * 120 ≈ 696,000 async timeline inserts/s,
+     while celebrity tweets write 1 tweet record + 1 celebrity-cache entry!
+
+4. Persistent Storage (5-Year Horizon):
+   - Tweet row + metadata = 500 bytes/tweet
+   - Text DB growth = 500,000,000 * 500 B = 250 GB/day ≈ 91.25 TB/year (~456 TB over 5 years, ~1.37 PB at 3x replication)
+   - Media attachments: 20% of posts include image/short video averaging 1.5 MB compressed
+   - Media growth = 100,000,000 * 1.5 MB = 150 TB/day ≈ 54.75 PB/year (stored in Object Storage)
+
+5. In-Memory Timeline Cache (Redis):
+   - Store Home Timeline IDs for 200,000,000 active recent users (last 30 days)
+   - Per timeline: 400 tweet IDs * 16 bytes (8B tweet_id + 8B score/author metadata) = 6.4 KB raw
+   - Raw payload = 200,000,000 * 6.4 KB = 1.28 TB
+   - Including Redis ZSET / list overhead (~2x) ≈ 2.56 TB RAM across ~64 shards (40 GB live data per shard on 64 GB nodes)
+</Calculation>
+
+## 6. Core Entities
+
+- **User:** Account profile, handle, verification flags, follower count (crucial for push vs. pull routing), and privacy visibility.
+- **Tweet:** Immutable (or softly versioned) post authored at a point in time, identified by a **64-bit time-sortable Snowflake ID**, referencing text, reply parent, repost target, and media object keys.
+- **FollowEdge:** Directed relationship `(follower_id, followee_id)` with timestamp and mute/notification preferences.
+- **MediaAsset:** Image or video object stored in Object Storage, linked via CDN key and aspect/resolution variants.
+- **EngagementState:** User-post interaction flags (`liked`, `reposted`) plus sharded aggregate counters (`like_count`, `repost_count`, `reply_count`).
+
+## 7. Database Schema Design
+
+We partition storage by access pattern rather than forcing social graph, immutable posts, and timeline queues into a single database engine:
+
+1. **Tweet Store (Sharded MySQL / Vitess or Wide-Column Store partitioned by `tweet_id` / `author_id`):**
+   - `tweet_id` (`BIGINT` Snowflake, Primary Key)
+   - `author_id` (`BIGINT`, indexed with `tweet_id DESC` for profile timelines)
+   - `text_body` (`VARCHAR(1120)`)
+   - `reply_to_tweet_id` (`BIGINT`, nullable)
+   - `repost_of_tweet_id` (`BIGINT`, nullable)
+   - `media_keys_json` (`TEXT` / array of CDN object IDs)
+   - `is_deleted` (`BOOLEAN`, soft-delete tombstone)
+   - `created_at_ms` (`BIGINT`)
+2. **Social Graph Store (Dual-indexed Graph / Sharded RDBMS):**
+   - Forward adjacency table partitioned by `follower_id`: `(follower_id, followee_id, created_at)` — answers "who does Alice follow?"
+   - Reverse adjacency table partitioned by `followee_id`: `(followee_id, follower_id, created_at)` — answers "who follows Bob?" during fan-out!
+3. **Engagement Counter & User-Like Store:**
+   - `tweet_likes`: `(user_id, tweet_id, created_at)` partitioned by `user_id` or composite `(tweet_id, user_id)` for fast idempotent toggle checks.
+   - `tweet_counters_sharded`: `(tweet_id, shard_slot TINYINT 0..63, like_delta BIGINT, repost_delta BIGINT)` to eliminate single-row lock contention on viral posts.
+
+<Callout type="info" title="Why 64-Bit Snowflake IDs Matter for Pagination">
+Traditional random UUIDv4 keys break B-tree locality and cannot sort chronologically without a secondary timestamp column. A 64-bit Snowflake ID packs a <code>41-bit millisecond timestamp</code>, <code>10-bit datacenter + worker ID</code>, and <code>12-bit per-millisecond sequence</code>. Sorting by <code>tweet_id DESC</code> simultaneously sorts chronologically across shards with zero central lock coordination and supports clean cursor pagination via <code>max_id</code>.
+</Callout>
+
+## 8. API Design
+
+Expose REST/JSON endpoints behind an API Gateway enforcing OAuth 2.0 / JWT bearer authentication and per-user rate limits.
+
+### Publish Post (`POST /v1/tweets`)
+
+Request headers include `Idempotency-Key` so client retries on flaky mobile networks never create duplicate posts.
+
+```json
+{
+  "text": "Distributed systems trade latency, consistency, and failure blast radius.",
+  "mediaIds": ["med_01J9Z8Q7M2"],
+  "replyToTweetId": null
+}
+```
+
+Response (`201 Created`):
+
+```json
+{
+  "tweetId": "1849512839028371456",
+  "authorId": "90128374",
+  "createdAt": "2026-10-14T18:22:10.412Z",
+  "mediaUrls": ["https://cdn.example.net/media/med_01J9Z8Q7M2/1080w.webp"]
+}
+```
+
+### Fetch Home Timeline (`GET /v1/timelines/home?maxId=1849512839028371456&limit=50`)
+
+Cursor pagination (`maxId`, `sinceId`) replaces offset (`OFFSET 500`) so newly arriving tweets never shift page boundaries and cause duplicate cards.
+
+```json
+{
+  "tweets": [
+    {
+      "tweetId": "1849512801122334455",
+      "author": { "id": "44210", "handle": "systems_eng", "verified": true },
+      "text": "Always isolate fan-out writes from synchronous API handlers.",
+      "counters": { "likes": 1420, "reposts": 318, "replies": 42 },
+      "viewerState": { "liked": false, "reposted": false },
+      "createdAt": "2026-10-14T18:21:05.000Z"
+    }
+  ],
+  "nextCursor": "1849509112233445566"
+}
+```
+
+### Follow Account (`PUT /v1/users/{targetUserId}/follow`)
+
+Returns `200 OK` idempotently with updated relationship status (`{ "following": true }`).
+
+### Search Recent Tweets (`GET /v1/search/tweets?q=%23distributedsystems&cursor=c_8821&limit=25`)
+
+Returns matching hydrated tweet summaries sorted by recency or relevance score.
+
+## 9. Initial Naive Architecture
+
+Imagine launching an early prototype with minimal moving parts: a load balancer routing to stateless API servers backed by a single relational database storing users, follows, and tweets, with media stored on a shared network filesystem.
+
+<ArchitectureDiagram
+  title="Initial Naive Twitter / X Prototype Architecture"
+  caption="Every Home Timeline read runs a live SQL JOIN across follows and tweets; media and writes share one database tier."
+>
+```mermaid
+flowchart LR
+  Clients["Web and Mobile Clients"] -->|"HTTPS"| LB["Load Balancer"]
+  LB --> API["Stateless API Fleet"]
+  API -->|"SQL Read & Write"| SingleDB["Single Relational DB (Users, Follows, Tweets)"]
+  API -->|"Upload & Serve Bytes"| MediaDisk["Shared Media Storage Server"]
+```
+</ArchitectureDiagram>
+
+## 10. End-to-End Request Flow
+
+In the initial naive architecture:
+
+1. **Publishing a tweet:** Client sends `POST /v1/tweets` -> API server inserts a row into `tweets` in `SingleDB` and returns `201 Created`.
+2. **Reading Home Timeline:** Client calls `GET /v1/timelines/home` -> API server executes:
+   `SELECT t.* FROM tweets t JOIN follows f ON t.author_id = f.followee_id WHERE f.follower_id = :viewer ORDER BY t.created_at DESC LIMIT 50;`
+3. **Media delivery:** Client downloads attached images directly through the API/media server.
+
+## 11. Bottlenecks in the Initial Design
+
+Under `35,000` read QPS and `5,800` write QPS, four fatal bottlenecks break the naive design:
+
+1. **Expensive Read-Time `JOIN` Query (`O(F log N)` per timeline view):** If Alice follows `500` accounts, every timeline refresh scans `500` authors' recent tweet index ranges and sorts them on disk/RAM—at `104,000` peak QPS, relational CPU hits `100%` within seconds.
+2. **Single-Database Write & Storage Ceiling:** `250 GB/day` of tweet rows plus `150 TB/day` of media outgrows single-node SSD capacity and connection pools (`max_connections`) immediately.
+3. **Hot-Row Lock Contention on Viral Counters:** A viral tweet receiving `20,000` likes/second serializes on one B-tree row lock (`UPDATE tweets SET like_count = like_count + 1`).
+4. **Unbounded Synchronous Media Bandwidth:** Streaming `1.5 MB` images through origin servers instead of edge CDNs exhausts origin NICs and causes multi-second load stalls globally.
+
+## 12. Incremental Architectural Evolution
+
+We resolve each demonstrated bottleneck in staged architectural increments:
+
+### Stage 1 — Precomputed Home Timelines (Fan-Out on Write) + Object Storage & CDN
+
+Instead of running a `500`-way SQL `JOIN` on every read, move media bytes to **Object Storage + CDN**, shard the Tweet and Follow databases, and maintain a **precomputed Redis Timeline Cache** (`ZSET` keyed by `timeline:{userId}`) holding the latest `400–800` tweet IDs for each user. When Bob tweets, background workers fetch Bob's followers and `ZADD` the new `tweetId` into each follower's Redis timeline. Home Timeline reads drop from an expensive multi-shard SQL `JOIN` to **one Redis `ZREVRANGE` (`1 ms`) + batch `MGET` hydration**.
+
+### Stage 2 — Hybrid Push/Pull Fan-Out (Solving the Celebrity Thundering Herd)
+
+Pure Fan-Out on Write collapses when a celebrity with `80 million` followers posts—generating `80M` Redis writes per tweet, creating massive queue backlogs and stale timelines for minutes.
+
+**Solution:** Partition authors dynamically by follower threshold `K` (for example, `K = 10,000` followers, or active-read-weighted threshold):
+
+- **Regular authors (`followers < 10,000`):** Use **Fan-Out on Write (Push)** via Kafka workers into active followers' Redis timelines.
+- **Celebrity authors (`followers >= 10,000`):** Skip follower fan-out completely! Append the tweet only to the celebrity's own **User Tweet Cache** (`celeb_tweets:{authorId}`).
+- **Timeline Read Merge:** When Alice reads her Home Timeline, the Timeline Service fetches:
+  1. Alice's precomputed Redis timeline (`ZREVRANGE` of pushed tweets from regular followees), AND
+  2. Recent tweets from only the celebrity accounts Alice follows (typically `5–25` accounts, cached in Redis!), performing an in-memory **k-way merge sort** by Snowflake ID before hydrating tweet bodies!
+
+<ArchitectureDiagram
+  title="Stage 2 Evolution: Hybrid Push/Pull Fan-Out Engine"
+  caption="Normal authors push asynchronously via Kafka into follower Redis timelines; high-follower celebrity tweets stay in author-side caches and merge at read time."
+>
+```mermaid
+flowchart LR
+  Author["Author Publishes Tweet"] --> TweetSvc["Tweet Write Service"]
+  TweetSvc -->|"Persist Durably"| TweetDB["Sharded Tweet Store"]
+  TweetSvc -->|"Emit TweetCreated Event"| Kafka["Kafka Event Bus"]
+  Kafka --> Router{"Follower Count >= 10,000?"}
+  Router -->|"No (Normal Author)"| FanoutWorkers["Async Fan-Out Workers"]
+  FanoutWorkers -->|"Batch ZADD"| FollowerCache["Redis Home Timelines"]
+  Router -->|"Yes (Celebrity Author)"| CelebCache["Redis Celebrity Tweet Lists"]
+  Reader["Viewer Reads Home Timeline"] --> TimelineSvc["Timeline Read Service"]
+  TimelineSvc -->|"1. Read Precomputed IDs"| FollowerCache
+  TimelineSvc -->|"2. Pull Followed Celebrities"| CelebCache
+  TimelineSvc -->|"3. K-Way Merge + Hydrate"| TweetCache["Redis Tweet Hydration Cache"]
+```
+</ArchitectureDiagram>
+
+### Hybrid Fan-Out & Snowflake ID Implementation (TypeScript)
+
+```ts
+// 64-bit Snowflake ID generator (41-bit ts | 5-bit dc | 5-bit worker | 12-bit seq)
+export class SnowflakeGenerator {
+  private static readonly EPOCH = 1704067200000n; // 2024-01-01T00:00:00Z
+  private lastTs = -1n;
+  private sequence = 0n;
+
+  constructor(private readonly datacenterId: bigint, private readonly workerId: bigint) {
+    if (datacenterId > 31n || workerId > 31n) throw new Error("Node ID out of 5-bit range");
+  }
+
+  nextId(): string {
+    let now = BigInt(Date.now());
+    if (now === this.lastTs) {
+      this.sequence = (this.sequence + 1n) & 4095n;
+      if (this.sequence === 0n) {
+        while (now <= this.lastTs) now = BigInt(Date.now());
+      }
+    } else {
+      this.sequence = 0n;
+    }
+    this.lastTs = now;
+    const id =
+      ((now - SnowflakeGenerator.EPOCH) << 22n) |
+      (this.datacenterId << 17n) |
+      (this.workerId << 12n) |
+      this.sequence;
+    return id.toString();
+  }
+}
+
+export interface TimelineEntry {
+  tweetId: string;
+  authorId: string;
+}
+
+const CELEBRITY_THRESHOLD = 10_000;
+
+export class HybridTimelineEngine {
+  constructor(
+    private readonly graph: {
+      getFollowerCount(userId: string): Promise<number>;
+      getActiveFollowerIds(userId: string, cursor?: string): AsyncIterable<string[]>;
+      getFollowedCelebrityIds(viewerId: string): Promise<string[]>;
+    },
+    private readonly redis: {
+      zaddTrim(key: string, score: number, member: string, maxItems: number): Promise<void>;
+      zrevrangeByScore(key: string, maxScore: number, limit: number): Promise<string[]>;
+    },
+  ) {}
+
+  async onTweetCreated(tweetId: string, authorId: string): Promise<"PUSHED" | "CELEBRITY_PULL_ONLY"> {
+    const score = Number(BigInt(tweetId) >> 22n); // chronological timestamp bits
+    // Always index into author's own profile timeline cache
+    await this.redis.zaddTrim(`user_tweets:${authorId}`, score, tweetId, 800);
+
+    const followerCount = await this.graph.getFollowerCount(authorId);
+    if (followerCount >= CELEBRITY_THRESHOLD) {
+      // Skip N-million writes; reader pulls from user_tweets:{authorId}
+      return "CELEBRITY_PULL_ONLY";
+    }
+
+    for await (const followerBatch of this.graph.getActiveFollowerIds(authorId)) {
+      await Promise.all(
+        followerBatch.map((fid) => this.redis.zaddTrim(`home:${fid}`, score, tweetId, 800)),
+      );
+    }
+    return "PUSHED";
+  }
+
+  async getHomeTimelineIds(viewerId: string, maxTweetId: string | null, limit = 50): Promise<string[]> {
+    const maxScore = maxTweetId ? Number(BigInt(maxTweetId) >> 22n) - 1 : Number.MAX_SAFE_INTEGER;
+    const pushedPromise = this.redis.zrevrangeByScore(`home:${viewerId}`, maxScore, limit);
+    const celebIds = await this.graph.getFollowedCelebrityIds(viewerId);
+    const celebListsPromise = Promise.all(
+      celebIds.map((cid) => this.redis.zrevrangeByScore(`user_tweets:${cid}`, maxScore, limit)),
+    );
+
+    const [pushedIds, celebLists] = await Promise.all([pushedPromise, celebListsPromise]);
+    const merged = new Set<string>([...pushedIds, ...celebLists.flat()]);
+    return Array.from(merged)
+      .sort((a, b) => (BigInt(b) > BigInt(a) ? 1 : BigInt(b) < BigInt(a) ? -1 : 0))
+      .slice(0, limit);
+  }
+}
+```
+
+**Design rationale & limitations:** `BigInt` Snowflake IDs allow lexicographically exact numerical sorting across distributed nodes without central sequences, while `onTweetCreated` isolates celebrity authors from write amplification. In production, the `getHomeTimelineIds` merge also skips muted/blocked authors, deduplicates reposts, filters tombstoned deleted tweet IDs, and bounds `celebIds` fan-out via parallel pipelined Redis `MGET`/Lua calls so following `200` celebrities does not issue `200` sequential round trips.
+
+### Stage 3 — Partitioned Real-Time Search & Sliding-Window Trend Detection
+
+Add two specialized read pipelines fed asynchronously from the same Kafka `tweet.events` bus:
+
+- **Real-Time Search Indexers:** Partitioned inverted index shards (RAM-first recent window covering the last 7–14 days, backed by disk segments for historical search). Reads scatter-gather across search partitions and merge top-`k` results by Snowflake timestamp/relevance.
+- **Trending Topics Aggregator:** Stream processors (Flink / Kafka Streams) tokenize hashtags and n-grams using a **Count-Min Sketch** + sliding time windows (`5 min` vs `24 hr` baseline) to detect *velocity spikes* rather than raw volume alone—preventing evergreen words from camping on the Trends list!
+
+## 13. Caching Strategy
+
+Multi-tier caching eliminates database hits on hot paths:
+
+- **Home Timeline Cache (`Redis ZSET`):** Holds up to `800` `tweetId` pointers per active user (`~2.56 TB` total). Inactive users (no login for `30+` days) are evicted via LRU/TTL and reconstructed lazily from followee caches on return!
+- **Tweet Object & Author Profile Cache (`Redis / Memcached`):** Keyed by `tweet:{tweetId}` and `user:{userId}`. Populated via cache-aside on read; invalidated or updated asynchronously on soft delete.
+- **Hot Celebrity Key Mitigation:** A tweet from a user with `100M` followers triggers hundreds of thousands of reads/sec on `tweet:{id}` and `user_tweets:{celebId}`. Replicate hot tweet objects across **L1 local in-process LRU caches** on API/Timeline nodes (`5–10 second` TTL) and read-replicated Redis shards (`tweet:{id}:replica_{0..7}`) to avoid single-shard NIC saturation.
+- **Edge CDN (`CloudFront / Cloudflare`):** Caches immutable media files (`Cache-Control: public, max-age=31536000, immutable`) globally near viewers.
+
+## 14. Asynchronous Processing & Queues
+
+Kafka topics partition work cleanly by `author_id` or `tweet_id`:
+
+1. **`tweet.created` -> Fan-Out Consumer Group:** Resolves follower batches and writes to Redis Home Timelines.
+2. **`tweet.created` -> Search Indexing Group:** Tokenizes text, updates inverted index partitions within `1–5 seconds`.
+3. **`tweet.created` -> Trends Streaming Group:** Feeds windowed heavy-hitter detectors per country/region.
+4. **`tweet.deleted` -> Tombstone & Async Purge Group:** Immediately marks the tweet deleted in Tweet Cache (so hydration drops it within milliseconds), then asynchronously purges Redis timeline lists and search segments.
+5. **`engagement.events` -> Counter Aggregation Group:** Buffers likes/reposts for `1–5 seconds` in memory/Kafka before executing batch delta increments on sharded database counters.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Tweet Store:** Sharded by **`tweet_id` (consistent hashing)** rather than `author_id` alone so a prolific bot or news wire posting 10,000 tweets/hour never overheats one storage shard—though for **User Profile Timelines**, either maintain a secondary index sharded by `author_id` or shard tweets by `(author_id, tweet_id)` while caching hot profiles aggressively! Production systems commonly store the primary tweet table sharded by `tweet_id` (or `author_id` for locality) paired with an `author_timeline` index partitioned by `author_id`. Each shard runs `1` primary + `2` synchronous/semi-sync replicas across Availability Zones.
+- **Social Graph Store:** Dual-partitioned (`follower_id` shard for read-time "who do I follow?" lookups, `followee_id` shard for write-time fan-out lists). Notice that a celebrity's reverse adjacency list (`80M` followers) is *never* iterated during normal tweet publishing thanks to the hybrid threshold!
+- **Media Blobs:** Stored in multi-AZ erasure-coded Object Storage (e.g., S3 / GCS), referenced strictly by immutable content-addressed URLs.
+
+## 16. Consistency Model
+
+- **Tweet Creation & Deletion:** **Read-your-writes consistency** for the author (API checks primary or injects the newly created `tweetId` directly into the author's session/Redis cache synchronously); **eventual consistency** (`1–5 s`) for followers' timelines and search results. Deletion is enforced *immediately* on hydration by writing a fast tombstone (`deleted:true`) into the Tweet Object Cache so deleted tweets vanish even before async fan-out cleanup finishes!
+- **Engagement Counts:** **Eventual consistency** via bounded batch flushing (`2–5 s` lag); viewer's own like toggle uses synchronous write + user-scoped cache state so the heart icon stays lit on page reload.
+- **Follow Actions:** Strongly consistent write to graph primary so subsequent `follow`/`unfollow` status checks reflect the viewer's action immediately.
+
+## 17. Failure Handling and Recovery
+
+- **Redis Timeline Shard Crash:** Reconstruct missing timelines lazily on next user read (`Timeline Miss Fallback`): query the user's followed accounts from Social Graph DB, pull recent `user_tweets:{authorId}` from surviving cache or Tweet DB, merge top `400`, and repopulate Redis.
+- **Fan-Out Kafka Lag Spike:** During massive live events, temporarily degrade non-critical fan-out work: pause push fan-out to **dormant users** (those inactive in the last `7` days) and increase the celebrity cutoff dynamically from `10,000` down to `2,000` followers so normal timeline delivery stays under `5 seconds` for active readers!
+- **Media Pipeline Failure:** Allow text-only tweets to publish if optional video transcoding lags, or return clean status (`PROCESSING`) on video attachments until HLS segments complete.
+
+## 18. Security Considerations
+
+- **Authentication & Authorization:** Short-lived signed JWTs / OAuth tokens validated at the API Gateway; strict authorization checks ensuring **protected/private accounts** (`is_protected = true`) NEVER push tweets into unapproved timelines and NEVER appear in public search indexes!
+- **Abuse & Spam Defense:** Token-bucket rate limits per `user_id`, IP, and device fingerprint (`POST /v1/tweets`, `PUT /follow`); automated velocity checks flagging coordinated bot networks; pre-signed media upload URLs restricting MIME types and max byte length.
+- **Input Sanitization & SSRF Protection:** Escape tweet text safely on client rendering, validate URL card scrapers via an isolated outbound proxy blocking internal RFC 1918/metadata IP ranges (`169.254.169.254`).
+
+## 19. Observability
+
+- **Golden Signals & SLIs:**
+  - `timeline_read_latency_ms` (`p50`, `p95`, `p99` broken down by cache hit vs. fallback rebuild).
+  - `fanout_propagation_delay_ms` (time elapsed from `tweet.created` timestamp to last active follower Redis insert).
+  - `kafka_consumer_lag_messages` per topic/partition (`fanout`, `search`, `trends`).
+  - `redis_hit_ratio` and `celeb_pull_fanout_count` (`p99` number of celebrity lists merged per viewer).
+- **Distributed Tracing:** Propagate OpenTelemetry `traceparent` from API Gateway -> Tweet Service -> Kafka headers -> Fan-Out Worker so slow tail propagation is directly debuggable.
+- **Alerting:** Page on-call if `p99` Home Timeline read exceeds `250 ms` for `5 min`, fan-out lag exceeds `30 s`, or `5xx` rate breaches `0.1%`.
+
+## 20. Trade-Offs and Alternatives
+
+<TradeOffTable
+  title="Timeline Fan-Out & Storage Architectural Trade-Offs"
+  caption="Twitter / X balances write amplification, read latency, and memory cost through hybrid fan-out and decoupled indices."
+>
+
+| Design Choice | Option Selected | Alternative Rejected | Trade-Off & Justification |
+| :--- | :--- | :--- | :--- |
+| **Timeline Delivery** | Hybrid Push (`< 10k`) + Pull (`>= 10k` followers) | Pure Push or Pure Pull | Pure push chokes on 80M-follower celebrities; pure pull incurs expensive multi-way merges on every read. Hybrid caps both write and read tail latency. |
+| **Primary ID Scheme** | 64-bit Snowflake ID | Random UUIDv4 or DB `AUTO_INCREMENT` | UUIDv4 fragments B-trees and cannot sort chronologically; central `AUTO_INCREMENT` bottlenecks multi-shard writes. Snowflake embeds time ordering lock-free. |
+| **Timeline Cache Scope** | Active 30-day users only (`~2.56 TB`) | Cache all 500M MAU indefinitely | Saves 60%+ expensive DRAM while rebuilding rare returning users' timelines on demand in under 300 ms. |
+| **Counter Consistency** | Sharded async buffered counters | Single-row transactional `UPDATE` | Single-row locks serialize viral posts; sharded write buffers + periodic aggregation trade 2–5 s counter staleness for 100x write throughput. |
+| **Search Storage** | Partitioned RAM-first inverted index | `LIKE '%term%'` on SQL shards | SQL full-table scans destroy OLTP latency; dedicated inverted index partitions isolate search scatter-gather from core reads. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Production Twitter / X Architecture"
+  caption="Decouples synchronous low-latency tweet reads/writes from asynchronous hybrid fan-out, search indexing, trend detection, and sharded engagement aggregation."
+>
+```mermaid
+flowchart LR
+  Clients["Web and Mobile Clients"] -->|"HTTPS / API"| Edge["CDN & API Gateway (Auth + Rate Limit)"]
+  Edge -->|"Media GET"| ObjStore["Object Storage (Media Blobs)"]
+  Edge -->|"POST /tweets"| TweetSvc["Tweet Write Service"]
+  Edge -->|"GET /timelines/home"| TimelineSvc["Timeline Read & Hydration Service"]
+  Edge -->|"GET /search & /trends"| SearchSvc["Search & Trends Query Service"]
+
+  TweetSvc -->|"Write Row"| TweetDB["Sharded Tweet DB (Vitess/MySQL)"]
+  TweetSvc -->|"Publish Events"| Kafka["Kafka Event Bus"]
+
+  Kafka --> FanoutWorker["Hybrid Fan-Out Workers"]
+  FanoutWorker -->|"Check Follower Count"| GraphDB["Sharded Social Graph DB"]
+  FanoutWorker -->|"Push (< 10k Followers)"| RedisHome["Redis Home Timelines"]
+  FanoutWorker -->|"Write Author List"| RedisCeleb["Redis Celebrity / Profile Lists"]
+
+  Kafka --> SearchIndexer["Search Indexers"]
+  SearchIndexer --> SearchIdx["Partitioned Inverted Index"]
+  Kafka --> TrendFlink["Flink Sliding-Window Trends"]
+  TrendFlink --> TrendStore["Redis Trends Store"]
+  Kafka --> CounterAgg["Sharded Counter Aggregator"]
+  CounterAgg --> TweetDB
+
+  TimelineSvc -->|"Read Pushed IDs"| RedisHome
+  TimelineSvc -->|"Pull Followed Celebs"| RedisCeleb
+  TimelineSvc -->|"Hydrate Bodies"| RedisTweet["Redis Tweet Cache"]
+  RedisTweet -.->|"Cache Miss"| TweetDB
+```
+</ArchitectureDiagram>
+
+### Real-World Production Context vs. Teaching Architecture
+
+- **Verified industry patterns:** Twitter / X publicly documented **Snowflake** (64-bit time-ordered IDs), **hybrid push/pull fan-out** separating regular vs. high-follower accounts inside Redis timeline clusters, **Manhattan** (distributed key-value storage), and **Earlybird** (Lucene-based real-time inverted search index keeping hot recent segments in RAM).
+- **Teaching simplification:** Here we unify timeline merge and hydration in one `Timeline Read & Hydration Service` and omit multi-stage ML "For You" ranking models (candidate sourcing -> heavy neural ranker -> heuristic diversity filter) so core distributed storage, fan-out, and cache mechanics remain sharp and actionable.
+
+## 22. Requirement Verification
+
+- **Availability & Durability:** Stateless services across multiple AZs, replicated Tweet DB shards, and Kafka replication ensure zero lost committed tweets and continuous timeline reads.
+- **Read Latency (`p99 < 200 ms`):** Precomputed Redis timelines + pipelined celebrity cache reads + local/Redis hydration keep `p99` reads comfortably around `40–110 ms`.
+- **Propagation Latency (`p95 < 5 s`):** Hybrid cutoff eliminates 80M-fan-out stalls, allowing normal tweet pushes to finish in `1–3 seconds` while celebrity posts become pull-visible in milliseconds.
+- **Search & Trends Freshness:** Kafka streaming indexers update inverted indexes and Count-Min Sketch trend windows within seconds of publication.
+
+## 23. Interview Follow-Up Questions
+
+1. **How would you evolve this chronological feed into an ML-ranked "For You" timeline?**
+   - **Reasoning:** Keep the hybrid push/pull candidate generator as **Candidate Sourcing** (pulling ~`500–1,000` in-network recent posts plus `~500` out-of-network ANN/vector-embedding candidates), pass them to a **Feature Hydration & Lightweight Scorer** down to `~150`, run a **Heavy Ranking Model** predicting `P(like)`, `P(reply)`, `P(dwell)`, and apply **author diversity / negative feedback filters** before returning the top `50`.
+2. **What happens if a user follows 5,000 celebrity accounts?**
+   - **Reasoning:** Merging `5,000` Redis celebrity lists at read time degrades `p99`. Mitigate by (a) capping read-time pull fan-out to the top `50–100` recently active celebrities (tracked via a bitset or active-author timestamp index so silent celebrities aren't queried), and (b) caching pre-merged celebrity bundles or falling back to async push for extremely heavy celebrity-followers!
+3. **How do you implement "Delete Tweet" cleanly across all followers' cached timelines?**
+   - **Reasoning:** Never synchronously scan `500,000` Redis timeline lists on `DELETE /v1/tweets/{id}`! Instead, **synchronously mark the tweet tombstoned** in `RedisTweet` (`tweet:{id} -> DELETED`) and primary DB; when any Timeline Service hydrates IDs, it discards tombstoned IDs transparently before returning JSON. Asynchronous GC workers lazily remove the dead ID over time.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Why does Twitter / X adopt a hybrid push/pull fan-out model instead of pure fan-out on write (push) for every user?"
+  options={[
+    "Pure push cannot persist tweets durably in a database",
+    "Pure push causes massive write amplification and queue backlogs when accounts with tens of millions of followers tweet",
+    "Pure push forbids cursor-based pagination on timelines",
+    "Pure pull always delivers lower p99 read latency than hybrid fan-out",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Pure push causes massive write amplification and queue backlogs when accounts with tens of millions of followers tweet.</strong></p>
+    <p>When an account with 80 million followers publishes a single tweet under pure fan-out on write, workers must execute 80 million Redis timeline insertions—saturating queue consumers and delaying timeline updates for everyone else. Routing high-follower authors through fan-out on read (pull merge) eliminates that burst while preserving fast precomputed timelines for the remaining 99.95% of authors.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="advanced"
+  prompt="Suppose your active follower cache holds 200M timelines, each storing 600 tweet pointers (20 bytes effective memory per entry in Redis including structure overhead). If daily new tweets push 700,000 entries/sec across the cluster, calculate (a) total Redis RAM needed across shards and (b) how many 64 GB Redis primaries you need keeping 30% headroom for forks/fragmentation."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <ul>
+      <li><strong>Total RAM needed:</strong> <code>200,000,000 timelines × 600 entries × 20 bytes = 2,400,000,000,000 bytes ≈ 2.4 TB</code> (<code>~2,235 GiB</code>).</li>
+      <li><strong>Usable RAM per 64 GB primary (with 30% headroom):</strong> <code>64 GB × 0.70 = 44.8 GB</code> usable per shard.</li>
+      <li><strong>Primary shards required:</strong> <code>2,400 GB ÷ 44.8 GB ≈ 53.6</code> -> provision at least <strong>54–64 primary shards</strong> (plus 54–64 replicas for failover, totaling 108–128 Redis nodes).</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="During a major breaking sporting event, tweet creation spikes 8x and fan-out Kafka lag climbs to 90 seconds. Users complain their Home Timelines appear frozen. What dynamic load-shedding levers can your Fan-Out Workers trigger immediately without losing any tweets?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>First, all tweets remain durably persisted in Tweet DB and Kafka, so zero data is lost. To drain lag rapidly:</p>
+    <ul>
+      <li><strong>Skip dormant followers:</strong> Consult a compact last-active bitmap/timestamp cache and skip Redis push writes for followers inactive over the past 48–72 hours (they rebuild lazily if they open the app). This typically cuts fan-out work by 60–75%.</li>
+      <li><strong>Lower the celebrity push cutoff dynamically:</strong> Temporarily shift the hybrid cutoff from <code>10,000</code> followers down to <code>1,000</code> followers so medium-large accounts switch to read-time pull until lag normalizes.</li>
+    </ul>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Asymmetric social graphs require **hybrid fan-out**: push asynchronously to follower Redis timelines for normal authors, and merge high-follower celebrity tweets at read time.
+- **64-bit Snowflake IDs** embed chronological ordering directly into primary keys across sharded storage without central lock coordination.
+- Separate **OLTP tweet storage**, **dual-partitioned social graph adjacency**, **in-memory timeline caches**, **CDN media blobs**, and **async Kafka search/trend/counter pipelines**.
+- Enforce **immediate tweet deletion** via fast tombstone checks during hydration rather than synchronous fan-out scrubbing across millions of caches.
+</KeyTakeaways>

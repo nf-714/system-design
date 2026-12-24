@@ -1,0 +1,376 @@
+---
+title: "REST APIs"
+description: "Design resource-oriented HTTP APIs with clean verb semantics, idempotency keys, cursor pagination, optimistic concurrency, versioning, and HTTP caching."
+module: "02-networking"
+order: 4
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["http-and-https", "functional-and-non-functional-requirements", "stateful-vs-stateless-services"]
+tags: ["networking", "rest", "api-design", "pagination", "idempotency", "caching"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Model domain entities as uniform, stateless RESTful resources with proper HTTP method safety and idempotency guarantees.
+- Enforce safe retries using **`Idempotency-Key`** headers and prevent lost updates with **`ETag` / `If-Match`** optimistic concurrency.
+- Quantify why **keyset (cursor) pagination** vastly outperforms deep **offset pagination** in both database latency and consistency.
+- Choose cleanly among URI versioning, header versioning, sparse fieldsets, and RFC 9457 error contracts.
+
+## Introduction
+
+Having HTTP/2 and TLS encrypted pipes still leaves an essential architectural question: **how should clients and servers structure requests, errors, mutations, and pagination over HTTP?** Without disciplined API conventions, every team invents inconsistent URLs, misuses `GET` and `POST`, ignores caching headers, and exposes fragile endpoints that duplicate records under mobile network retries.
+
+**Representational State Transfer (REST)**—originally formulated by Roy Fielding—treats every entity in a system as an addressable **resource** manipulated through a uniform set of HTTP verbs, standard status codes, and stateless representations. In modern system design, pragmatic JSON-over-HTTP REST remains the universal baseline for public developer APIs, SaaS backends, and edge-to-client contracts.
+
+## The Problem Before the Solution
+
+Imagine inheriting an ad-hoc RPC-style HTTP API built organically over three years:
+
+- `GET /api/deleteInvoice?id=482` deletes invoices on an HTTP `GET`, so browser link prefetchers and corporate email security scanners accidentally wipe customer records just by inspecting URLs.
+- `POST /api/createOrder` returns `200 OK` even when validation fails (`{ "ok": false, "msg": "bad card" }`), so CDN logs, API gateways, and retry interceptors assume every failing request succeeded.
+- Mobile checkout retries `POST /api/createOrder` after a 3-second Wi-Fi drop—charging the user's card **twice** because the endpoint has no idempotency protection.
+- `GET /api/orders?page=4000&size=25` scans 100,000 rows per request, pinning database CPU at 95% whenever an analytics scraper pages deeply through historical orders.
+
+Clean REST principles eliminate every one of these failure modes systematically using built-in HTTP semantics.
+
+## First-Principles Explanation
+
+### 1. Resource Modeling and Method Semantics
+
+REST shifts thinking from **verbs** (`/getUserOrders`, `/cancelOrder`) to **nouns** (`/v1/orders`, `/v1/orders/{orderId}`) paired with standard HTTP methods carrying well-defined safety and idempotency contracts:
+
+- **Safe (`GET`, `HEAD`):** Must never mutate server state; safe to prefetch, cache at CDNs, and retry automatically.
+- **Idempotent (`GET`, `HEAD`, `PUT`, `DELETE`):** Calling the same request once or ten times produces the same final server resource state (note: `DELETE` returns `204` or `404` on repeat, yet the resource remains deleted).
+- **Non-Idempotent (`POST`, `PATCH`):** Submitting `POST /v1/orders` twice creates two separate orders unless the API explicitly implements an **`Idempotency-Key`** deduplication token. (`PATCH` can be idempotent if specifying absolute field sets like `status: "PAID"`, or non-idempotent for relative operations like `increment: 1`.)
+
+### 2. Status Codes as Machine-Readable Contracts
+
+Use accurate HTTP status families so proxies, SDKs, and circuit breakers behave predictably:
+
+- `200 OK` (read/update payload), `201 Created` (include `Location: /v1/orders/ord_91` header), `204 No Content` (successful delete).
+- `304 Not Modified` (conditional cache hit via `If-None-Match`).
+- `400 Bad Request` (malformed syntax), `401 Unauthorized` (missing/invalid credentials), `403 Forbidden` (authenticated but lacks permission), `404 Not Found`, `409 Conflict` (duplicate state or idempotency payload mismatch), `412 Precondition Failed` (`ETag` lost-update guard), `422 Unprocessable Content` (valid JSON failing domain rules), `429 Too Many Requests` (include `Retry-After`).
+- `500 Internal Server Error`, `502 Bad Gateway`, `503 Service Unavailable` (include `Retry-After` for transient overload).
+
+### 3. Offset vs. Keyset (Cursor) Pagination
+
+- **Offset (`?limit=20&offset=100000`):** Forces the database to count and discard `100,000` index entries before returning 20 rows, and causes **row drift** (duplicated or skipped items) when new rows insert mid-scroll.
+- **Cursor / Keyset (`?limit=20&cursor=eyJ0cyI6...`):** Encodes the last seen sort tuple `(created_at, id)` into an opaque base64 cursor so SQL seeks straight to the exact B-tree position via `WHERE (created_at, id) < ($1, $2) ORDER BY created_at DESC, id DESC LIMIT 20` in consistent `O(log N)` time.
+
+### 4. Versioning and Optimistic Concurrency
+
+- **Versioning:** Public APIs choose between **URI path prefixes** (`/v1/orders`—visible, trivial to route at load balancers and debug in curl) and **dated headers** (`Api-Version: 2026-05-01`—clean URLs, supports non-breaking additive evolution). Prefer additive, backward-compatible JSON evolution before bumping major versions.
+- **Optimistic Concurrency (`ETag` + `If-Match`):** When reading an order, the server emits `ETag: "v7"`. When updating it via `PATCH`, the client passes `If-Match: "v7"`. If another actor updated the order to `"v8"` in between, the server rejects the stale overwrite with `412 Precondition Failed`.
+
+<Callout type="tip" title="Standardize Errors with RFC 9457 Problem Details">
+Instead of inventing custom ad-hoc error payloads per microservice, return `application/problem+json` fields (`type`, `title`, `status`, `detail`, `instance`, plus `code` and `requestId`) so frontend clients, mobile SDKs, and partner webhooks parse failures uniformly.
+</Callout>
+
+## Practical Worked Examples
+
+Quantify the database savings of cursor pagination and the payload savings of avoiding N+1 REST chatter.
+
+<Calculation title="Offset Pagination vs. Keyset Cursor Pagination at 50M Rows" summary="100,020 rows scanned vs. 20 rows · 50M skipped rows/sec eliminated">
+Table: orders (50,000,000 rows, ~1 KB average row size).
+Workload: Clients paging to page 5,000 (LIMIT 20, OFFSET 100,000) at 500 QPS.
+
+1. Offset Pagination (OFFSET 100,000 LIMIT 20):
+   - Database must walk 100,020 index/heap entries per query.
+   - At 500 QPS: 500 × 100,000 = 50,000,000 discarded rows scanned every second!
+   - Even if index pages reside in RAM, deep pages take 30–120 ms and lock CPU/IOPS.
+   - Worse: 5 new writes/sec shift item positions between page 1 and page 2.
+
+2. Keyset Cursor Pagination (WHERE (created_at, id) < ($ts, $id) LIMIT 20):
+   - B-tree seek depth ≈ log2(50,000,000) ÷ ~500 keys/page ≈ 3–4 page lookups!
+   - Rows scanned per request = strictly 20 rows (~20 KB).
+   - At 500 QPS: 500 × 20 = 10,000 rows/second total — a 5,000x reduction in scanned rows!
+   - Page latency remains flat (~1–2 ms) at page 1 or page 2,000,000.
+</Calculation>
+
+Next, see how coarse-grained endpoints or sparse projection fix REST payload bloat and chatty waterfalls:
+
+<Calculation title="Chatty Fine-Grained REST vs. Compound Sparse Endpoint" summary="21 requests & 120 KB down to 1 request & 6.6 KB (94.5% saved)">
+Mobile screen: Product catalog showing 20 items (id, title, price, thumbnail) + seller (name, rating).
+
+1. Naive REST (Full entities + N+1 client fetches):
+   - GET /v1/products?limit=20 -> 20 full records × 4 KB = 80 KB (1 request)
+   - 20 × GET /v1/sellers/{sellerId} -> 20 × 2 KB = 40 KB (20 requests, waterfall RTT!)
+   Total = 21 HTTP requests, 120 KB payload.
+
+2. REST with Sparse Fields + Explicit Compound Include:
+   - GET /v1/products?limit=20&fields=id,title,price,thumbnail&include=seller_summary
+   - 20 items × (250 B product summary + 80 B seller summary) = 6.6 KB
+   Total = 1 HTTP request, 6.6 KB payload (94.5% smaller, zero N+1 round trips!).
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Trace a complete, resilient e-commerce checkout sequence using REST best practices:
+
+1. **Fetch Cart State:** Client calls `GET /v1/carts/crt_88`, receiving `200 OK` with `ETag: "v4"` and `Cache-Control: private, no-cache`.
+2. **Idempotent Order Submission:** Client generates a client-side UUID `Idempotency-Key: 9b1deb4d-...` once when the user taps "Pay", and sends `POST /v1/orders` with cart details.
+3. **Gateway Timeout & Safe Retry:** The response drops over mobile cellular before reaching the phone. Because the client holds the *same* `Idempotency-Key`, it safely retries `POST /v1/orders`.
+4. **Server Deduplication:** The backend finds `9b1deb4d-...` already committed in its idempotency store (same key + matching payload hash) and immediately replays the original `201 Created` order JSON without charging the card twice.
+5. **Safe Conditional Update:** Later, an admin updates shipping address via `PATCH /v1/orders/ord_91` sending `If-Match: "v1"`. If concurrent cancellation already incremented the order to `"v2"`, the server rejects with `412 Precondition Failed` rather than silently overwriting the canceled order.
+6. **Cursor Listing:** The customer's order history loads via `GET /v1/orders?limit=20` returning `nextCursor`, allowing forward scrolling cleanly without row drift.
+
+## Architecture Diagram
+
+The diagram below depicts how a production REST edge and application tier coordinate caching, rate limiting, idempotency deduplication, and keyset read routing.
+
+<ArchitectureDiagram
+  title="Production REST API Edge, Idempotency, and Data Routing Flow"
+  caption="Read requests leverage HTTP cache validators and read replicas with cursor seeks; mutating POST requests pass through an atomic idempotency store before touching primary storage."
+>
+```mermaid
+flowchart LR
+  Client["Web and Mobile Clients"] -->|"HTTPS GET/POST + Idempotency-Key"| GW["API Gateway (Auth, Rate Limit, 429)"]
+  GW -->|"Cacheable GET (ETag / Cache-Control)"| Cache["Edge / Redis Cache"]
+  GW -->|"GET /v1/orders?cursor=..."| ReadSvc["REST Order Service"]
+  ReadSvc -->|"O(log N) Keyset Seek"| Replica["Read Replica DB"]
+  GW -->|"POST /v1/orders + Idempotency-Key"| WriteSvc["REST Checkout Handler"]
+  WriteSvc -->|"1. Check / Lock Key"| Idem["Idempotency Store (Redis / DB Unique)"]
+  WriteSvc -->|"2. Atomic Insert + Outbox"| Primary["Primary DB"]
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **API Gateway:** Enforces authentication, rate limiting (`429` + `X-RateLimit-*` / `Retry-After`), schema validation, and request correlation IDs (`X-Request-Id`).
+- **Idempotency Store:** Maps `(tenant_id, idempotency_key) -> (request_hash, status_code, response_body)` with a `24–72 hour` retention TTL, returning `409 Conflict` or `422` if a client reuses a key with a *different* request body.
+- **Read Replica & Primary DB:** Cursor-paginated `GET` listings hit read replicas via composite indexes `(user_id, created_at DESC, id DESC)`, while writes and `If-Match` conditional updates lock rows atomically on the Primary.
+
+### Scaling and Failure Behavior
+
+- Stateless REST controllers scale horizontally behind load balancers because session, pagination cursors, and idempotency state live externally in tokens, signed cursors, Redis, and the database.
+- If the **Idempotency Store** lags or splits from the Primary DB, writing the idempotency row inside the **exact same database transaction** as the order creation prevents race conditions where a payment succeeds right before an external Redis write crashes.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="REST Design Pattern Trade-Offs"
+  caption="REST thrives on standardization and HTTP caching; choose pagination, versioning, and payload granularity based on client diversity and DB scale."
+>
+
+| Design Axis | Option A | Option B | Trade-Off & Recommendation |
+| :--- | :--- | :--- | :--- |
+| **Pagination** | **Offset (`?page=50`)** | **Keyset Cursor (`?cursor=...`)** | Offset enables random page jumps (`Page 12`) at severe `O(N)` scan cost and row drift; Cursor stays `O(log N)` flat and consistent—use Cursor for all feeds/APIs. |
+| **API Versioning** | **URI Prefix (`/v1/orders`)** | **Header (`Accept` / `Api-Version`)** | URI versioning is dead-simple to route, log, and test in browsers; Header versioning keeps canonical resource URIs pure at higher proxy/client complexity. |
+| **Endpoint Granularity** | **Strict Resource-per-Entity** | **Compound / Sparse (`fields`, `include`)** | Strict endpoints stay hyper-clean and cacheable independently, yet create mobile N+1 round trips; add bounded `fields=` or `include=` for mobile lists. |
+| **REST vs. GraphQL/gRPC** | **JSON REST** | **GraphQL or Protobuf gRPC** | REST wins for public third-party APIs, CDN HTTP caching, and browser simplicity; gRPC wins for internal binary RPCs, GraphQL for complex client-driven graphs. |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified industry standards:** **Stripe's REST API** is the gold standard for production REST engineering—implementing `Idempotency-Key` headers (rejecting mismatched parameters on key reuse), opaque `starting_after` keyset pagination, explicit `expand[]` sub-resource embedding to avoid N+1 requests, and account-pinned dated `Stripe-Version` headers.
+- **Verified caching discipline:** **GitHub's REST API** pairs `Link` pagination headers (`rel="next"`) with `ETag` conditional requests—returning `304 Not Modified` responses that explicitly **do not count** against the caller's hourly rate-limit quota!
+- **Teaching simplification note:** Introductory tutorials often show REST controllers mapping 1:1 to database CRUD tables; in production, clean REST models **domain resources** (for example, `POST /v1/orders/{id}/cancellations` or `PUT /v1/orders/{id}/status`) rather than exposing internal SQL schemas directly.
+
+## Code / Pseudocode Example
+
+Below is a TypeScript REST handler demonstrating **opaque keyset cursor pagination** (`GET /v1/orders`) and **atomic idempotent order creation** (`POST /v1/orders`) with payload-hash verification.
+
+```ts
+import { createHash } from "node:crypto";
+
+interface Order {
+  id: string;
+  userId: string;
+  totalCents: number;
+  createdAt: string; // ISO-8601 UTC timestamp
+}
+
+interface IdempotencyRecord {
+  requestHash: string;
+  status: number;
+  body: string;
+}
+
+export class RestOrderController {
+  private readonly idempotencyStore = new Map<string, IdempotencyRecord>();
+
+  constructor(
+    private readonly db: {
+      listOrdersAfter(
+        userId: string,
+        cursor: { createdAt: string; id: string } | null,
+        limitPlusOne: number,
+      ): Promise<Order[]>;
+      insertOrder(order: Order): Promise<void>;
+    },
+  ) {}
+
+  // GET /v1/orders?userId=u1&limit=20&cursor=base64...
+  async listOrders(userId: string, rawLimit?: number, rawCursor?: string) {
+    const limit = Math.min(Math.max(rawLimit ?? 20, 1), 100); // Hard cap prevents OOM
+    let decodedCursor: { createdAt: string; id: string } | null = null;
+
+    if (rawCursor) {
+      try {
+        const parsed = JSON.parse(Buffer.from(rawCursor, "base64url").toString("utf8"));
+        if (typeof parsed.createdAt === "string" && typeof parsed.id === "string") {
+          decodedCursor = { createdAt: parsed.createdAt, id: parsed.id };
+        } else {
+          return { status: 400, body: { error: "Invalid cursor shape" } };
+        }
+      } catch {
+        return { status: 400, body: { error: "Malformed cursor encoding" } };
+      }
+    }
+
+    // Fetch limit + 1 rows to know definitively if a next page exists
+    const rows = await this.db.listOrdersAfter(userId, decodedCursor, limit + 1);
+    const hasMore = rows.length > limit;
+    const items = hasMore ? rows.slice(0, limit) : rows;
+
+    const last = items[items.length - 1];
+    const nextCursor =
+      hasMore && last
+        ? Buffer.from(JSON.stringify({ createdAt: last.createdAt, id: last.id })).toString(
+            "base64url",
+          )
+        : null;
+
+    return {
+      status: 200,
+      headers: { "cache-control": "private, max-age=10" },
+      body: { items, nextCursor, hasMore },
+    };
+  }
+
+  // POST /v1/orders with Idempotency-Key header
+  async createOrder(
+    userId: string,
+    idempotencyKey: string | undefined,
+    payload: { totalCents: number },
+  ) {
+    if (!idempotencyKey) {
+      return { status: 400, body: { error: "Idempotency-Key header is required" } };
+    }
+
+    const storeKey = `${userId}:${idempotencyKey}`;
+    const requestHash = createHash("sha256")
+      .update(JSON.stringify(payload))
+      .digest("hex");
+
+    const existing = this.idempotencyStore.get(storeKey);
+    if (existing) {
+      if (existing.requestHash !== requestHash) {
+        return {
+          status: 422,
+          body: { error: "Idempotency-Key reused with different request payload" },
+        };
+      }
+      return {
+        status: existing.status,
+        headers: { "idempotency-replayed": "true" },
+        body: JSON.parse(existing.body),
+      };
+    }
+
+    const order: Order = {
+      id: `ord_${Date.now()}`,
+      userId,
+      totalCents: payload.totalCents,
+      createdAt: new Date().toISOString(),
+    };
+    await this.db.insertOrder(order);
+
+    const responseBody = JSON.stringify(order);
+    this.idempotencyStore.set(storeKey, { requestHash, status: 201, body: responseBody });
+    return { status: 201, headers: { location: `/v1/orders/${order.id}` }, body: order };
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `listOrders` validates bounded `limit` (`1–100`) and base64url cursors, fetches `limit + 1` rows to calculate `hasMore` accurately without issuing a separate slow `SELECT COUNT(*)` query, and emits `nextCursor`. `createOrder` hashes the request payload against `userId:idempotencyKey` and replays identical `201` responses safely.
+- **Why structured this way:** Including `id` alongside `createdAt` in the cursor breaks timestamp ties deterministically so records inserted within the same millisecond are never skipped; clamping `limit` protects database memory from `?limit=1000000`.
+- **Limitations:** Using an in-memory `Map` for `idempotencyStore` only works on a single server instance without concurrency races; production systems enforce a unique DB constraint or atomic Redis `SET NX` lock + DB transaction (`in-flight` state returning `409 Conflict` if two identical requests race concurrently), and HMAC-sign cursors if fields are sensitive.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Returning 200 OK for Errors Inside JSON Envelopes">
+Wrapping failures inside `HTTP 200 OK` with `{ "success": false, "errorCode": "DB_DOWN" }` breaks load balancer health metrics, CDN error bypasses, browser `fetch` ergonomics, and automated observability (`5xx` rate alarms stay at `0%` during an outage!). Always map failures to real `4xx` / `5xx` HTTP status codes.
+</Warning>
+
+- **Issuing `SELECT COUNT(*)` on every paginated list endpoint:** Computing exact total counts across 50M rows forces full index scans on every page load. Prefer `limit + 1` (`hasMore: boolean`) unless product requirements strictly demand an approximate count.
+- **Mutating state inside `GET` endpoints:** Never design `GET /unsubscribe?token=...` or `GET /orders/123/approve`. Email preview bots, link expanders, and browser prefetchers follow `GET` links automatically without user clicks.
+- **Exposing raw database `SERIAL` integer IDs externally:** Sequential IDs (`/users/1`, `/users/2`) invite scraping, leak business growth velocity (`order #10042` today vs `#10512` tomorrow), and simplify BOLA/IDOR enumeration probes. Prefer UUIDv7 or prefixed random IDs (`ord_01J...`).
+
+## Failure Scenarios
+
+1. **Duplicate Payment Retry Storm:** A mobile network drops `201` responses right after DB commit; clients automatically retry 3 times without `Idempotency-Key`, creating 4 duplicate orders/charges. **Mitigation:** Mandatory client-generated UUID `Idempotency-Key` stored transactionally alongside the business write.
+2. **Unbounded Query / Scraping Collapse:** A script passes `?limit=9999999` or pages `OFFSET 5000000` across a 100M-row table, saturating DB IOPS and stalling unrelated checkout writes. **Mitigation:** Strict server-side `MAX_LIMIT = 100`, cursor-only pagination, and per-tenant rate limits (`429`).
+3. **Lost Concurrent Update:** Admin A and Admin B open the same support ticket simultaneously; Admin A sets status `ESCALATED`, and 2 seconds later Admin B saves an unrelated note overwriting status back to `OPEN`. **Mitigation:** Require `ETag` + `If-Match` headers on `PUT`/`PATCH` and return `412 Precondition Failed` on version mismatch.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="Which combination of HTTP method and header guarantees that a client can safely retry creating a payment order after an unknown gateway timeout without creating duplicate orders?"
+  options={[
+    "GET /v1/orders with Cache-Control: no-store",
+    "POST /v1/orders with a client-generated Idempotency-Key header stored atomically server-side",
+    "POST /v1/orders with If-None-Match: *",
+    "PATCH /v1/orders with Keep-Alive: true",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — POST /v1/orders with a client-generated Idempotency-Key header stored atomically server-side.</strong></p>
+    <p><code>POST</code> is inherently non-idempotent because the server allocates a new resource ID. Attaching a unique <code>Idempotency-Key</code> generated once per user checkout attempt allows the server to recognize retries after timeouts and replay the original committed response rather than executing a second order/charge.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why does cursor pagination require a unique tie-breaker column (such as (created_at, id)) instead of sorting and paginating by created_at alone?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>At production write rates, multiple records frequently share the exact same <code>created_at</code> timestamp (even at millisecond or microsecond granularity). If the cursor only filters <code>WHERE created_at &lt; $lastTs</code>, rows sharing <code>$lastTs</code> at a page boundary are silently skipped! Adding a unique tie-breaker (<code>WHERE (created_at, id) &lt; ($lastTs, $lastId)</code>) creates a strict total ordering with zero gaps or duplicates.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Two automated billing workers read an invoice at version 12 simultaneously. Worker A updates it to version 13 (status = PAID). One second later, Worker B attempts to mark the invoice EXPIRED using its stale state. How do HTTP headers detect and prevent this lost update cleanly?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Solution: Optimistic concurrency via <code>ETag</code> and <code>If-Match</code>.</strong> When both workers fetched the invoice, the server included <code>ETag: "12"</code>. Worker A sends <code>PATCH /v1/invoices/inv_42</code> with <code>If-Match: "12"</code>; the DB increments version conditionally (<code>WHERE id = 'inv_42' AND version = 12</code>) and returns <code>200 OK</code> with <code>ETag: "13"</code>.</p>
+    <p>When Worker B sends <code>If-Match: "12"</code> a second later, the precondition fails (current version is <code>13</code>), so the API returns <code>412 Precondition Failed</code>—forcing Worker B to re-read the updated <code>PAID</code> invoice instead of overwriting it blindly.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Your feed API serves 20-item pages over a 20M-row table (1 KB/row) at 300 QPS, where average requests land around page 2,000 (OFFSET 40,000). Estimate how many rows/sec the database scans under offset pagination versus cursor pagination, and explain what happens to total scan work."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Offset pagination:</strong> Each query skips 40,000 rows and returns 20 = <code>40,020 rows/query</code>. At <code>300 QPS</code>, the DB scans <code>300 × 40,020 = 12,006,000 rows/second</code>.</p>
+    <p><strong>Cursor pagination:</strong> Each query seeks straight via the B-tree index and reads <code>21 rows</code> (<code>limit + 1</code>). At <code>300 QPS</code>, the DB reads only <code>300 × 21 = 6,300 rows/second</code>—reducing scanned row volume by <strong>1,905x</strong> (99.95% reduction) regardless of page depth.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="REST API Architecture Summary">
+- Model uniform nouns with strict HTTP method semantics: keep `GET`/`HEAD` read-only and enforce `Idempotency-Key` deduplication on non-idempotent `POST` mutations.
+- Use real HTTP status codes (`409`, `412`, `422`, `429`, `503`) and `application/problem+json` error bodies rather than hiding failures inside `200 OK`.
+- Always choose deterministic `(timestamp, id)` keyset cursor pagination over `OFFSET` on large or actively updated datasets to preserve `O(log N)` read performance.
+- Combine `ETag` + `If-Match` for optimistic concurrency control and `ETag` + `Cache-Control` for effortless proxy/client bandwidth savings.
+</KeyTakeaways>

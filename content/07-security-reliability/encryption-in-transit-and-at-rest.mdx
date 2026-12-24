@@ -1,0 +1,368 @@
+---
+title: "Encryption in Transit and at Rest"
+description: "Protect data across networks and disks using TLS 1.3, mTLS service meshes, AEAD ciphers, and envelope encryption with KMS data key caching and nonce-collision safeguards."
+module: "07-security-reliability"
+order: 3
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["http-and-https", "reverse-proxies", "object-storage", "authentication-and-authorization"]
+tags: ["encryption", "tls", "mtls", "kms", "envelope-encryption", "cryptography", "security"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain how **TLS 1.3** (`1-RTT`, ECDHE forward secrecy, AEAD ciphers, and `0-RTT` replay boundaries) secures external traffic, and when **mTLS** is required internally.
+- Compare **TLS termination**, **TLS re-encryption**, and **TLS passthrough** at load balancers and proxies.
+- Architect **envelope encryption** separating Hardware Security Module (**HSM/KMS**) Master Keys (**KEKs**) from local Data Encryption Keys (**DEKs**).
+- Size **KMS Data Key Caching** (`MaxAge` and `MaxMessagesEncrypted`) to slash KMS QPS, tail latency, and billing by 99.9%+ without triggering **AES-GCM nonce collisions**.
+
+## Introduction
+
+Confidentiality and integrity fail in two different places in distributed systems: while packets cross untrusted networks (**data in transit**), and while records sit on SSDs, backups, S3 buckets, or database replicas (**data at rest**).
+
+Many teams check a box labeled "HTTPS enabled + EBS disk encryption turned on" and assume cryptography is solved. Yet inside production architectures, subtle flaws regularly undo those protections: unencrypted east-west pod traffic inside shared cloud VPCs allows lateral sniffing; enabling TLS `0-RTT` lets attackers replay payment calls; calling cloud KMS synchronously on every database write bankrupts the team and hits regional rate limits; and reusing a random 96-bit AES-GCM nonce too many times leaks the secret encryption key mathematically.
+
+## The Problem Before the Solution
+
+Imagine a global payments and messaging platform storing sensitive PII (`taxId`, `ssn`, bank routing numbers) and serving `40,000` encrypted writes/second:
+
+1. **Trusted internal network fallacy:** TLS terminates at the external edge load balancer, leaving internal HTTP/gRPC traffic flowing in plaintext across multi-tenant Kubernetes nodes. Any compromised observability container or misconfigured SSRF proxy can sniff internal traffic or spoof caller identities.
+2. **Disk encryption illusion:** Enabling AWS EBS or PostgreSQL storage volume encryption protects against someone stealing a physical SSD from a data center rack. It offers **zero protection** if an attacker exploits SQL injection, reads an S3 snapshot dump, or queries a leaked analytics warehouse export—because the OS decrypts the volume transparently for *every* query!
+3. **Naive KMS bottleneck:** To add application-level encryption, engineers invoke `KMS.encrypt()` or `KMS.generateDataKey()` directly on every incoming `POST /messages` write (`40,000 req/s`). Immediately, KMS throttles requests above its regional RPS quota (`ThrottlingException`), tail latency jumps by `+15–35 ms`, and monthly KMS API charges hit hundreds of thousands of dollars.
+
+## First-Principles Explanation
+
+### 1. Encryption in Transit: TLS 1.3 and mTLS
+
+**TLS 1.3 (RFC 8446)** stripped out decades of legacy cryptographic footguns (static RSA key exchange lacking forward secrecy, CBC padding oracles, SHA-1, RC4):
+
+- **1-RTT Handshake:** Client and server negotiate ephemeral **ECDHE** keys and verify certificates in a single network round trip (`~1 RTT`), half the latency of TLS 1.2 (`2 RTT`).
+- **Forward Secrecy:** Because ephemeral Diffie-Hellman keys are discarded after the session ends, stealing the server's long-term TLS private key years later **cannot decrypt** previously recorded packet captures!
+- **AEAD Ciphers Only:** Every TLS 1.3 cipher suite uses **Authenticated Encryption with Associated Data** (`AES-128-GCM`, `AES-256-GCM`, or `ChaCha20-Poly1305`), guaranteeing both confidentiality and tamper-proof integrity simultaneously.
+- **0-RTT Early Data Caveat:** Resuming sessions can send application bytes on the very first packet (`0-RTT`), but `0-RTT` is **vulnerable to replay attacks** by an active network attacker. Enable `0-RTT` strictly for safe, idempotent reads (`GET`), never for `POST /transfers`.
+
+Inside the data center, **Zero-Trust Networking** requires **Mutual TLS (mTLS)**:
+- In standard TLS, only the server presents an X.509 certificate. In **mTLS**, both the calling microservice and receiving microservice present short-lived cryptographic workload certificates (for example, SPIFFE X.509 SVIDs rotated automatically every `1–4 hours` by Envoy/Istio sidecars).
+- At the edge load balancer, choose intentionally among:
+  - **TLS Termination:** Decrypt at LB/Gateway so it can inspect L7 routes, enforce WAF rules, and pool internal HTTP/2—then re-encrypt over internal **mTLS** (**TLS Re-Encryption** / Bridging).
+  - **TLS Passthrough:** Forward raw TCP/TLS frames untouched to backend pods; required only for strict end-to-end compliance where even the edge proxy must never hold plaintext keys, sacrificing L7 routing and WAF inspection.
+
+### 2. Encryption at Rest: Defense in Depth Layers
+
+Encryption at rest operates across three distinct threat boundaries:
+
+1. **Block / Object Volume Encryption (EBS, S3 SSE):** Protects against decommissioned hardware theft. Transparent to applications and DBAs.
+2. **Database Transparent Data Encryption (TDE):** Encrypts database datafiles and WAL segments on disk; still transparent to any SQL session holding DB credentials.
+3. **Application / Field-Level Envelope Encryption:** The application encrypts specific sensitive columns (`ssn`, `oauth_refresh_token`, `card_metadata`) *before* sending bytes to PostgreSQL, Redis, or Kafka. Even a compromised DBA, read-replica dump, or SQL injection vulnerability retrieves only opaque ciphertext!
+
+### 3. Envelope Encryption: KEKs, DEKs, and KMS
+
+Why not send a `50 MB` file straight to a Hardware Security Module (HSM) or KMS API to encrypt? Because HSMs have tiny network bandwidth and strict RPC quotas (`~5k–30k RPS`). **Envelope Encryption** solves this via a two-tier key hierarchy:
+
+- **KEK (Key Encryption Key / KMS Master Key):** Lives permanently inside the cloud KMS HSM and *never* leaves in plaintext. Supports IAM access policies, automatic annual rotation, and CloudTrail audit logs.
+- **DEK (Data Encryption Key):** A fast symmetric `256-bit` AES key used locally inside the application's CPU (with hardware **AES-NI** instructions encrypting gigabytes per second!).
+
+To encrypt data:
+1. Application asks KMS once: `GenerateDataKey(KEK_ID)`.
+2. KMS returns two items: `{ plaintextDEK, encryptedDEK = Encrypt(KEK, plaintextDEK) }`.
+3. Application encrypts records locally in memory using `plaintextDEK`, binds context with **AAD (Associated Authenticated Data)**, discards `plaintextDEK` from disk, and stores `{ encryptedDEK, nonce, ciphertext, authTag, keyVersion }` together as one self-contained **envelope**!
+4. To decrypt, the application passes `encryptedDEK` to `KMS.Decrypt` (or hits a short-lived local DEK cache), retrieves `plaintextDEK`, and verifies/decrypts locally.
+
+### 4. KMS Data Key Caching and the AES-GCM Nonce Hazard
+
+Calling `KMS.GenerateDataKey` per record collapses at scale. Instead, **KMS Data Key Caching** holds a `plaintextDEK + encryptedDEK` pair in application RAM and reuses it across many records—bounded strictly by **both** time (`MaxAge`, e.g., `5 minutes`) and volume (`MaxMessagesEncrypted`, e.g., `10,000 messages`), using a **brand-new cryptographically random 96-bit nonce (IV)** for every record!
+
+<Warning title="Never Reuse a Nonce With the Same AES-GCM Key">
+In AES-GCM, encrypting two different messages with the same `(DEK, 96-bit nonce)` completely breaks confidentiality (plaintext XOR recovery) AND leaks the GHASH authentication key—letting an attacker forge arbitrary valid ciphertexts! With random 96-bit nonces, birthday collision risk approaches `2^-32` after roughly `2^32` (~4.29 billion) messages. Capping each cached DEK to `10,000`–`1,000,000` messages (or deriving per-message subkeys via HKDF) keeps nonce collision probability negligible (`under 10^-20`) while limiting blast radius if pod RAM is dumped.
+</Warning>
+
+Also always pass **AAD (Associated Authenticated Data)**—such as `tenantId + ":" + recordId + ":" + columnName`—into AES-GCM. Even though AAD is stored unencrypted, AES-GCM cryptographically binds the authentication tag to it, stopping an attacker with DB write access from copying Alice's encrypted `iban` blob into Bob's row (**ciphertext transplant attack**)!
+
+## Practical Worked Examples
+
+Let's quantify the exact KMS API load, write latency, and cost savings of **Envelope Encryption with Bounded KMS Data Key Caching** at `40,000` writes/second.
+
+<Calculation title="Envelope Encryption: Uncached KMS vs. Bounded Data Key Caching" summary="40,000 KMS RPS -> 4 KMS RPS (99.99% drop) · $311k/mo -> $31/mo · Saves 15+ ms/write">
+Scenario:
+- Ingestion service write throughput: 40,000 encrypted records/second
+- Fleet size: 50 stateless worker pods (each processing 800 writes/second)
+- Daily record volume: 40,000 × 86,400 = 3,456,000,000 records/day
+- KMS GenerateDataKey latency: 12 ms p50, 35 ms p99
+- KMS API pricing benchmark: $0.03 per 10,000 KMS API calls
+
+--- Design A: Uncached Envelope Encryption (1 KMS Call per Record) ---
+1. KMS QPS required = 40,000 GenerateDataKey calls/second
+   (Far exceeds typical 5,000–30,000 RPS regional KMS quota -> triggers 429/ThrottlingException!)
+2. Added write latency = +12 ms p50 / +35 ms p99 on every single write.
+3. Daily KMS cost = (3,456,000,000 ÷ 10,000) × $0.03 = 345,600 × $0.03 = $10,368/day!
+   Monthly KMS cost = $10,368 × 30 = $311,040/month!
+
+--- Design B: Local KMS Data Key Cache (MaxAge = 300s OR MaxMessages = 10,000 per Pod) ---
+1. How quickly does one pod consume 10,000 messages at 800 writes/s?
+   DEK lifetime per pod = 10,000 ÷ 800 = 12.5 seconds (hits message limit before 300s age limit).
+2. Cluster-wide KMS GenerateDataKey QPS = 50 pods ÷ 12.5 s = 4.0 calls/second!
+   - KMS QPS reduction = (40,000 - 4) ÷ 40,000 = 99.99% reduction!
+3. Daily KMS calls = 4.0 × 86,400 = 345,600 calls/day.
+4. Daily KMS cost = (345,600 ÷ 10,000) × $0.03 ≈ $1.04/day (~$31.10/month)!
+   Savings = $311,009/month saved!
+5. Hot-path encryption latency: local AES-256-GCM via CPU AES-NI takes ~0.005 ms (saving 12–35 ms p99).
+6. Cryptographic safety margin:
+   At n = 10,000 messages per 96-bit random nonce key (N = 2^96), collision probability is
+   n^2 ÷ (2 × 2^96) ≈ 10^8 ÷ 1.58×10^29 ≈ 6.3 × 10^-22 (effectively zero!).
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Trace a sensitive customer payment record from browser submission to encrypted storage and retrieval:
+
+1. **External TLS 1.3 Connection:** The browser negotiates TLS 1.3 (`ECDHE + AES-256-GCM`) with the Edge Load Balancer using a public X.509 certificate stapled with fresh OCSP status (proving the cert hasn't been revoked without forcing the browser to contact a third-party CA synchronously).
+2. **Edge Termination & Internal mTLS Bridging:** The Edge API Gateway terminates external TLS to inspect L7 paths/JWTs, then opens an **mTLS** connection (`TLS 1.3` with mutually verified SPIFFE workload certs) to the `Payments` service inside the mesh.
+3. **DEK Cache Check:** `Payments` needs to encrypt `bankAccountNumber` for `tenant=t_77, record=rec_991`. It checks its local `DekCache`:
+   - If the active cached DEK is under `300 s` old and under `10,000` encryptions, it increments the atomic message counter and reuses `plaintextDEK`.
+   - Otherwise, a singleflight promise fetches a fresh `{ plaintextDEK, encryptedDEK }` from KMS (`GenerateDataKey`), updating the cache.
+4. **AEAD Encryption with Context Binding (AAD):** `Payments` generates a fresh `12-byte` (`96-bit`) random nonce via `crypto.randomBytes(12)`, encrypts `bankAccountNumber` using `AES-256-GCM`, and sets `AAD = "t_77:rec_991:bank_account"`.
+5. **Persist Self-Contained Envelope:** `Payments` stores `{ keyVersion: "kms-v3", encryptedDEK, nonce, ciphertext, authTag }` inside PostgreSQL (which also sits on an encrypted EBS volume for defense in depth).
+6. **Decryption & Verification:** When reading `rec_991`, `Payments` caches `{ encryptedDEK -> plaintextDEK }` briefly in RAM (bounded LRU + TTL), reconstructs `AAD = "t_77:rec_991:bank_account"`, verifies `authTag`, and decrypts. If anyone copied that ciphertext blob into `rec_992`, tag verification fails immediately!
+
+## Architecture Diagram
+
+The diagram below depicts **TLS 1.3 + mTLS transit protection** layered with **application-level envelope encryption** and **bounded KMS DEK caching**.
+
+<ArchitectureDiagram
+  title="Defense-in-Depth Transit (TLS 1.3 / mTLS) and At-Rest Envelope Encryption"
+  caption="External TLS 1.3 bridges cleanly into internal mTLS workload identity, while bounded KMS data key caching keeps 99.99% of AES-256-GCM operations local to CPU hardware."
+>
+
+```mermaid
+flowchart LR
+  Client["Client Browser (TLS 1.3 ECDHE)"] --> EdgeLB["Edge Gateway (TLS Termination + WAF)"]
+  EdgeLB -- "Internal mTLS (SPIFFE Certs)" --> AppPod["Payments Pod (Envoy Sidecar + App)"]
+  AppPod --> DekCache["In-Memory Bounded DEK Cache (Max 300s / 10k Msgs)"]
+  DekCache -- "Cache Miss (4 QPS)" --> KMS["Cloud KMS / HSM (KEK Never Leaves Hardware)"]
+  AppPod -- "AES-256-GCM + AAD + Random 96b Nonce" --> DB["Encrypted DB / Object Store (Envelope Blob)"]
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities, Scaling, and Failure Behavior
+
+- **Edge Gateway:** Terminates public TLS 1.3 (supporting session tickets rotated hourly for forward secrecy and OCSP stapling), enforces HTTP/2 security headers (`HSTS`), and re-encrypts over internal mTLS.
+- **Envoy / Service Mesh Sidecar:** Automatically rotates short-lived workload certificates (`1–4 h` lifetime) via SPIFFE/Workload API and enforces mutual certificate verification before any application packet enters the pod.
+- **Bounded DEK Cache:** Holds recent `plaintextDEK` + `encryptedDEK` pairs strictly in volatile RAM (never swapped to disk) with both age and encryption-count limits so KMS scales smoothly to hundreds of thousands of writes/sec.
+- **Cloud KMS / HSM:** Protects root KEKs inside FIPS 140-3 HSMs, logs every `GenerateDataKey`/`Decrypt` call to immutable security audit streams, and supports non-disruptive KEK rotation (old KEK versions remain available to unwrap older `encryptedDEK` blobs until lazily re-wrapped).
+- **Failure Behavior:** If KMS experiences a transient 30-second outage, active writes using valid cached DEKs continue uninterrupted; decrypting cold `encryptedDEK`s misses if the decryption cache is empty, requiring bounded retries and a graceful `503` circuit break rather than falling back to plaintext writes!
+
+## Engineering Trade-Offs
+
+Compare four strategies for protecting data at rest across security boundaries, searchability, KMS load, and cost.
+
+<TradeOffTable
+  title="Encryption at Rest Strategies Comparison"
+  caption="Disk encryption and envelope encryption protect against completely different threat models; high-throughput services combine volume encryption with cached field-level envelopes."
+>
+
+| Strategy | Protects Against | KMS QPS & Latency Impact | Query / Indexing Support | Operational Complexity |
+| :--- | :--- | :--- | :--- | :--- |
+| **Volume / Disk Encryption (EBS / TDE)** | Physical SSD theft, raw snapshot leaks | Minimal (key loaded at volume mount) | Full SQL `WHERE`, `LIKE`, `ORDER BY` intact | Very low—checkbox managed service |
+| **Per-Record KMS Envelope (Uncached)** | DBA snooping, SQL injection dumps, backups | Massive (`1x` write QPS, `+15–35 ms` latency) | Cannot range-search encrypted fields | Low code, extreme cost & throttling risk |
+| **Bounded Cached Envelope (App DEK Cache)** | DBA snooping, SQL injection dumps, backups | Negligible (`99.99%` drop, `0.005 ms` AES-NI) | Exact equality via separate **HMAC blind index** only | Medium—must bound DEK age/count & bind AAD |
+| **Client-Side End-to-End (E2EE)** | Compromised backend servers & cloud provider | Zero server KMS calls for user keys | Zero server-side indexing on ciphertext | Highest—user key recovery & multi-device sync hard |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified architecture — AWS Encryption SDK & KMS Data Key Caching:** AWS explicitly provides a `CachingCryptoMaterialsManager` with three mandatory bounds (`MaxAge`, `MaxMessagesEncrypted`, `MaxBytesEncrypted`) specifically to eliminate per-record KMS throttling and guard against AES-GCM nonce exhaustion.
+- **Verified architecture — Google Cloud & Tink / Envelope Encryption:** Google Cloud encrypts every storage chunk with its own DEK wrapped by a KMS KEK; Google's **Tink** cryptography library intentionally omits raw AES-GCM functions without explicit nonces/AAD guidance so developers cannot accidentally drop authentication tags or reuse IVs.
+- **Verified architecture — Cloudflare & Internal Zero-Trust mTLS:** Large cloud-native deployments (Google **ALTS**, Uber/Lyft **Envoy/SPIFFE**) assume the data center network itself is hostile and enforce automatic mTLS across every east-west microservice hop, rotating workload certificates every few hours without downtime.
+- **Teaching simplification vs. production reality:** Introductory tutorials often show `"encrypted = AES.encrypt(secretKeyFromEnv, plaintext)"` using one static application-wide key. In reality, rotating a static key requires re-encrypting an entire multi-terabyte database offline, whereas envelope encryption rotates the **KEK** in milliseconds and lazily re-wraps tiny 64-byte `encryptedDEK` headers without touching bulk ciphertexts!
+
+## Code / Pseudocode Example
+
+Below is TypeScript pseudocode for a production-style **Envelope Encryption Cipher** featuring **bounded DEK caching**, **singleflight KMS refresh**, **per-record random 96-bit nonces**, and **AAD context binding**:
+
+```ts
+import crypto from "node:crypto";
+
+interface DataKeyPair {
+  plaintextDek: Buffer;   // 32 bytes (AES-256)
+  encryptedDek: string;   // Base64 ciphertext wrapped by KMS KEK
+  keyVersion: string;
+  createdAtMs: number;
+  uses: number;
+}
+
+export interface EncryptedEnvelope {
+  keyVersion: string;
+  encryptedDek: string;
+  nonce: string;
+  ciphertext: string;
+  authTag: string;
+}
+
+export class EnvelopeCipher {
+  private activeDek: DataKeyPair | null = null;
+  private refreshInFlight: Promise<DataKeyPair> | null = null;
+
+  constructor(
+    private readonly kmsGenerateDataKey: () => Promise<{ plaintextDek: Buffer; encryptedDek: string; keyVersion: string }>,
+    private readonly kmsDecryptDataKey: (encryptedDek: string) => Promise<Buffer>,
+    private readonly maxAgeMs = 300_000,      // 5 minutes
+    private readonly maxMessages = 10_000,    // Strict AES-GCM nonce safety cap
+  ) {}
+
+  async encryptField(plaintext: string, aadContext: string): Promise<EncryptedEnvelope> {
+    const dek = await this.getOrRotateDek();
+    const nonce = crypto.randomBytes(12); // Fresh 96-bit nonce per record
+    const cipher = crypto.createCipheriv("aes-256-gcm", dek.plaintextDek, nonce);
+    cipher.setAAD(Buffer.from(aadContext, "utf8"));
+
+    const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+
+    return {
+      keyVersion: dek.keyVersion,
+      encryptedDek: dek.encryptedDek,
+      nonce: nonce.toString("base64"),
+      ciphertext: ciphertext.toString("base64"),
+      authTag: authTag.toString("base64"),
+    };
+  }
+
+  async decryptField(env: EncryptedEnvelope, aadContext: string): Promise<string> {
+    // Production note: cache decrypted DEKs in a bounded short-TTL LRU keyed by hash(encryptedDek)
+    const plaintextDek = await this.kmsDecryptDataKey(env.encryptedDek);
+    const decipher = crypto.createDecipheriv(
+      "aes-256-gcm",
+      plaintextDek,
+      Buffer.from(env.nonce, "base64"),
+    );
+    decipher.setAAD(Buffer.from(aadContext, "utf8"));
+    decipher.setAuthTag(Buffer.from(env.authTag, "base64"));
+
+    return Buffer.concat([
+      decipher.update(Buffer.from(env.ciphertext, "base64")),
+      decipher.final(),
+    ]).toString("utf8");
+  }
+
+  private async getOrRotateDek(): Promise<DataKeyPair> {
+    const now = Date.now();
+    if (
+      this.activeDek &&
+      now - this.activeDek.createdAtMs < this.maxAgeMs &&
+      this.activeDek.uses < this.maxMessages
+    ) {
+      this.activeDek.uses += 1;
+      return this.activeDek;
+    }
+
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = this.kmsGenerateDataKey()
+        .then((fresh) => {
+          this.activeDek = { ...fresh, createdAtMs: Date.now(), uses: 1 };
+          return this.activeDek;
+        })
+        .finally(() => {
+          this.refreshInFlight = null;
+        });
+    }
+    return this.refreshInFlight;
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `encryptField` takes a plaintext secret string and an AAD binding string (e.g., `"tenant_42:user_9:ssn"`) and outputs an `EncryptedEnvelope` object ready to serialize as JSON or binary columns.
+- **Design rationale:** `getOrRotateDek` uses `singleflight` coalescing (`refreshInFlight`) so 500 concurrent requests hitting the `10,000` message threshold trigger only **1** KMS RPC instead of 500. `setAAD` cryptographically links the ciphertext to its owner row/tenant.
+- **Limitations:** `decryptField` above does not show the **read-side LRU DEK cache** (without caching unwrapped DEKs on reads, high-read endpoints would hammer `kmsDecryptDataKey`). Also, when rotating out an expired `activeDek`, zeroing sensitive `Buffer` memory (`dek.plaintextDek.fill(0)`) after references complete reduces memory scraping exposure.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming AES-CBC Without HMAC or Ignoring Tag Failures Is Safe">
+Unauthenticated encryption modes like AES-CBC or AES-CTR only hide bytes—they do not prevent bit-flipping or padding-oracle attacks! Always use an authenticated cipher (**AEAD**) like `AES-256-GCM` or `ChaCha20-Poly1305` and verify the authentication tag strictly before returning any decrypted data.
+</Warning>
+
+- **Believing Disk Encryption Defeats SQL Injection:** EBS/TDE decrypts transparently for the database engine; if an attacker runs `SELECT ssn FROM users`, PostgreSQL hands over plaintext! Field-level envelope encryption is required when isolating PII from DB privileges.
+- **Enabling TLS `0-RTT` on State-Changing Endpoints:** `0-RTT` early data can be replayed multiple times by an attacker on the network. Restrict `0-RTT` solely to safe idempotent reads (`GET`/`HEAD`) or disable it on sensitive API routes.
+- **Skipping Certificate Expiration & CRL/OCSP Checks:** Expired internal mTLS root CAs or edge leaf certificates trigger sudden `100%` global outages across every service simultaneously. Automate short-lived cert rotation (`hours/days`) well ahead of expiry and alert on cert lifetime thresholds (`< 30%` remaining TTL).
+
+## Failure Scenarios
+
+1. **KMS Quota Exhaustion & Write Blackout:** Deploying a new microservice without DEK caching pushes `GenerateDataKey` QPS past the regional KMS limit, triggering cascading `ThrottlingException` errors across checkout flows. **Mitigation:** Enforce bounded local DEK caching (`MaxAge` + `MaxMessages`) and alert if KMS QPS rises proportionally with write QPS.
+2. **AES-GCM Random Nonce Exhaustion or Static Counter Reset:** A worker process hardcodes a deterministic counter nonce starting at `0` alongside a cached/shared DEK, then restarts—immediately repeating nonces `(0, 1, 2...)` under the same DEK and leaking plaintext XORs. **Mitigation:** Always rotate DEKs per boot/cache window and generate fresh `96-bit` CSPRNG nonces (or use `AES-GCM-SIV` / `XChaCha20-Poly1305` with 192-bit nonces for nonce-misuse resistance).
+3. **mTLS Root CA Expiry Cascading Collapse:** An internal service mesh CA certificate expires silently after 3 years because nobody tested automated rotation. At `00:00 UTC`, every sidecar rejects every neighbor pod simultaneously. **Mitigation:** Continuously rotate short-lived leaf certificates (`1–24 h`) and automate overlapping multi-root CA trust bundles monitored by expiry SLO alerts.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An ingestion service spans 25 stateless pods, each encrypting 1,000 events/second (25,000 events/s total). Each pod enables KMS Data Key Caching with MaxAge = 300 seconds and MaxMessages = 20,000 per DEK. Approximately how many KMS GenerateDataKey calls/second does the entire 25-pod fleet make?"
+  options={[
+    "25,000 calls/second",
+    "1.25 calls/second",
+    "0.083 calls/second",
+    "500 calls/second",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — 1.25 calls/second.</strong></p>
+    <p>Each pod processes <code>1,000 events/s</code>, so it hits the <code>20,000</code> message limit in <code>20,000 ÷ 1,000 = 20 seconds</code> (well before the 300-second age limit). Therefore, each pod makes <code>1 ÷ 20 = 0.05</code> KMS calls/second. Across <code>25 pods</code>, total fleet KMS QPS equals <code>25 × 0.05 = 1.25 calls/second</code>—a <strong>99.995% reduction</strong> compared to 25,000 uncached calls/second.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why does envelope encryption store an encrypted DEK next to every encrypted blob instead of encrypting every record directly with a single static AES key stored in an environment variable?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>There are three core architectural reasons:</p>
+    <p>1. <strong>Zero-downtime key rotation & blast radius isolation:</strong> Rotating a single static key forces re-encrypting every terabyte of existing records. With envelope encryption, rotating the KMS KEK leaves bulk ciphertexts untouched; KEKs only re-wrap tiny encrypted DEK headers lazily or enforce policy boundaries inside an HSM.</p>
+    <p>2. <strong>HSM hardware boundary:</strong> Root keys never sit in app RAM or crash dumps (<code>env</code> leaks); KMS provides IAM access enforcement and immutable audit trails for every key unwrap.</p>
+    <p>3. <strong>Nonce-limit isolation:</strong> Generating unique DEKs naturally bounds how many messages share a single symmetric AES key, preventing AES-GCM birthday-bound nonce collisions.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your database has field-level AES-256-GCM encryption on the 'payout_iban' column in the 'vendors' table, and the DBA finds an attacker gained temporary UPDATE access on their own vendor row. How could the attacker potentially read another vendor's payout destination if you omitted AAD (Associated Authenticated Data)?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Without <strong>AAD binding</strong> (such as <code>AAD = tenantId + ":" + vendorId</code>), the AES-GCM ciphertext and authentication tag depend only on the DEK, nonce, and plaintext bytes—not on which row owns them.</p>
+    <p>The attacker could execute a <strong>ciphertext transplant (cut-and-paste) attack</strong>: copy the encrypted <code>encryptedDek / nonce / ciphertext / authTag</code> envelope blob from <code>vendor_victim</code> into their own <code>vendor_attacker</code> row! When the application renders the attacker's settings page (or sends a small verification payout), the server decrypts the victim's ciphertext cleanly under the attacker's session because the auth tag still validates.</p>
+    <p>Binding <code>vendorId</code> and column name inside <code>AAD</code> makes the authentication tag fail immediately if the blob moves rows.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="design"
+  difficulty="intermediate"
+  prompt="Your team is deploying a service mesh for 40 internal microservices. An engineer asks: 'Why pay CPU overhead for internal mTLS when our VPC firewall blocks external traffic and the edge Load Balancer already terminates TLS 1.3?'"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Relying purely on a perimeter VPC firewall implements a fragile <strong>castle-and-moat</strong> model:</p>
+    <p>1. <strong>Lateral movement containment:</strong> If a single low-privilege image-thumbnail pod is compromised via an RCE or SSRF bug, plaintext internal VPC traffic lets the attacker sniff internal tokens, impersonate trusted callers via spoofed HTTP headers, and attack core billing/auth services.</p>
+    <p>2. <strong>Cryptographic service identity:</strong> mTLS binds every network packet to a verifiable SPIFFE workload identity, letting services enforce strict service-to-service allowlists (e.g., only <code>Checkout</code> may call <code>Ledger</code>).</p>
+    <p>3. <strong>Negligible cost with session resumption & AES-NI:</strong> Persistent HTTP/2 mTLS pools amortize TLS handshakes across millions of RPCs, keeping steady-state symmetric encryption overhead under <code>1–3%</code> CPU on modern hardware.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- **TLS 1.3** provides `1-RTT` handshakes, mandatory **ECDHE forward secrecy**, and **AEAD** ciphers; reserve `0-RTT` strictly for replay-safe idempotent reads.
+- Perimeter firewalls are insufficient internally: use **mTLS** across microservices to prevent lateral sniffing and verify cryptographic caller identity.
+- Disk/TDE encryption stops physical drive theft, whereas **application-level envelope encryption** shields sensitive fields from SQL injection, DBA access, and backup leaks.
+- **KMS Data Key Caching** bounded by both `MaxAge` and `MaxMessagesEncrypted` reduces KMS QPS and billing by **99.9%+** while guaranteeing fresh random 96-bit nonces and **AAD context binding** protect AES-GCM integrity.
+</KeyTakeaways>

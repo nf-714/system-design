@@ -1,0 +1,330 @@
+---
+title: "Reverse Proxies"
+description: "Understand forward vs. reverse proxies, the split-TCP model, TLS termination, request/response buffering against slow clients, upstream keep-alive pooling, header sanitization, and modern edge proxies like Nginx, Envoy, and Pingora."
+module: "02-networking"
+order: 8
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["dns", "tcp-and-udp", "http-and-https", "latency-vs-throughput"]
+tags: ["networking", "reverse-proxy", "nginx", "envoy", "tls-termination", "buffering"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish **forward proxies**, **reverse proxies**, **load balancers**, and **API gateways** by their network position and responsibilities.
+- Explain how the **split-TCP connection model** isolates slow internet clients from expensive application worker threads via event-driven buffering.
+- Quantify the worker-occupancy and TLS CPU savings achieved by **edge TLS termination, request buffering, and upstream keep-alive pools**.
+- Prevent real-world reverse proxy bugs including **`X-Forwarded-For` IP spoofing, buffered SSE stream stalls, and `TIME_WAIT` port exhaustion**.
+
+## Introduction
+
+Virtually no production web backend binds directly to public port `443` and speaks raw TCP to the open internet. Between user browsers and your Python, Java, Node.js, or Go application processes sits a **reverse proxy** such as Nginx, Envoy, HAProxy, Caddy, or Cloudflare Pingora.
+
+A reverse proxy is an edge intermediary sitting on the **server side** of the network boundary. Clients connect to the reverse proxy believing it is the destination server; the proxy terminates TLS, absorbs hostile or slow network behavior, enforces security hygiene, pools warm TCP connections to internal backend ports, and returns responses seamlessly.
+
+Even before you scale out to multiple backend hosts with a load balancer, a single reverse proxy transforms fragile application runtimes into hardened, high-throughput internet services.
+
+## The Problem Before the Solution
+
+Suppose you deploy a clean Python (Gunicorn) or Ruby (Puma) API service directly on a cloud VM's public IP on port `443`, running `200` worker processes across `5` VMs (`40` synchronous workers per host). Each database-backed API request takes `20 ms` of worker time.
+
+On a local gigabit test bench, your service effortlessly sustains `10,000` requests/second (`200 workers ÷ 0.02 s = 10,000 RPS`). Then real internet users arrive:
+
+1. **Slow-client worker starvation (and Slowloris attacks):** A user on congested cellular connectivity uploads a `500 KB` photo over `10 seconds` (`50 KB/s`), or a malicious script opens `250` sockets sending `1 byte` every `15 seconds` (Slowloris). Because your application worker cannot start processing until the request finishes arriving—or cannot close until the client finishes reading the response—**250 slow clients tie up all 200 workers**. Legitimate `20 ms` API users hit `100%` timeouts even though backend CPU sits at `3%`.
+2. **Repeated TLS handshake overhead inside high-level runtimes:** High-level VMs spend significant CPU and GC churn performing asymmetric ECDHE/ECDSA TLS handshakes across thousands of short-lived client sockets.
+3. **Zero protocol or topology agility:** You cannot smoothly serve static assets from disk via kernel zero-copy, enforce unified Brotli compression, map `/blog` to one process and `/api` to another, or upgrade TLS cipher suites across multiple runtimes without touching every application binary.
+
+## First-Principles Explanation
+
+### 1. Forward Proxy vs. Reverse Proxy
+
+Both patterns mediate HTTP/TCP traffic, but they sit on opposite trust boundaries:
+
+- **Forward Proxy (Client-Side Shield):** Sits in front of *clients* (e.g., corporate office networks, privacy VPNs, outbound egress proxies). Clients explicitly configure it (or get intercepted transparently) so the proxy fetches external internet URLs on their behalf—hiding client identities from origin servers, enforcing outbound domain allowlists, and caching shared downloads.
+- **Reverse Proxy (Server-Side Shield):** Sits in front of *origin servers*. Clients have no idea whether one or twenty origin processes sit behind `api.example.com`. The reverse proxy hides internal IP topologies, absorbs untrusted WAN quirks, and shapes traffic entering the private network.
+
+### 2. The Split-TCP Connection Architecture
+
+The magic of a reverse proxy comes from **decoupling the untrusted WAN TCP socket from the trusted LAN TCP socket**:
+
+- **Client-side socket (WAN):** High packet loss, `50–250 ms` RTT, untrusted input, TLS 1.3 handshake, potential `HTTP/2` or `HTTP/3 (QUIC)` multiplexing, and wildly varying bandwidth (`20 KB/s` mobile to `1 Gbps` fiber). Managed efficiently by an event-driven C/C++/Rust `epoll` or `kqueue` loop using just a few kilobytes per idle socket.
+- **Upstream-side socket (LAN):** Ultra-low `0.2–0.5 ms` RTT, zero packet loss, persistent pre-warmed `HTTP/1.1 keep-alive` or `HTTP/2` connection pool. Application workers only wake up when a full request is ready to execute and immediately return to the idle pool once the response hits the proxy's memory buffer.
+
+### 3. Five Core Responsibilities of a Reverse Proxy
+
+1. **TLS Termination & Session Resumption:** Offloads asymmetric handshakes and symmetric AES-GCM/ChaCha20 encryption onto optimized native code (`OpenSSL`/`BoringSSL`), centralizing certificate rotation (Let's Encrypt / ACM) in one place. Internal hops can run plaintext inside a locked VPC or use long-lived mTLS pools without paying per-client handshake CPU.
+2. **Request & Response Buffering:** Reads trickle-speed client uploads into proxy RAM (or temporary SSD buffers for huge files) before opening/occupying a backend worker, and reads fast backend responses into proxy memory so the backend worker frees immediately while the proxy drips bytes back to a slow cellular client.
+3. **Upstream Connection Pooling:** Maintains a pool of open TCP sockets to upstream `127.0.0.1:8080` or internal VPC hosts, eliminating `3-way` TCP handshakes and `TIME_WAIT` port churn per request.
+4. **Protocol Translation, Compression, & Static Offloading:** Speaks `HTTP/3` or `HTTP/2` externally while forwarding `HTTP/1.1` to legacy backends; performs edge `Brotli`/`gzip` compression once; serves static files directly from page cache via OS `sendfile()` zero-copy without touching app interpreters.
+5. **Header Sanitization & Security Hygiene:** Strips hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`, `Transfer-Encoding`), removes client-forged `X-Forwarded-For` / `X-Real-IP` headers (or appends the verified socket IP safely), hides internal `Server` stack traces, and rejects malformed HTTP smuggling payloads.
+
+<Callout type="info" title="Reverse Proxy vs. Load Balancer vs. API Gateway">
+Think of these three components as overlapping rings rather than mutually exclusive boxes: a **reverse proxy** is the general architectural pattern of an origin-side intermediary (handling TLS, buffering, compression, and static routing even for a *single* backend). A **load balancer** extends that role to distribute traffic across *pools* of healthy backends with dynamic routing and health checks. An **API gateway** layers *application governance*—JWT/OAuth enforcement, tenant rate limiting, schema transformation, and billing—on top. Tools like Nginx and Envoy often perform all three roles simultaneously.
+</Callout>
+
+## Practical Worked Examples
+
+Let's quantify the exact worker saturation difference with and without a buffering reverse proxy, plus the TLS handshake offload benefit.
+
+### Slow-Client Starvation vs. Epoll Buffering Math
+
+Assume the same **200-worker synchronous API fleet** (`20 ms` processing per fast request) receives two concurrent workloads:
+
+- **Normal fast API traffic:** `500 RPS` (`1 KB` request, `4 KB` response).
+- **Slow mobile uploads:** `250` concurrent users each uploading a `500 KB` image over `50 KB/s` 3G links (`500 KB ÷ 50 KB/s = 10 seconds` upload duration each, yielding `250 ÷ 10 = 25` completed uploads/second).
+
+<Calculation title="Worker Occupancy With vs. Without Buffering Reverse Proxy" summary="Direct: 100% starved · With Proxy: 5.3% occupied">
+--- Scenario A: Direct App Exposure (No Buffering Reverse Proxy) ---
+Fast API workers needed = 500 RPS × 0.02 s = 10 workers
+Slow upload workers tied up concurrently = 250 active uploads × 1 worker each = 250 workers
+Total workers demanded = 10 + 250 = 260 workers > 200 available workers!
+Result: 100% worker exhaustion -> 60 requests queue/timeout immediately; fast API p99 collapses to 10+ seconds.
+
+--- Scenario B: Event-Driven Buffering Reverse Proxy (Nginx / Envoy) ---
+Proxy holds 250 slow uploads in epoll memory buffers:
+  Proxy buffer RAM = 250 × 500 KB = 125 MB (easily absorbed on a single proxy host)
+Once each upload finishes at the proxy (25 uploads/sec), proxy forwards over 10 Gbps LAN (1.25 GB/s):
+  LAN transfer time = 500 KB ÷ 1.25 GB/s ≈ 0.4 ms
+  Backend worker time per upload = 0.4 ms transfer + 20 ms processing = 20.4 ms (0.0204 s)
+Workers needed for completed uploads = 25 uploads/sec × 0.0204 s = 0.51 workers
+Workers needed for fast API traffic = 500 RPS × 0.02 s = 10.0 workers
+
+Total backend workers occupied = 10.51 workers out of 200 (5.26% utilization!)
+Spare backend capacity remaining = 94.7% (headroom for nearly 9,000 more fast RPS)
+</Calculation>
+
+### TLS Termination and Upstream Connection Reuse Math
+
+Suppose your platform handles **`4,000` new TLS client connections/second** over `80 ms` WAN RTT (`50,000` total RPS via persistent connections).
+
+- **Without edge termination & upstream pooling:** Every new client connection forces your backend runtime to spend ~`1.0 ms` of CPU on ECDHE/ECDSA cryptographic signing (`4,000 × 1 ms = 4 full CPU cores` burned solely on handshakes inside GC-heavy runtimes), while opening fresh internal connections adds TCP `SYN/ACK` + `TIME_WAIT` churn.
+- **With reverse proxy TLS termination + warm upstream pool:** A multi-threaded C++/Rust proxy terminates TLS with hardware AES-NI / session resumption tickets, keeping a tiny pool of `200` persistent HTTP/1.1 or HTTP/2 sockets to the backends (`0.3 ms` LAN RTT). Backend handshake CPU drops to **`0`**, and backend socket creation drops from `4,000/sec` to nearly **`0/sec`**.
+
+## Step-by-Step Walkthrough
+
+Trace a mobile HTTPS `POST /v1/receipts` request through a production reverse proxy:
+
+1. **WAN TCP & TLS 1.3 Handshake:** The mobile client connects to `api.example.com:443`. The reverse proxy completes the TLS 1.3 handshake (`1 RTT`, or `0-RTT` if session resumption is enabled for safe idempotent requests) using its edge certificate.
+2. **Header Sanitization & Smuggling Guard:** The proxy parses HTTP headers strictly, drops invalid `Content-Length` + `Transfer-Encoding` smuggling combinations, strips hop-by-hop headers (`Connection`, `Upgrade` unless explicitly allowed for WebSockets), removes any untrusted client-supplied `X-Real-IP`, and appends the verified TCP peer address to `X-Forwarded-For` along with `X-Forwarded-Proto: https`.
+3. **Request Body Buffering:** As the mobile client trickles `500 KB` over `10 seconds`, the proxy accumulates bytes inside a non-blocking memory/temp buffer without touching any backend worker. If `Content-Length` exceeds `client_max_body_size` (e.g., `10 MB`), the proxy immediately rejects with `413 Payload Too Large`.
+4. **Static / Cache Short-Circuit (Optional):** If the request had been `GET /static/logo.png`, the proxy serves it straight from OS page cache or micro-cache without calling the backend at all.
+5. **Upstream Connection Pool Checkout:** The proxy checks out an already-open idle TCP socket from its upstream pool (`upstream_keepalive`), transmits the buffered request over `0.3 ms` LAN, and waits up to `proxy_read_timeout` (e.g., `5 s`).
+6. **Response Buffering & Edge Compression:** The app writes its `4 KB` JSON response in `15 ms` and immediately returns the socket to the proxy's idle pool. The proxy compresses the response using Brotli, streams chunks to the mobile WAN socket at whatever speed the cellular link allows, and logs total request duration alongside upstream duration (`request_time` vs `upstream_response_time`).
+
+## Architecture Diagram
+
+The diagram below shows how the reverse proxy decouples untrusted, variable-speed WAN sockets from fast, pooled internal upstream connections.
+
+<ArchitectureDiagram
+  title="Split-TCP Reverse Proxy Request Pipeline"
+  caption="An event-driven epoll/kqueue proxy isolates slow WAN handshakes and trickle uploads from synchronous or pooled backend services, returning fast responses through edge buffers."
+>
+
+```mermaid
+flowchart LR
+  SlowClient["Slow Mobile Client (WAN 50 KB/s TLS 1.3)"] --> ProxyIngress["Reverse Proxy Ingress (epoll Loop + TLS Termination)"]
+  FastClient["Fast Fiber Client (HTTP/2 & HTTP/3)"] --> ProxyIngress
+  ProxyIngress --> Sanitizer["Header Sanitizer (Strip Hop Headers + X-Forwarded-For)"]
+  Sanitizer --> ReqBuf["Request Buffer (Isolate Slow Uploads)"]
+  ReqBuf --> Pool["Upstream Keep-Alive Pool (Persistent LAN Sockets)"]
+  Pool --> AppPool["App Workers (20 ms Processing)"]
+  ProxyIngress -.-> Static["Static & Micro-Cache (Zero-Copy sendfile)"]
+  AppPool --> ResBuf["Response Buffer + Brotli Compressor"]
+  ResBuf --> SlowClient
+  ResBuf --> FastClient
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Proxy Ingress (`epoll`/`kqueue`):** Multiplexes tens of thousands of slow WAN sockets per worker thread using asynchronous non-blocking kernel I/O, terminating TLS 1.3 and HTTP/2/HTTP/3 cleanly.
+- **Header Sanitizer:** Ensures backend applications see truthful client IP and scheme headers (`X-Forwarded-For`, `X-Forwarded-Proto`) without trusting spoofed client headers.
+- **Request & Response Buffers:** Protect backend worker concurrency by buffering slow inbound payloads and decoupling slow client downloads—*except* on real-time streaming routes (like SSE or chunked downloads), where response buffering must be selectively disabled.
+- **Upstream Keep-Alive Pool:** Reuses warm TCP connections across thousands of sequential HTTP requests, avoiding `SYN/ACK` RTTs and `TIME_WAIT` exhaustion.
+- **Failure Behavior:** If the upstream app worker hangs beyond `proxy_read_timeout`, the proxy tears down the stuck upstream socket and returns `504 Gateway Timeout` cleanly instead of leaking client sockets indefinitely. If the backend process restarts mid-request, the proxy returns `502 Bad Gateway`.
+
+## Engineering Trade-Offs
+
+Buffering everything at the reverse proxy is not always desirable—particularly for streaming responses or multi-gigabyte media uploads.
+
+<TradeOffTable
+  title="Reverse Proxy Buffering and Termination Trade-Offs"
+  caption="Match buffering and TLS termination modes to payload size, streaming semantics, and regulatory requirements."
+>
+
+| Configuration Choice | Advantages | Drawbacks & Risks | Best-Fit Workload |
+| :--- | :--- | :--- | :--- |
+| **Full Request & Response Buffering (Default)** | Protects backend workers from slow WAN clients; maximizes upstream socket reuse | Adds memory/disk temp I/O; delays Time-To-First-Byte on streamed chunks | Standard REST/GraphQL JSON APIs, HTML pages, small form uploads |
+| **Unbuffered Streaming Proxy (`buffering off`)** | Zero chunk delay (`TTFB` preserved) for SSE, LLM tokens, and multi-GB streams | Ties up one upstream backend socket/thread for the full slow client duration | Server-Sent Events (SSE), LLM token streaming, huge S3-signed uploads |
+| **Edge TLS Termination (Plaintext VPC)** | Lowest internal CPU/latency; proxy can inspect, cache, compress, and sanitize HTTP | Internal network traffic is unencrypted unless VPC guarantees isolation | Single-tenant trusted private VPCs under standard compliance |
+| **Edge TLS + Internal mTLS Re-Encryption** | Zero-trust encryption in transit + strong service-to-service cryptographic identity | Double encryption CPU + internal cert rotation (mitigated via pooled mTLS) | Regulated fintech/healthcare, zero-trust multi-tenant service meshes |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified architecture — Nginx:** Created by Igor Sysoev specifically to solve the **C10k problem** (handling 10,000+ simultaneous connections on modest hardware) by replacing thread-per-connection Apache workers with an asynchronous event-driven master/worker architecture (`epoll`/`kqueue`) that buffers slow clients cleanly in front of synchronous application servers.
+- **Verified architecture — Envoy Proxy:** Built at **Lyft** in C++ to serve as a modern L4/L7 reverse proxy and service-mesh sidecar, adding native HTTP/2 & gRPC connection multiplexing, dynamic xDS control-plane reloads (no dropped connections on config updates), and deep observability.
+- **Verified architecture — Cloudflare Pingora:** Cloudflare publicly documented replacing Nginx with **Pingora**, a memory-safe asynchronous **Rust** proxy framework, specifically to share upstream connection pools across all worker threads (eliminating per-worker pool fragmentation) and eliminate C memory-safety CVEs while handling tens of millions of requests per second.
+- **Teaching simplification vs. production reality:** Introductory diagrams draw a single Nginx box in front of one app host. In production, that single Nginx box is itself a **Single Point of Failure (SPOF)**—so teams deploy at least two active reverse proxies behind DNS/Anycast or an L4 Load Balancer, and enable WebSocket `Upgrade` or gRPC HTTP/2 pass-through rules explicitly per route.
+
+## Code / Pseudocode Example
+
+Notice two critical production safeguards in reverse proxy request routing: **trusted-hop `X-Forwarded-For` sanitization** (so attackers cannot spoof IPs) and **selective response buffering** (disabling buffering when `Accept: text/event-stream` or streaming responses flow through).
+
+```ts
+interface IncomingRequest {
+  remoteIp: string;
+  method: string;
+  path: string;
+  headers: Record<string, string>;
+  bodySizeBytes: number;
+}
+
+interface ProxyDecision {
+  upstreamHeaders: Record<string, string>;
+  bufferRequest: boolean;
+  bufferResponse: boolean;
+  rejectedStatus?: number;
+}
+
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailers",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+export function prepareProxyForward(
+  req: IncomingRequest,
+  isTrustedUpstreamProxy: boolean,
+  maxBufferedBodyBytes = 10 * 1024 * 1024,
+): ProxyDecision {
+  if (req.bodySizeBytes > maxBufferedBodyBytes) {
+    return { upstreamHeaders: {}, bufferRequest: false, bufferResponse: false, rejectedStatus: 413 };
+  }
+
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    const lower = key.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lower)) continue; // Prevent smuggling stale hop headers
+    sanitized[lower] = value;
+  }
+
+  // Never blindly trust client-forged X-Forwarded-For unless arriving from a trusted upstream CDN/LB
+  const existingXff = isTrustedUpstreamProxy ? sanitized["x-forwarded-for"] : undefined;
+  sanitized["x-forwarded-for"] = existingXff ? `${existingXff}, ${req.remoteIp}` : req.remoteIp;
+  sanitized["x-real-ip"] = req.remoteIp;
+  sanitized["x-forwarded-proto"] = "https";
+
+  // Disable response buffering on SSE/streaming endpoints so tokens flush immediately
+  const isSse = (sanitized["accept"] ?? "").includes("text/event-stream") || req.path.startsWith("/v1/stream");
+
+  return {
+    upstreamHeaders: sanitized,
+    bufferRequest: true,
+    bufferResponse: !isSse,
+  };
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** Accepts a parsed incoming request metadata object plus a trust flag (`isTrustedUpstreamProxy`) indicating whether the TCP peer is an internal CDN/LB or an untrusted public internet client, returning clean upstream headers and explicit request/response buffering directives.
+- **Design rationale:** Stripping `X-Forwarded-For` from untrusted peers closes the classic IP-spoofing bypass against rate limiters and geo-locks, while checking `text/event-stream` stops the proxy from buffering real-time LLM or SSE chunks into `32 KB` stalls.
+- **Limitations:** Real proxies must also validate `Upgrade: websocket` explicitly when WebSockets are permitted on specific routes (instead of stripping `upgrade` globally), and enforce strict idle/read timeouts and circuit breakers on the upstream pool.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Trusting Client-Supplied X-Forwarded-For Headers">
+If an attacker sends `curl -H "X-Forwarded-For: 127.0.0.1" https://api.example.com/login` and your reverse proxy naively appends the real IP or forwards the header untouched, backend rate limiters or IP-allowlisted admin endpoints reading the first IP in `X-Forwarded-For` can be trivially spoofed! Always strip or overwrite forwarding headers from untrusted client sockets, and accept `X-Forwarded-For` only from explicit trusted CDN/LB CIDR ranges.
+</Warning>
+
+- **Forgetting to disable response buffering on SSE/streaming endpoints:** Leaving default `proxy_buffering on` in front of an LLM chat stream causes tokens to accumulate silently in a `4–32 KB` proxy buffer and suddenly dump whole paragraphs every few seconds—breaking streaming UX.
+- **Disabling upstream HTTP keep-alive:** Under default `HTTP/1.0` proxying (`Connection: close` to upstream), a reverse proxy at `10,000 RPS` opens and closes `10,000` local sockets/sec, exhausting the `~28,000` ephemeral ports in Linux (`ip_local_port_range`) into `TIME_WAIT` within `3 seconds` (`EADDRNOTAVAIL` `502` storms).
+- **Caching dynamic DNS resolutions forever:** Resolving `upstream_host.internal` only at startup causes `502` outages the moment cloud autoscaling replaces an upstream container IP. Always configure short DNS TTL re-resolution or dynamic service discovery (such as Envoy xDS).
+
+## Failure Scenarios
+
+1. **Upstream `TIME_WAIT` Ephemeral Port Exhaustion:** A reverse proxy closes upstream connections after every response under a `5,000 RPS` spike; within seconds all local source ports (`32768–60999`) sit in `60-second` `TIME_WAIT`, causing `502 Bad Gateway` errors despite healthy backends. **Mitigation:** Enable persistent HTTP/1.1 keep-alive pools or HTTP/2 multiplexing between proxy and backends.
+2. **Disk I/O Saturation from Large Upload Buffering:** Users upload `500 MB` video files while the proxy's in-memory buffer is capped at `1 MB`, spilling every upload to slow `/tmp` EBS disk (`proxy_temp_path`) until disk IOPS saturate and stall the entire proxy host. **Mitigation:** Use presigned object-storage URLs (S3/R2 direct upload) for large blobs instead of streaming giant uploads through your API reverse proxy.
+3. **Request Smuggling via Desynchronized Framing:** A buggy proxy parses `Content-Length` while an upstream server prioritizes `Transfer-Encoding: chunked`, letting an attacker smuggle a hidden second HTTP request inside the first body. **Mitigation:** Normalize strict RFC 9112 parsing, reject ambiguous dual `CL + TE` headers at the edge, and speak HTTP/2 end-to-end where possible.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Your LLM chat backend streams tokens using Server-Sent Events (text/event-stream). Users report seeing zero output for 6 seconds followed by an entire paragraph appearing instantly, even though backend logs show tokens emitted every 40 ms. Which reverse proxy behavior is the likeliest culprit?"
+  options={[
+    "TLS 1.3 session ticket rotation is pausing the TCP socket every 6 seconds.",
+    "The reverse proxy has response buffering enabled and is holding chunks in its memory buffer until the buffer threshold fills or the stream closes.",
+    "Upstream keep-alive connection pooling is dropping SSE packets.",
+    "The reverse proxy is stripping X-Forwarded-For headers from the response.",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — Response buffering is holding chunks until a buffer threshold fills.</strong></p>
+    <p>Reverse proxies like Nginx default to <code>proxy_buffering on</code> to free backend workers quickly when sending large files to slow clients. On small SSE chunks (e.g., 20 bytes per token), the proxy accumulates bytes until its <code>4–32 KB</code> output buffer fills—delaying delivery by seconds. Disabling response buffering (e.g., <code>X-Accel-Buffering: no</code> or route-level <code>proxy_buffering off</code>) flushes each token immediately.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A reverse proxy sits in front of a single backend node (`10.0.1.50:8080`) with upstream HTTP keep-alive disabled. Linux ephemeral ports are configured as `32768–60999` (28,232 ports), and the TCP `TIME_WAIT` timeout is 60 seconds. Above what sustained request rate (RPS) will the proxy exhaust ephemeral ports and throw 502 connection failures?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Calculate maximum sustainable socket churn rate:</strong></p>
+    <p>Available outbound ephemeral ports to the single <code>(10.0.1.50, 8080)</code> backend tuple = <code>28,232</code> ports.</p>
+    <p>Each closed connection remains locked in <code>TIME_WAIT</code> for <code>60 seconds</code> before that port can be safely reused for the identical 4-tuple.</p>
+    <p>Maximum sustained rate = <code>28,232 ÷ 60 s ≈ 470.5 RPS</code>!</p>
+    <p>At just <strong>~471 RPS</strong> without upstream keep-alive, the reverse proxy runs out of source ports and fails new upstream connects with <code>EADDRNOTAVAIL</code> (<code>502 Bad Gateway</code>). Enabling a persistent upstream keep-alive pool of 100 sockets easily sustains <code>10,000+ RPS</code> using the exact same 100 ports without entering <code>TIME_WAIT</code>.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Security audit discovers that anyone on the internet can bypass your IP-based login rate limiter simply by adding X-Forwarded-For: 192.0.2.1 (incrementing the last digit on every request) to their HTTP requests. Your architecture is Browser -> Reverse Proxy (Nginx) -> Auth Service. Why did this happen and how do you fix it?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Why it happened:</strong> The reverse proxy appended the client's real IP to the existing header (<code>192.0.2.1, 203.0.113.45</code>) rather than overwriting it, and the Auth Service read the leftmost (client-controlled) IP from <code>X-Forwarded-For</code>.</p>
+    <p><strong>Fix:</strong> At the internet-facing edge reverse proxy, unconditionally discard any incoming <code>X-Forwarded-For</code> and <code>X-Real-IP</code> headers from untrusted client sockets and set them strictly to the observed TCP peer IP. If a trusted upstream CDN sits in front of the proxy, configure the proxy's trusted-IP list strictly to the CDN's published IP ranges so only the CDN can supply an initial hop.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Why is a reverse proxy generally much better suited for handling Slowloris attacks and slow mobile uploads than a synchronous application server like Gunicorn or Puma?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Synchronous or thread-per-request application servers tie up an entire OS thread or worker process (often tens of megabytes of RAM plus a DB connection slot) for the duration of a request. A few hundred slow sockets hold all workers hostage.</p>
+    <p>Event-driven reverse proxies (using kernel <code>epoll</code>/<code>kqueue</code>) manage tens of thousands of slow sockets concurrently inside a tiny asynchronous state machine, buffering trickle bytes cheaply in RAM and handing the request to a backend worker only after the entire HTTP request header and body have arrived cleanly.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Synthesis">
+- **Forward proxies** shield outbound *clients*; **reverse proxies** shield inbound *servers* by sitting at the edge and owning the split-TCP boundary.
+- Decoupling slow/untrusted WAN sockets from fast pooled LAN sockets protects backend worker pools from slow-client starvation and Slowloris attacks.
+- Enable **upstream keep-alive connection pooling** between reverse proxy and backends to avoid `TIME_WAIT` ephemeral port exhaustion under moderate load.
+- Sanitize `X-Forwarded-For` and hop-by-hop headers unconditionally on untrusted edge sockets, and disable response buffering selectively on SSE or streaming endpoints.
+- A single reverse proxy still creates a SPOF—production architectures deploy redundant reverse-proxy fleets behind L4 load balancers or Anycast routing.
+</KeyTakeaways>

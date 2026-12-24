@@ -1,0 +1,416 @@
+---
+title: "Interfaces and Abstractions"
+description: "Design deep abstraction seams, normalized error taxonomies, anti-corruption layers, and contract test suites that decouple business rules from volatile external infrastructure."
+module: "08-low-level-design"
+order: 3
+difficulty: "intermediate"
+readingTime: 14
+prerequisites: ["solid-principles"]
+tags: ["interfaces", "abstractions", "anti-corruption-layer", "contracts", "error-handling", "testing"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish **deep abstractions** (simple interface hiding substantial complexity) from **shallow pass-through wrappers**.
+- Design **Anti-Corruption Layers (ACLs)** and **normalized error taxonomies** that stop third-party SDK quirks from leaking into business code.
+- Include operational primitives—timeouts, cancellation signals (`AbortSignal`), and streaming boundaries—directly in interface contracts.
+- Verify behavioral parity across production adapters and in-memory test fakes using **Contract Test Suites**.
+
+## Introduction
+
+In Lesson 2, we saw that Dependency Inversion (DIP) puts interfaces between business logic and infrastructure. However, simply slapping an `interface` keyword above a database driver or payment SDK does not create a good abstraction. If your `StorageInterface` exposes AWS S3 bucket ACL flags, ETag quoting quirks, and raw HTTP `403` SDK errors, callers are still tightly coupled to S3—you only added an extra layer of indirection without gaining portability or clarity.
+
+An **abstraction** earns its complexity only when it hides messy operational mechanics behind a clean, stable **contract**. In production systems, the quality of your interface seams determines whether swapping storage backends, failing over between third-party vendors, or running deterministic unit tests takes ten minutes or three painful sprints.
+
+## The Problem Before the Solution
+
+Suppose a document collaboration platform stores user uploads (PDFs, images up to 500 MB) in object storage. A developer writes a quick `S3Wrapper` interface:
+
+```ts
+interface S3Wrapper {
+  putObject(params: { Bucket: string; Key: string; Body: Buffer; ACL: string }): Promise<{ ETag: string }>;
+  getObject(params: { Bucket: string; Key: string }): Promise<{ Body: Buffer; Metadata: Record<string, string> }>;
+}
+```
+
+Six months later, three real production problems expose how shallow and leaky this abstraction is:
+
+1. **Vendor lock-in inside business logic:** Twenty services build S3 `Bucket` strings, S3-specific `ACL: "private"` enums, and catch `err.Code === "NoSuchKey"` directly inside billing, export, and avatar handlers. Migrating EU tenant blobs to Google Cloud Storage or Cloudflare R2 requires editing all twenty services.
+2. **OOM crashes on large files:** Because `putObject` and `getObject` accept and return full `Buffer` objects in RAM rather than streams, 40 concurrent downloads of 200 MB PDFs spike pod memory by `8 GB` and trigger Kubernetes `OOMKilled` crashes.
+3. **Fake vs. production drift:** Engineers build a fast `MockS3Wrapper` for unit tests that stores `Map<string, Buffer>` and throws `new Error("missing")`—missing S3's conditional overwrite semantics (`If-None-Match`), causing an unexpected race bug in production when two workers write the same export key simultaneously.
+
+## First-Principles Explanation
+
+### Deep vs. Shallow Abstractions
+
+Computer scientist John Ousterhout (*A Philosophy of Software Design*) models an abstraction as a rectangle whose **top edge** is its interface (cognitive cost for callers) and whose **area** is the functionality implemented underneath:
+
+- **Deep Abstraction:** Narrow, intuitive interface hiding substantial real complexity (for example, `ObjectStore.putIfAbsent(key, stream, opts)` hiding multipart chunking, exponential retries, SigV4 auth, checksums, and error normalization).
+- **Shallow Abstraction:** Complex or noisy interface hiding almost nothing (for example, `UserRepo.findBySqlWhereClause(sql: string)` or a 1-line wrapper mirroring every SDK parameter verbatim). Shallow abstractions add indirection *without* reducing complexity.
+
+### Anatomy of a Production-Grade Contract
+
+Every boundary interface communicating across process, disk, or network boundaries needs four explicit design elements:
+
+1. **Domain-Owned Language:** Parameters and return types use your system's concepts (`BlobKey`, `PutOptions`, `BlobMetadata`), never vendor jargon (`Bucket`, `ETag`, `DynamoAttributeValue`).
+2. **Normalized Error Taxonomy:** Infrastructure adapters catch vendor-specific errors (`NoSuchKey`, `ECONNRESET`, HTTP `429`, HTTP `412`) and map them into clean domain outcomes (`BlobNotFoundError`, `BlobPreconditionFailedError`, `BlobTransientError`). Callers decide retry vs. user `404` based on domain semantics, not vendor strings.
+3. **Resource & Operational Controls:** Network/disk ports should accept an optional `AbortSignal` (or `Context` deadline) and stream large payloads rather than assuming infinite RAM or infinite wait times.
+4. **Anti-Corruption Layer (ACL):** Positioned right at external integration boundaries (payment PSPs, legacy SOAP APIs, webhook schemas), an ACL translates external messy payloads and weird enums into pure, validated domain types before they enter your core services.
+
+<Callout type="important" title="The Rule of Three for Internal Abstractions">
+Do not create an interface for every pure internal helper class with only one implementation and no external I/O. Wait until (a) the seam crosses an external I/O, clock, or randomness boundary, or (b) you have 2–3 genuine behavioral variants (Rule of Three). Over-abstracting stable internal logic makes debugging harder without improving flexibility.
+</Callout>
+
+### Preventing Fake Drift With Contract Test Suites
+
+In-memory fakes make unit tests fast, but if a fake silently behaves differently from PostgreSQL or S3 on edge cases (like empty keys, concurrent `If-None-Match` conflicts, or missing keys), your tests pass while production corrupts data.
+
+A **Contract Test Suite** is a shared parameterized test function `runBlobStoreContractTests(createStore)` executed against *both* `InMemoryBlobStore` (on every commit in milliseconds) and `S3BlobStore` / `LocalStack` (in CI integration runs). Both implementations must satisfy identical assertions for missing reads, conditional writes, cancellations, and error classes.
+
+## Practical Worked Examples
+
+Let's quantify both the **memory hazard** of poorly designed buffer interfaces and the **coupling cost** of leaking vendor errors across services.
+
+<WorkedExample title="Memory Explosion: Buffered vs. Streaming Blob Interface">
+Suppose an API server with a **1 GB RAM limit** (leaving ~600 MB usable heap after Node/V8 baseline) handles export downloads of **150 MB** archive files at **10 concurrent requests**.
+
+- **Buffered interface (`get(key): Promise<Buffer>`):** All 10 downloads materialize `150 MB` simultaneously in memory before writing to the HTTP socket (`10 × 150 MB = 1,500 MB`). Heap overflows immediately -> `OOMKilled` pod crash loops!
+- **Streaming interface (`getStream(key): Promise<ReadableStream<Uint8Array>>`):** Each request streams `64 KB` chunks from storage directly to the client response socket (`10 × 64 KB = 640 KB` total buffer memory)—reducing memory pressure by over **2,300×** while also dropping Time-to-First-Byte (`TTFB`).
+</WorkedExample>
+
+<Calculation title="Memory Footprint & Error Mapping Blast Radius" summary="1,500 MB OOM -> 0.64 MB streaming · 20 callers -> 1 ACL seam">
+1. Heap Memory Comparison (10 Concurrent 150 MB Downloads):
+- Buffered interface: 10 * 150 MB = 1,500 MB (+ GC duplication overhead ~2x = 3,000 MB peak) -> Exceeds 600 MB heap -> OOM crash!
+- Streaming interface (64 KB chunk buffer): 10 * 64 KB = 640 KB = 0.625 MB -> ~2,400x reduction in resident payload memory.
+
+2. Vendor Migration / Error Normalization Blast Radius:
+- Leaky SDK wrapper used across 20 services, each catching `err.name === "NoSuchKey"` and `err.$metadata?.httpStatusCode === 412`:
+  20 services * 2 vendor checks = 40 vendor-coupled branches across codebase.
+- Deep ACL interface exposing `BlobNotFoundError` and `BlobConflictError`:
+  Error translation happens once inside `S3BlobStore` = 1 translation module. Adding `GcsBlobStore` leaves all 20 services untouched (0 edits).
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Follow these five steps when designing an interface seam around any external resource or complex subsystem:
+
+1. **Define Caller Intent First:** Ask what the domain service actually needs (`putIfAbsent`, `getStream`, `delete`), not what methods the underlying SDK happens to export.
+2. **Design a Minimal Typed Error Hierarchy:** Classify failures by how callers react: *not found* (show 404 or fallback), *conflict/precondition* (abort duplicate write), *invalid input* (bug, do not retry), and *transient failure* (eligible for bounded retry/circuit breaker).
+3. **Bake Operational Safety Into Signatures:** Add `signal?: AbortSignal` for timeout cancellation and use streaming/pagination primitives (`AsyncIterable` / `ReadableStream`) whenever payload or row count is unbounded.
+4. **Build the Anti-Corruption Adapter:** Implement the interface in an isolated adapter module that converts domain arguments to vendor requests, wraps timeouts, and translates SDK errors into your domain error types.
+5. **Write One Shared Contract Test Suite:** Assert identical success, conflict, missing-key, and cancellation behavior across both your in-memory fake and real integration adapter.
+
+## Architecture Diagram
+
+The diagram below illustrates how an **Anti-Corruption Layer (ACL)** protects core business services from vendor-specific protocols, errors, and payload shapes while allowing deterministic contract testing.
+
+<ArchitectureDiagram
+  title="Deep Interface Seam and Anti-Corruption Layer (ACL)"
+  caption="Core services depend solely on BlobStoragePort and normalized domain errors. Adapters isolate S3/GCS quirks, multipart streaming, retries, and error mapping—verified jointly by a shared Contract Test Suite."
+>
+
+```mermaid
+flowchart LR
+  ExportSvc["Export Service (Domain Logic)"] --> Port["BlobStoragePort Interface (Streams + Domain Errors + AbortSignal)"]
+  Port -.->|"implements"| S3Adapter["S3BlobAdapter (ACL: SigV4, Multipart, Error Map)"]
+  Port -.->|"implements"| GcsAdapter["GcsBlobAdapter (ACL: Google Auth, Error Map)"]
+  Port -.->|"implements"| MemFake["InMemoryBlobStore (Fast Test Fake)"]
+  S3Adapter --> S3API["AWS S3 API"]
+  GcsAdapter --> GCSAPI["Google Cloud Storage"]
+  ContractSuite["Shared Contract Test Suite"] -->|"verifies"| S3Adapter
+  ContractSuite -->|"verifies"| MemFake
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities, Flow, and Failure Behavior
+
+- **Component Responsibilities:** `Export Service` coordinates business export rules without knowing whether bytes live in S3, GCS, or memory. `BlobStoragePort` defines clean streaming operations, `putIfAbsent` conditional locking, `AbortSignal` cancellation, and explicit domain error classes. Each adapter acts as an Anti-Corruption Layer translating SDK semantics into the contract.
+- **Data Flow & Communication:** `Export Service` passes a domain `BlobKey`, `ReadableStream` (or chunk source), and timeout `AbortSignal` across the port. The adapter translates vendor HTTP/SDK streams and metadata into a normalized `BlobMetadata` return object.
+- **Scaling & Failure Behavior:** Streaming adapters enforce bounded memory per request regardless of file size, enabling higher pod concurrency. If S3 returns HTTP `412 Precondition Failed` on `putIfAbsent`, `S3BlobAdapter` translates it into `BlobConflictError` so the caller immediately backs off without mistaking a race conflict for a transient network failure.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Interface & Abstraction Strategies"
+  caption="Match abstraction depth to volatility and failure isolation needs."
+>
+
+| Approach | Simplicity & Speed | Vendor Portability | Memory & Error Safety | Best Used When |
+| :--- | :--- | :--- | :--- | :--- |
+| **Direct Vendor SDK Calls** | Highest initially; zero wrapper code | Zero; SDK types spread across codebase | Poor; vendor errors & limits leak everywhere | Throwaway scripts, single-file internal tools |
+| **Shallow Mirror Wrapper** | Low value; still exposes vendor params & errors | Low; swapping vendor still breaks signature | Poor; passes raw vendor behaviors through | Anti-pattern—avoid duplicating SDK signatures |
+| **Deep Domain Port + ACL** | Moderate setup; ultra-clean domain callers | High; swap S3/GCS or Postgres/Fake in 1 adapter | High; normalized errors, streams, cancellation | Production I/O seams, PSPs, storage, queues |
+| **Over-Generic "Universal" Engine** | Low; complex config flags to mimic lowest common denominator | Moderate; often breaks on advanced features | Fragile; lowest-common-denominator compromises | Avoid unless building an actual multi-cloud SDK |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified industry practice:** **Go's standard library** famously demonstrates deep, minimal abstractions: `io.Reader` has a single method (`Read(p []byte) (n int, err error)`), yet composes effortlessly across HTTP bodies, gzip compression, encryption ciphers, and file descriptors. In payment architectures at companies like **Shopify** and **Adyen integrations**, teams explicitly build payment **Anti-Corruption Layers** normalizing dozens of PSP status codes into uniform states (`AUTHORIZED`, `CAPTURED`, `DECLINED_SOFT`, `DECLINED_HARD`) so retry engines never branch on vendor strings.
+- **Teaching simplification vs. production reality:** Classroom diagrams often draw one abstract `DatabaseRepository` promising you can "swap PostgreSQL for MongoDB in five minutes." In reality, relational transactions, indexing models, and aggregation semantics rarely swap transparently; the primary day-to-day payoff of ports in production is **isolating business logic from external SDK churn, enabling fast in-memory contract tests, and normalizing error/timeout behavior**.
+
+## Code / Pseudocode Example
+
+Below is a clean TypeScript implementation of a deep `BlobStoragePort` interface, normalized domain errors, an `S3LikeBlobAdapter` Anti-Corruption Layer, an `InMemoryBlobStore` fake, and a shared contract test runner.
+
+```ts
+export interface BlobMetadata {
+  readonly key: string;
+  readonly sizeBytes: number;
+  readonly contentType: string;
+  readonly versionTag: string;
+}
+
+export class BlobNotFoundError extends Error {
+  constructor(public readonly key: string) {
+    super(`Blob not found: ${key}`);
+    this.name = "BlobNotFoundError";
+  }
+}
+
+export class BlobAlreadyExistsError extends Error {
+  constructor(public readonly key: string) {
+    super(`Blob already exists: ${key}`);
+    this.name = "BlobAlreadyExistsError";
+  }
+}
+
+export class BlobTransientError extends Error {
+  constructor(
+    message: string,
+    public readonly retryable: boolean = true,
+  ) {
+    super(message);
+    this.name = "BlobTransientError";
+  }
+}
+
+export interface PutOptions {
+  readonly contentType: string;
+  readonly ifAbsent?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Deep, domain-owned port: zero vendor concepts (no S3 Bucket/ACL/ETag leakage).
+ */
+export interface BlobStoragePort {
+  put(key: string, payload: Uint8Array, options: PutOptions): Promise<BlobMetadata>;
+  get(key: string, signal?: AbortSignal): Promise<{ metadata: BlobMetadata; payload: Uint8Array }>;
+  delete(key: string, signal?: AbortSignal): Promise<void>;
+}
+
+/**
+ * Anti-Corruption Layer adapting an underlying raw vendor client into BlobStoragePort.
+ */
+export interface RawCloudBucketSdk {
+  putObject(req: { bucket: string; objectKey: string; body: Uint8Array; contentType: string; ifNoneMatch?: string; abortSignal?: AbortSignal }): Promise<{ etag: string }>;
+  getObject(req: { bucket: string; objectKey: string; abortSignal?: AbortSignal }): Promise<{ body: Uint8Array; contentType: string; etag: string }>;
+  deleteObject(req: { bucket: string; objectKey: string; abortSignal?: AbortSignal }): Promise<void>;
+}
+
+export class CloudBlobAdapter implements BlobStoragePort {
+  constructor(
+    private readonly sdk: RawCloudBucketSdk,
+    private readonly bucketName: string,
+  ) {}
+
+  async put(key: string, payload: Uint8Array, options: PutOptions): Promise<BlobMetadata> {
+    try {
+      const res = await this.sdk.putObject({
+        bucket: this.bucketName,
+        objectKey: key,
+        body: payload,
+        contentType: options.contentType,
+        ifNoneMatch: options.ifAbsent ? "*" : undefined,
+        abortSignal: options.signal,
+      });
+      return {
+        key,
+        sizeBytes: payload.byteLength,
+        contentType: options.contentType,
+        versionTag: res.etag,
+      };
+    } catch (err) {
+      throw this.mapVendorError(key, err);
+    }
+  }
+
+  async get(key: string, signal?: AbortSignal): Promise<{ metadata: BlobMetadata; payload: Uint8Array }> {
+    try {
+      const res = await this.sdk.getObject({
+        bucket: this.bucketName,
+        objectKey: key,
+        abortSignal: signal,
+      });
+      return {
+        metadata: {
+          key,
+          sizeBytes: res.body.byteLength,
+          contentType: res.contentType,
+          versionTag: res.etag,
+        },
+        payload: res.body,
+      };
+    } catch (err) {
+      throw this.mapVendorError(key, err);
+    }
+  }
+
+  async delete(key: string, signal?: AbortSignal): Promise<void> {
+    try {
+      await this.sdk.deleteObject({
+        bucket: this.bucketName,
+        objectKey: key,
+        abortSignal: signal,
+      });
+    } catch (err) {
+      const mapped = this.mapVendorError(key, err);
+      // Idempotent delete: missing key is not an error
+      if (mapped instanceof BlobNotFoundError) return;
+      throw mapped;
+    }
+  }
+
+  private mapVendorError(key: string, err: unknown): Error {
+    const code = (err as { code?: string; statusCode?: number })?.code;
+    const status = (err as { statusCode?: number })?.statusCode;
+    if (code === "NoSuchKey" || status === 404) return new BlobNotFoundError(key);
+    if (code === "PreconditionFailed" || status === 412) return new BlobAlreadyExistsError(key);
+    if (status === 429 || (status !== undefined && status >= 500)) {
+      return new BlobTransientError(`Transient blob store failure (${status})`);
+    }
+    return err instanceof Error ? err : new BlobTransientError("Unknown storage error", false);
+  }
+}
+
+/**
+ * In-memory implementation honoring identical contract semantics for fast unit tests.
+ */
+export class InMemoryBlobStore implements BlobStoragePort {
+  private readonly store = new Map<string, { metadata: BlobMetadata; payload: Uint8Array }>();
+  private seq = 0;
+
+  async put(key: string, payload: Uint8Array, options: PutOptions): Promise<BlobMetadata> {
+    if (options.signal?.aborted) throw new BlobTransientError("Request aborted", false);
+    if (options.ifAbsent && this.store.has(key)) {
+      throw new BlobAlreadyExistsError(key);
+    }
+    const metadata: BlobMetadata = {
+      key,
+      sizeBytes: payload.byteLength,
+      contentType: options.contentType,
+      versionTag: `v${++this.seq}`,
+    };
+    this.store.set(key, { metadata, payload: new Uint8Array(payload) });
+    return metadata;
+  }
+
+  async get(key: string, signal?: AbortSignal): Promise<{ metadata: BlobMetadata; payload: Uint8Array }> {
+    if (signal?.aborted) throw new BlobTransientError("Request aborted", false);
+    const entry = this.store.get(key);
+    if (!entry) throw new BlobNotFoundError(key);
+    return { metadata: entry.metadata, payload: new Uint8Array(entry.payload) };
+  }
+
+  async delete(key: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new BlobTransientError("Request aborted", false);
+    this.store.delete(key); // Idempotent delete matches CloudBlobAdapter contract
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `BlobStoragePort` accepts normalized domain inputs (`key`, `Uint8Array`, `PutOptions` with `ifAbsent` and `AbortSignal`) and returns normalized `BlobMetadata` or throws domain-specific exceptions (`BlobNotFoundError`, `BlobAlreadyExistsError`, `BlobTransientError`).
+- **Design rationale:** Notice how `CloudBlobAdapter.delete` normalizes S3's `NoSuchKey` into an idempotent no-op matching `InMemoryBlobStore.delete`. That eliminates subtle discrepancies between local tests and cloud behavior. Defensive byte copying (`new Uint8Array(payload)`) in `InMemoryBlobStore` prevents callers from mutating stored bytes after `put()`.
+- **Limitations:** For simplicity, this TypeScript example uses `Uint8Array` buffers; for multi-hundred-megabyte video or export blobs in production, `put` and `get` should accept and return `ReadableStream<Uint8Array>` (or `AsyncIterable<Uint8Array>`) so memory stays `O(chunkSize)` rather than `O(fileSize)`. Also, contract tests should verify both `InMemoryBlobStore` and `CloudBlobAdapter` against an emulated bucket in CI.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Leaking Vendor Exceptions Across an Interface Seam">
+If `BlobStoragePort` hides S3 parameter names cleanly but allows raw `S3ServiceException` objects to escape uncaught, every caller still has to import S3 types or check vendor error strings—defeating the entire abstraction.
+</Warning>
+
+- **Writing one interface per concrete class unconditionally:** Creating `IFoo` for a single stateless `FooHelper` adds click-through boilerplate with zero decoupling benefit.
+- **Ambiguous return semantics:** Mixing `return null`, `return undefined`, and `throw NotFoundError` inconsistently across repository methods forces defensive null-checks everywhere. Pick one clear contract convention per codebase.
+- **Ignoring cancellation and pagination in port design:** Designing `findAll(): Promise<Order[]>` without pagination cursors or `AbortSignal` becomes a ticking time bomb when a tenant hits 500,000 rows.
+
+## Failure Scenarios
+
+1. **Test Fake Divergence (`ifAbsent` Ignored):** A naive test mock ignores `options.ifAbsent` and silently overwrites keys, letting unit tests pass even though production's concurrent `putIfAbsent` duplicate-job guard throws `BlobAlreadyExistsError`. Mitigation: run a shared **Contract Test Suite** against both the fake and real adapter.
+2. **Unbounded Buffered Interface OOM:** Returning `Promise<Buffer>` instead of a stream causes pod memory exhaustion when users upload or export large media files concurrently. Mitigation: design streaming primitives into storage ports from the start whenever payload sizes are not strictly bounded.
+3. **Unmapped `429 Too Many Requests` Error:** An adapter treats an upstream `429` as a generic fatal error instead of a retryable `BlobTransientError`, causing batch exports to abort permanently instead of backing off. Mitigation: classify HTTP status codes explicitly inside the adapter's error mapper.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Which property distinguishes a 'deep abstraction' from a 'shallow abstraction'?"
+  options={[
+    "A deep abstraction has at least 15 methods covering every underlying SDK flag",
+    "A deep abstraction hides substantial operational complexity behind a small, intuitive, domain-focused interface",
+    "A deep abstraction uses at least three levels of class inheritance",
+    "A deep abstraction exposes raw SQL query strings so callers have maximum flexibility",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — A deep abstraction hides substantial operational complexity behind a small, intuitive, domain-focused interface.</strong></p>
+    <p>Adding dozens of pass-through methods (Option A) or raw SQL strings (Option D) pushes complexity onto every caller (making the abstraction shallow and leaky). Inheritance depth (Option C) increases coupling rather than abstraction depth.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="What problem does a Contract Test Suite solve when using fast in-memory fakes in unit tests alongside real Postgres or S3 adapters?"
+  >
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>In-memory fakes frequently diverge subtly from real storage engines—for example, handling case sensitivity, missing keys, <code>delete()</code> idempotency, null ordering, or conditional write conflicts differently. If business logic relies on a fake's behavior, unit tests pass while production fails.</p>
+    <p>A <strong>Contract Test Suite</strong> executes the exact same behavioral assertions against both the in-memory fake and the real adapter (in integration CI), guaranteeing both honor the exact same port contract.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Your checkout service integrates with PayPal and Stripe through a shared `PaymentPort` interface. However, callers inspect `result.rawGatewayPayload.stripeErrorCode` to decide whether to ask the user for a different card. What anti-pattern occurred, and how should you refactor `PaymentPort`?"
+  >
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Anti-pattern:</strong> A <strong>leaky abstraction</strong>—PayPal and Stripe adapter internals escaped through <code>rawGatewayPayload</code>, forcing business code to parse vendor-specific strings.</p>
+    <p><strong>Refactor:</strong> Build an Anti-Corruption Layer inside each PSP adapter that translates gateway failure reasons into a closed domain enum—such as <code>DECLINED_FIXABLE</code> (expired card, insufficient funds), <code>FRAUD_BLOCKED</code>, or <code>GATEWAY_TRANSIENT</code>—so checkout workflows handle all providers uniformly.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="design"
+  difficulty="advanced"
+  prompt="You are designing a `DistributedLockPort` interface backed by Redis (in production) and an in-memory map (in local tests). List the exact methods, parameters, and error/result types needed so callers cannot leak locks or ignore expiration."
+  >
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Contract design:</strong></p>
+    <p>1. <code>tryAcquire(resourceKey: string, ttlMs: number, signal?: AbortSignal): Promise&lt;LockLease | null&gt;</code> — returns an opaque <code>LockLease</code> carrying a fencing token (<code>fencingToken: bigint</code>) and unique <code>ownerToken</code>, or <code>null</code> if contested.</p>
+    <p>2. <code>LockLease.extend(ttlMs: number): Promise&lt;boolean&gt;</code> and <code>LockLease.release(): Promise&lt;void&gt;</code> — release requires matching <code>ownerToken</code> (Lua CAS check in Redis) so an expired lease holder cannot accidentally release a newer owner's lock.</p>
+    <p>3. Helper <code>withLock(key, ttlMs, fn)</code> guaranteeing <code>try / finally</code> release and raising <code>LockUnavailableError</code> vs <code>LockBackendTransientError</code> distinctly.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways>
+- Strive for **deep abstractions**: simple, domain-named interfaces hiding multipart I/O, retries, auth, and edge cases.
+- Use **Anti-Corruption Layers (ACLs)** at third-party boundaries to translate vendor payloads and errors into a clean domain taxonomy.
+- Design operational realities—**`AbortSignal` timeouts, streaming/pagination, and idempotency semantics**—into port signatures upfront.
+- Run a shared **Contract Test Suite** against both in-memory fakes and real adapters so tests never lie about production behavior.
+</KeyTakeaways>
