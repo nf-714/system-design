@@ -8,6 +8,8 @@ import {
   getLessonMap,
 } from "@/lib/curriculum";
 import { renderMdxContent } from "@/lib/mdx";
+import { breadcrumbJsonLd, lessonJsonLd, pageMetadata } from "@/lib/metadata";
+import { JsonLd } from "@/components/json-ld";
 import { ReadingProgress } from "@/components/layout/reading-progress";
 import { TableOfContents } from "@/components/layout/table-of-contents";
 import { LessonActions } from "@/components/course/lesson-actions";
@@ -35,10 +37,14 @@ export async function generateMetadata({
   const { courseSlug, moduleSlug, lessonSlug } = await params;
   const record = getLessonBySlug(courseSlug, moduleSlug, lessonSlug);
   if (!record) return {};
-  return {
-    title: record.meta.title,
-    description: record.meta.description,
-  };
+  const { meta } = record;
+  return pageMetadata({
+    title: meta.title,
+    context: meta.courseTitle,
+    description: meta.description,
+    path: meta.href,
+    article: { section: meta.moduleTitle, tags: meta.tags },
+  });
 }
 
 export default async function LessonPage({
@@ -75,6 +81,20 @@ export default async function LessonPage({
       <ReadingProgress />
       <div className="mx-auto flex max-w-[1140px] gap-10 px-4 py-8 sm:px-8 sm:py-10">
         <article className="enter-fade min-w-0 max-w-[760px] flex-1">
+          <JsonLd
+            nodes={[
+              lessonJsonLd(meta),
+              breadcrumbJsonLd([
+                { name: "Home", path: "/" },
+                { name: course.title, path: `/courses/${courseSlug}` },
+                {
+                  name: meta.moduleTitle,
+                  path: `/courses/${courseSlug}/${meta.moduleSlug}`,
+                },
+                { name: meta.title, path: meta.href },
+              ]),
+            ]}
+          />
           <header className="space-y-4 border-b border-line pb-7">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2 text-[13px] text-muted">

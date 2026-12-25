@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowRight } from "lucide-react";
+import { JsonLd } from "@/components/json-ld";
 import { LessonList } from "@/components/course/lesson-list";
 import { ModuleIcon } from "@/components/course/module-meta";
 import {
@@ -10,6 +11,7 @@ import {
   getNavModules,
 } from "@/lib/curriculum";
 import { renderMdxContent } from "@/lib/mdx";
+import { breadcrumbJsonLd, pageMetadata } from "@/lib/metadata";
 
 export function generateStaticParams() {
   return getAllCourses().flatMap((course) =>
@@ -26,12 +28,15 @@ export async function generateMetadata({
   params: Promise<{ courseSlug: string; moduleSlug: string }>;
 }) {
   const { courseSlug, moduleSlug } = await params;
-  const mod = getModuleBySlug(courseSlug, moduleSlug);
-  if (!mod) return {};
-  return {
+  const course = getAllCourses().find((c) => c.slug === courseSlug);
+  const mod = course ? getModuleBySlug(courseSlug, moduleSlug) : null;
+  if (!course || !mod) return {};
+  return pageMetadata({
     title: `Module ${mod.order}: ${mod.title}`,
+    context: course.title,
     description: mod.description,
-  };
+    path: `/courses/${courseSlug}/${mod.slug}`,
+  });
 }
 
 export default async function ModulePage({
@@ -54,6 +59,15 @@ export default async function ModulePage({
 
   return (
     <div className="mx-auto max-w-4xl px-5 pb-20 pt-10 sm:px-8 sm:pt-14">
+      <JsonLd
+        nodes={[
+          breadcrumbJsonLd([
+            { name: "Home", path: "/" },
+            { name: course.title, path: `/courses/${courseSlug}` },
+            { name: mod.title, path: `/courses/${courseSlug}/${mod.slug}` },
+          ]),
+        ]}
+      />
       <header className="enter">
         <div className="flex items-center gap-5">
           <span className="flex size-12 shrink-0 items-center justify-center rounded-full bg-raised text-accent ring-1 ring-line">

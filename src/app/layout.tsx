@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist, Geist_Mono, Geist_Pixel } from "next/font/google";
 import "./globals.css";
 import { getNavCourses } from "@/lib/curriculum";
+import { SITE_DESCRIPTION, SITE_NAME, SITE_URL } from "@/lib/metadata";
 import { ThemeProvider } from "@/components/providers/theme-provider";
 import { ProgressProvider } from "@/components/providers/progress-provider";
 import { SiteShell } from "@/components/layout/site-shell";
@@ -23,12 +24,14 @@ const geistPixel = Geist_Pixel({
 });
 
 export const metadata: Metadata = {
+  metadataBase: SITE_URL,
+  applicationName: SITE_NAME,
   title: {
-    default: "Engineering Curriculum — Interactive Self-Hosted Courses",
-    template: "%s | Engineering Curriculum",
+    default: `${SITE_NAME} — Interactive Self-Hosted Courses`,
+    template: `%s | ${SITE_NAME}`,
   },
-  description:
-    "Self-hosted, first-principles engineering courses: system design, distributed systems, and data-intensive application architecture with worked examples, diagrams, and practice questions.",
+  description: SITE_DESCRIPTION,
+  category: "education",
 };
 
 const themeInitScript = `

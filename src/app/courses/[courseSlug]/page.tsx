@@ -8,8 +8,15 @@ import {
   getCourseManifest,
   getNavModules,
 } from "@/lib/curriculum";
+import {
+  breadcrumbJsonLd,
+  courseJsonLd,
+  pageMetadata,
+  SITE_NAME,
+} from "@/lib/metadata";
 import { ContinueCard } from "@/components/course/continue-card";
 import { ModuleList } from "@/components/course/module-list";
+import { JsonLd } from "@/components/json-ld";
 import { HeroGlow } from "@/components/layout/hero-glow";
 
 export function generateStaticParams() {
@@ -24,7 +31,12 @@ export async function generateMetadata({
   const { courseSlug } = await params;
   const course = getAllCourses().find((c) => c.slug === courseSlug);
   if (!course) return {};
-  return { title: course.title, description: course.subtitle };
+  return pageMetadata({
+    title: course.title,
+    context: SITE_NAME,
+    description: course.subtitle,
+    path: `/courses/${course.slug}`,
+  });
 }
 
 export default async function CoursePage({
@@ -49,6 +61,26 @@ export default async function CoursePage({
     <>
       <HeroGlow />
       <div className="mx-auto max-w-4xl px-5 pb-20 pt-14 sm:px-8 sm:pt-20">
+        <JsonLd
+          nodes={[
+            courseJsonLd({
+              title: course.title,
+              description: course.subtitle,
+              path: `/courses/${courseSlug}`,
+              hours: totalHours,
+              objectives: manifest.objectives,
+              modules: modules.map((mod) => ({
+                title: mod.title,
+                description: mod.description,
+                hours: mod.estimatedHours,
+              })),
+            }),
+            breadcrumbJsonLd([
+              { name: "Home", path: "/" },
+              { name: course.title, path: `/courses/${courseSlug}` },
+            ]),
+          ]}
+        />
         <header className="enter">
           <h1 className="font-display text-4xl leading-[1.05] text-balance text-fg sm:text-5xl">
             {/* Keep hyphenated words such as "Data-Intensive" on one line. */}

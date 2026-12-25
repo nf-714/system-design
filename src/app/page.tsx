@@ -2,6 +2,14 @@ import { ContinueCard } from "@/components/course/continue-card";
 import { CourseCard } from "@/components/course/course-card";
 import { HeroGlow } from "@/components/layout/hero-glow";
 import { getNavCourses } from "@/lib/curriculum";
+import { pageMetadata, SITE_DESCRIPTION, SITE_NAME } from "@/lib/metadata";
+
+export const metadata = pageMetadata({
+  title: SITE_NAME,
+  context: "System Design and Data-Intensive Applications",
+  description: SITE_DESCRIPTION,
+  path: "/",
+});
 
 const LEARNING_PATH = [
   {
