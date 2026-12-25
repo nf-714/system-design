@@ -23,23 +23,35 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Every resilience pattern in this course—replication (`/courses/system-design/03-databases/replication`), failover (`/courses/system-design/05-distributed-systems/failover`), circuit breakers—assumes the system keeps running through *component* failures. **Disaster recovery (DR)** answers the harder question: what happens when an entire region, an entire dataset, or an entire business function is lost? A cloud region goes dark, a bad migration truncates a core table, or a ransomware operator encrypts every reachable copy of your data.
+Every resilience pattern in this course assumes the system keeps running through *component* failures. That includes replication (`/courses/system-design/03-databases/replication`), failover (`/courses/system-design/05-distributed-systems/failover`), and circuit breakers.
+
+**Disaster recovery (DR)** answers the harder question: what happens when an entire region, an entire dataset, or an entire business function is lost? A cloud region goes dark, a bad migration truncates a core table, or a ransomware operator encrypts every reachable copy of your data.
 
 DR planning is not primarily about technology. It is about two numbers agreed with the business, and an architecture whose cost is justified by those numbers:
 
 - **RPO — Recovery Point Objective:** how much *data loss* is acceptable, measured as the age of the newest recoverable data point. An RPO of 15 minutes means a disaster may cost at most the last 15 minutes of writes.
 - **RTO — Recovery Time Objective:** how much *downtime* is acceptable from disaster strike to service restored.
 
-Everything else—the backup cadence, the replication topology, the standing compute in the second region—is an engineering consequence of these two numbers and the money the business is willing to spend to meet them.
+Everything else is an engineering consequence of these two numbers and the money the business is willing to spend to meet them. That includes the backup cadence, the replication topology, and the standing compute in the second region.
 
 ## The Problem Before the Solution
 
 A marketplace platform runs entirely in `us-east-1`: a 5 TB PostgreSQL primary with synchronous in-region replicas, daily 2 a.m. snapshots to S3, and a documented "restore procedure" that has never been executed. The team is proud of its replication: three replicas, automatic failover, sub-minute promotion. Then two separate disasters hit in one year:
 
-1. **The region outage.** A control-plane incident takes the region down for 6 hours. The replicas were *in* the region. The nightly snapshot exists in S3, but there is no compute, network, or DNS footprint anywhere else; by the time someone manually provisions a minimal stack in `us-west-2` from scratch, restores 5 TB (taking hours at achievable throughput), repoints DNS, and smoke-tests, the platform has been dark for 11 hours—and everything written since 2 a.m. is gone.
-2. **The DROP TABLE.** A migrations script with a fat-fingered `WHERE` deletes 40 million order rows at 3:47 p.m. Synchronous replication did its job perfectly: the deletion replicated to all three replicas within 200 ms. The nightly backup can restore the data—but only as of 2 a.m., losing 14 hours of orders, and nobody has ever tested a point-in-time restore, so the first attempt fails on a version mismatch.
+1. **The region outage.** A control-plane incident takes the region down for 6 hours. The replicas were *in* the region. The nightly snapshot exists in S3, but there is no compute, network, or DNS footprint anywhere else. Someone must manually:
+   - Provision a minimal stack in `us-west-2` from scratch.
+   - Restore 5 TB (taking hours at achievable throughput).
+   - Repoint DNS and smoke-test.
 
-The two disasters break different assumptions. Replication was useless against the second (it replicated the damage with enthusiasm) and useless against the first (it shared the blast radius). Backups were the only defense against the second, and untested backups are indistinguishable from hope. DR design means deciding, in advance, which disasters you are defending against and what each defense costs.
+   By then the platform has been dark for 11 hours, and everything written since 2 a.m. is gone.
+2. **The DROP TABLE.** A migrations script with a fat-fingered `WHERE` deletes 40 million order rows at 3:47 p.m. Synchronous replication did its job perfectly: the deletion replicated to all three replicas within 200 ms. The nightly backup can restore the data, but only as of 2 a.m., losing 14 hours of orders. Nobody has ever tested a point-in-time restore, so the first attempt fails on a version mismatch.
+
+The two disasters break different assumptions:
+
+- **Replication** was useless against the second (it replicated the damage with enthusiasm) and useless against the first (it shared the blast radius).
+- **Backups** were the only defense against the second, and untested backups are indistinguishable from hope.
+
+DR design means deciding, in advance, which disasters you are defending against and what each defense costs.
 
 ## First-Principles Explanation
 
@@ -55,12 +67,43 @@ Once the numbers exist, every technology choice becomes a derivation:
 `Achievable RPO` is bounded by how frequently data leaves the blast radius (archive interval, cross-region replication lag).
 `Achievable RTO` is bounded by detection time + human decision time + infrastructure provisioning + data restore + DNS cutover + validation.
 
+```pixel
+title: How much you lose and how long you wait
+b = db 0,0.8 Last backup
+x = server 1.4,0.8 Disaster
+r = server 2.8,0.8 Back online
+p = bar 0.7,2.4 Data lost {0/6}
+t = bar 2.1,2.4 Time down {0/6}
+b -- x
+x -- r
+# A backup is taken | At midnight, everything is safely copied.
+@b ok "00:00"
+# Disaster at 6 am | Six hours of new orders exist only on the machine that just died.
+b > x: 6 h of orders
+@x off "06:00"
+# RPO looks backwards | How much data may we lose? Here it is six hours. To lose less, copy more often.
+@p bad "RPO: 6 h" 6
+# RTO looks forwards | How long until we work again? Rebuilding takes two hours here. To be quicker, keep a standby running.
+x > r: restore, 2 h
+@r ok "08:00"
+@t warn "RTO: 2 h" 2
+# Two separate bills | Frequent copies lower the first number. Ready spare machines lower the second. The business decides what each is worth.
+@p ok "copy often" 1
+@t ok "keep spare ready" 1
+```
+
 ### 2. Replication and Backups Defend Against Different Disasters
 
 This is the single most misunderstood DR principle. The two mechanisms sit at opposite corners of a fault matrix:
 
-- **Replication** copies writes *live* to another machine or region. It defends against **hardware loss**—a dead disk, a dead node, a dead AZ—because the surviving copy is current to within replication lag (typically seconds). But because it copies writes *as they happen*, it also copies **logical damage**—`DROP TABLE`, a corrupting bug, a ransomware encryption—just as faithfully, within seconds. Replication minimizes both RPO and RTO for *physical* disasters.
-- **Backup** copies data *periodically* to immutable, ideally air-gapped storage (object storage with retention locks, per the encryption lesson's WORM ideas at `/courses/system-design/07-security-reliability/encryption-in-transit-and-at-rest`). It defends against **logical and human disasters**—corruption, accidental deletion, ransomware—precisely because it is *behind* and *immutable*: the 2 a.m. copy cannot be reached by the 3:47 p.m. mistake. Backups trade worse RPO for immunity to everything the live system does.
+- **Replication** copies writes *live* to another machine or region.
+  - It defends against **hardware loss** (a dead disk, a dead node, a dead AZ), because the surviving copy is current to within replication lag (typically seconds).
+  - But it copies writes *as they happen*. So it also copies **logical damage** (`DROP TABLE`, a corrupting bug, a ransomware encryption) just as faithfully, within seconds.
+
+  Replication minimizes both RPO and RTO for *physical* disasters.
+- **Backup** copies data *periodically* to immutable, ideally air-gapped storage. That means object storage with retention locks, per the encryption lesson's WORM ideas at `/courses/system-design/07-security-reliability/encryption-in-transit-and-at-rest`.
+  - It defends against **logical and human disasters** (corruption, accidental deletion, ransomware) precisely because it is *behind* and *immutable*. The 2 a.m. copy cannot be reached by the 3:47 p.m. mistake.
+  - Backups trade worse RPO for immunity to everything the live system does.
 
 The design rule: **you need both, and you must know which disaster invokes which mechanism.** Hardware failure invokes promotion of a replica (minutes). Corruption invokes point-in-time restore from backups (hours). A region loss invokes the whole multi-region playbook.
 
@@ -96,7 +139,11 @@ A backup program has two untested properties until proven otherwise: the data re
 - **Automate restore validation:** checksums, row counts, application smoke tests against the restored copy—recorded as metrics.
 - **Keep an RPO monitor:** continuously measure `now − newest restorable point` (the timestamp of the latest archived WAL/snapshot). If archiving stalls, your *actual* RPO silently degrades from minutes to hours while dashboards stay green.
 
-The 3-2-1 rule remains the baseline for backup copies: at least **3** copies of the data, on at least **2** different storage systems/media, with at least **1** copy off-site and immutable (retention-locked object storage is the modern air gap).
+The 3-2-1 rule remains the baseline for backup copies:
+
+- At least **3** copies of the data.
+- On at least **2** different storage systems/media.
+- With at least **1** copy off-site and immutable (retention-locked object storage is the modern air gap).
 
 ## Practical Worked Examples
 
@@ -171,7 +218,7 @@ Build a DR plan that matches the marketplace platform to its business numbers in
 
 1. **Set RPO/RTO per data domain with the business.** Orders and payments: RPO 5 min, RTO 45 min. Product catalog (rebuildable from vendors): RPO 24 h, RTO 4 h. Analytics (recomputable): RPO 7 days. Not all data deserves the same tier—this triage alone cuts DR cost dramatically.
 2. **Separate the two defense mechanisms explicitly.** Hardware/AZ/region loss is handled by cross-region replication (per the replication lesson); corruption/deletion/ransomware is handled by immutable, retention-locked backups with PITR. Document which disaster invokes which playbook.
-3. **Pick the multi-region tier per the RTO chain.** With an RTO of 45 minutes, warm standby is the natural fit (the worked example shows pilot light cannot reliably hit it, and active-active doubles cost for an RTO the business does not need for this service).
+3. **Pick the multi-region tier per the RTO chain.** With an RTO of 45 minutes, warm standby is the natural fit. The worked example shows pilot light cannot reliably hit it. Active-active doubles cost for an RTO the business does not need for this service.
 4. **Engineer the data path for the RPO.** Stream WAL to the standby region continuously; archive the same WAL to immutable object storage every few minutes with retention locks. Monitor `now − newest restorable point` as a first-class SLO metric with an alert when it exceeds 10 minutes.
 5. **Pre-execute every human decision.** Write the failover runbook (per the incident response lesson) with exact commands, DNS changes, and validation steps; pre-agree the declare-failover criteria so 3 a.m. execution requires no judgment calls. Automate what you can, script the rest.
 6. **Drill quarterly and publish the numbers.** Restore 5 TB into a temporary environment; measure wall-clock against the RTO; run row-count and application-level validation; file gaps as engineering work. An untested plan is a hypothesis.
@@ -194,6 +241,7 @@ flowchart LR
   StandbyDB -->|"on failover: promote + scale compute to 100%"| Standby
   Primary -.->|"corruption scenario: restore + WAL replay to second before damage"| Backup
 ```
+
 </ArchitectureDiagram>
 
 <ArchitectureDiagram
@@ -247,8 +295,8 @@ flowchart TD
 
 ## Real-World Engineering Context
 
-- **Verified — AWS DR tiers:** AWS documents pilot light, warm standby, and multi-site active-active as its canonical DR patterns with the same RTO/cost progression described here, and its managed databases (RDS, Aurora) expose PITR and cross-region snapshot copy as first-class features.
-- **Verified — the Google Apps contextual event:** Google's 2011 Gmail incident (a storage software update bug combined with a tape-restore) is a landmark case: recovery came from *tape backups*—multiple generations of them—taking days, precisely because replication had propagated the damage. It is the canonical demonstration that replication alone cannot defend against logical corruption, and it reshaped industry attitudes toward backup generational diversity.
+- **Verified — AWS DR tiers:** AWS documents pilot light, warm standby, and multi-site active-active as its canonical DR patterns, with the same RTO/cost progression described here. Its managed databases (RDS, Aurora) expose PITR and cross-region snapshot copy as first-class features.
+- **Verified — the Google Apps contextual event:** Google's 2011 Gmail incident (a storage software update bug combined with a tape-restore) is a landmark case. Recovery came from *tape backups*, multiple generations of them, and took days, precisely because replication had propagated the damage. It is the canonical demonstration that replication alone cannot defend against logical corruption. It reshaped industry attitudes toward backup generational diversity.
 - **Verified — PostgreSQL PITR:** Postgres continuous archiving (`archive_command` / `pgBackRest` / WAL-G) with `recovery_target_time` is the standard open-source implementation of snapshot-plus-WAL point-in-time recovery used at scale.
 - **Teaching simplification:** our warm standby streams WAL from a single primary. Very large systems partition by domain or shard across multiple region-pairs, and route user traffic with latency-based global DNS, trading per-domain simplicity for fleet orchestration.
 
@@ -322,9 +370,14 @@ function evaluateDrill(result: DrillResult, rtoTargetMs: number): string {
 
 ### How This Code Works and Its Limitations
 
-- **Inputs & outputs:** `RpoMonitor.check` computes the distance between now and the newest restorable point (the WAL archive frontier) and alerts when it exceeds the target; `evaluateDrill` turns a timed restore exercise into a pass/fail against the RTO with validation gates.
+- **Inputs & outputs:**
+  - `RpoMonitor.check` computes the distance between now and the newest restorable point (the WAL archive frontier). It alerts when that distance exceeds the target.
+  - `evaluateDrill` turns a timed restore exercise into a pass/fail against the RTO with validation gates.
 - **Design rationale:** both functions enforce the lesson's core discipline—DR properties must be *measured continuously or periodically*, never assumed. The RPO monitor is the data-layer analog of the monitoring lesson's dead-man's switch: silent stalls are the failure mode that matters.
-- **Limitations:** the real frontier computation must consider archive lag on *every* database and shard, not one; drill validation should include application-level semantic checks (referential integrity, sequence state), and full drills need an isolated network so a restore cannot touch production consumers.
+- **Limitations:**
+  - The real frontier computation must consider archive lag on *every* database and shard, not one.
+  - Drill validation should include application-level semantic checks (referential integrity, sequence state).
+  - Full drills need an isolated network so a restore cannot touch production consumers.
 
 ## Common Mistakes and Misconceptions
 
@@ -340,8 +393,14 @@ Synchronous replication faithfully copies your worst mistake in under a second. 
 ## Failure Scenarios
 
 1. **Ransomware with backup deletion:** operators compromise a production admin identity, encrypt the primary, then delete reachable snapshots using the same credentials. **Mitigation:** immutable retention-locked storage with a separate restore-only credential path; backups encrypted, off-site, and deletion-protected by policy the production identity cannot override.
-2. **Standby that never actually worked:** two years of "we have a warm standby" ends when the first real failover discovers the replication channel silently broke eight months ago (monitoring gap) and the standby holds 8-month-old data. **Mitigation:** replication lag as a paged SLO metric plus periodic *real* failover rehearsals with canary traffic through the standby region.
-3. **Cross-region WAL backlog during a regional degradation:** the network path to region 2 degrades to 10% throughput; WAL archiving falls behind faster than it can catch up, silently inflating true RPO from minutes to hours. **Mitigation:** the RPO monitor (above) with a burn-rate-style alert on backlog growth, and enough archiver parallelism to catch up within one window.
+2. **Standby that never actually worked:**
+   - **Cause:** the replication channel silently broke eight months ago (monitoring gap).
+   - **Effect:** two years of "we have a warm standby" ends when the first real failover discovers it, and the standby holds 8-month-old data.
+   - **Mitigation:** replication lag as a paged SLO metric plus periodic *real* failover rehearsals with canary traffic through the standby region.
+3. **Cross-region WAL backlog during a regional degradation:**
+   - **Cause:** the network path to region 2 degrades to 10% throughput, and WAL archiving falls behind faster than it can catch up.
+   - **Effect:** true RPO silently inflates from minutes to hours.
+   - **Mitigation:** the RPO monitor (above) with a burn-rate-style alert on backlog growth, and enough archiver parallelism to catch up within one window.
 
 ## Knowledge Checks
 
@@ -360,7 +419,8 @@ Synchronous replication faithfully copies your worst mistake in under a second. 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B.</strong></p>
-    <p>Replication defends against <em>physical</em> loss by keeping copies current—and its greatest strength is its greatest weakness: it copies <em>logical</em> damage (deletions, corruption, encryption) with sub-second fidelity to every replica, including the cross-region one. The only copy immune to the midday mistake is the immutable nightly snapshot in retention-locked storage. Backups and replication are complementary defenses against different disaster classes; removing either leaves a hole the other cannot fill.</p>
+    <p>Replication defends against <em>physical</em> loss by keeping copies current. Its greatest strength is its greatest weakness: it copies <em>logical</em> damage (deletions, corruption, encryption) with sub-second fidelity to every replica, including the cross-region one. The only copy immune to the midday mistake is the immutable nightly snapshot in retention-locked storage.</p>
+    <p>Backups and replication are complementary defenses against different disaster classes. Removing either leaves a hole the other cannot fill.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -372,7 +432,11 @@ Synchronous replication faithfully copies your worst mistake in under a second. 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>RPO</strong> (Recovery Point Objective) is the maximum acceptable age of recoverable data—the worst-case window of writes that may be permanently lost in a disaster. <strong>RTO</strong> (Recovery Time Objective) is the maximum acceptable time from disaster strike to service restored.</p>
-    <p>For the orders database, each hour of unrecoverable writes is roughly <code>8,000 × $42 = $336,000</code> of real transactions gone forever, so an RPO measured in minutes (continuous WAL archiving) is economically mandatory. The analytics warehouse is recomputable from raw event logs: an RPO of days costs only recompute time, not business data. Strict RPO/RTO tiers should track the irreversibility of the data, which is why DR plans tier their domains.</p>
+    <ul>
+      <li><strong>Orders database:</strong> each hour of unrecoverable writes is roughly <code>8,000 × $42 = $336,000</code> of real transactions gone forever. An RPO measured in minutes (continuous WAL archiving) is economically mandatory.</li>
+      <li><strong>Analytics warehouse:</strong> it is recomputable from raw event logs. An RPO of days costs only recompute time, not business data.</li>
+    </ul>
+    <p>Strict RPO/RTO tiers should track the irreversibility of the data, which is why DR plans tier their domains.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -383,8 +447,19 @@ Synchronous replication faithfully copies your worst mistake in under a second. 
   prompt="Your platform runs single-region with nightly snapshots and a stated 1-hour RTO. A quarterly drill reveals: restore of 5 TB took 4.5 hours, WAL replay to the pre-incident second added 3 hours, DNS repointing took 30 minutes because of a 5-minute TTL with slow propagation, and validation took 45 minutes. Recommend a cost-conscious architecture and cadence change that plausibly hits a 45-minute RTO for region loss, and state what RTO remains for corruption."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>For region loss:</strong> move to <strong>warm standby</strong>: stream WAL continuously to a second region (RPO of seconds for physical disaster), keep a full application stack at ~20% compute there, and pre-script the failover. The RTO chain becomes: detect/decide (15 min) + scale standby (10 min) + promote replica (5 min) + DNS drain at a 60 s TTL (5 min) + validation (10 min) = <strong>~45 minutes</strong>—hitting the target without doubling cost the way active-active would.</p>
-    <p><strong>For corruption:</strong> restore-from-backup remains the mechanism, and its RTO stays in hours by nature (snapshot restore + WAL replay are data-size-bound). The drill exposed the two levers: parallel restore (per-shard workers) and designing the WAL archive for parallel replay, plus keeping the snapshot cadence tight so replay windows stay short. The honest design documents two RTOs: 45 minutes for region loss, several hours for corruption—and prices the quarterly drill that verifies both.</p>
+    <p><strong>For region loss:</strong> move to <strong>warm standby</strong>:</p>
+    <ul>
+      <li>Stream WAL continuously to a second region (RPO of seconds for physical disaster).</li>
+      <li>Keep a full application stack at ~20% compute there.</li>
+      <li>Pre-script the failover.</li>
+    </ul>
+    <p>The RTO chain becomes: detect/decide (15 min) + scale standby (10 min) + promote replica (5 min) + DNS drain at a 60 s TTL (5 min) + validation (10 min) = <strong>~45 minutes</strong>. This hits the target without doubling cost the way active-active would.</p>
+    <p><strong>For corruption:</strong> restore-from-backup remains the mechanism, and its RTO stays in hours by nature (snapshot restore + WAL replay are data-size-bound). The drill exposed the levers:</p>
+    <ul>
+      <li>Parallel restore (per-shard workers).</li>
+      <li>Designing the WAL archive for parallel replay, plus keeping the snapshot cadence tight so replay windows stay short.</li>
+    </ul>
+    <p>The honest design documents two RTOs: 45 minutes for region loss, several hours for corruption. It also prices the quarterly drill that verifies both.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -397,7 +472,13 @@ Synchronous replication faithfully copies your worst mistake in under a second. 
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>(a) Worst case = a full 24-hour snapshot interval: <code>1.2 GB/min × 1,440 min = 1,728 GB</code> potentially lost.</p>
     <p>(b) With 5-minute WAL archiving, the worst case is one archive interval: <code>1.2 GB/min × 5 min = 6 GB</code>—a 288× improvement in the loss bound.</p>
-    <p>Corruption recovery (b), disaster 6 h after snapshot: WAL generated = <code>1.2 × 360 = 432 GB</code>. Replay time = <code>432 ÷ 50 GB/hr = 8.64 hr</code> single-threaded, on top of snapshot restore time—so total recovery = snapshot restore + ~8.6 h of replay. The lesson: archiving cadence sets RPO, but <em>replay throughput</em> sets corruption RTO; a tight cadence alone does not make recovery fast.</p>
+    <p>Corruption recovery (b), disaster 6 h after snapshot:</p>
+    <ul>
+      <li>WAL generated = <code>1.2 × 360 = 432 GB</code>.</li>
+      <li>Replay time = <code>432 ÷ 50 GB/hr = 8.64 hr</code> single-threaded, on top of snapshot restore time.</li>
+      <li>So total recovery = snapshot restore + ~8.6 h of replay.</li>
+    </ul>
+    <p>The lesson: archiving cadence sets RPO, but <em>replay throughput</em> sets corruption RTO. A tight cadence alone does not make recovery fast.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

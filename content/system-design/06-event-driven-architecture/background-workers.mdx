@@ -22,9 +22,20 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Almost every platform you use hides a second computer system behind its API. A video site accepts your upload in two seconds, but the 1080p rendition you watch an hour later was produced by a fleet of transcoding workers. A marketplace shows product thumbnails milliseconds after a seller hits publish, but those thumbnails were rendered by background jobs, not the publish request. A password reset email arrives minutes after you click the button, sent by a worker that never touched your HTTP request.
+Almost every platform you use hides a second computer system behind its API:
 
-A **background worker** is a dedicated process whose only job is to consume units of asynchronous work (**jobs**) from a queue, execute them, and acknowledge completion. A **worker pool** is a group of such processes, usually identical and interchangeable, competing for jobs. The previous lessons built the transport: [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues) covered the durable broker, leases, and competing consumers, and [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees) covered at-least-once delivery plus idempotent processing. This lesson is about everything above the transport: the job lifecycle, worker crash safety, retry design, and how the pool grows and shrinks with demand.
+- A video site accepts your upload in two seconds. The 1080p rendition you watch an hour later was produced by a fleet of transcoding workers.
+- A marketplace shows product thumbnails milliseconds after a seller hits publish. Those thumbnails were rendered by background jobs, not the publish request.
+- A password reset email arrives minutes after you click the button. It was sent by a worker that never touched your HTTP request.
+
+A **background worker** is a dedicated process whose only job is to consume units of asynchronous work (**jobs**) from a queue, execute them, and acknowledge completion. A **worker pool** is a group of such processes, usually identical and interchangeable, competing for jobs.
+
+The previous lessons built the transport:
+
+- [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues) covered the durable broker, leases, and competing consumers.
+- [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees) covered at-least-once delivery plus idempotent processing.
+
+This lesson is about everything above the transport: the job lifecycle, worker crash safety, retry design, and how the pool grows and shrinks with demand.
 
 ## The Problem Before the Solution
 
@@ -38,9 +49,15 @@ The naive implementation puts everything in the `POST /videos` request handler:
 4. Send the notification email through the provider API.
 5. Return `201 Created`.
 
-This design fails before it starts. Load balancers and HTTP clients time out at 30–60 seconds; a request that takes 15 minutes is not a request anymore, it is an outage with a URL. Even if you raised every timeout, 100 concurrent uploads would pin 1,500 CPU-minutes of `ffmpeg` inside your API fleet, evicting everything else the API does. And when the deployment system restarts the API pods — which happens daily — every in-flight transcode dies with the process and starts over.
+This design fails before it starts, for three reasons:
 
-The second naive attempt is only slightly better: the API handler spawns an in-process background thread (or a `goroutine`, or enqueues into an in-memory task list) and returns `202 Accepted` immediately. The user experience is fixed, but durability is not: threads die with their process, in-memory queues vanish on restart, and a node that runs out of memory takes its half-finished transcodes with it. The 2 AM question "which of the 4,000 uploads from yesterday are still not processed, and why?" has no answer because no durable record of job state exists anywhere.
+- **Timeouts:** load balancers and HTTP clients time out at 30–60 seconds. A request that takes 15 minutes is not a request anymore; it is an outage with a URL.
+- **CPU:** even if you raised every timeout, 100 concurrent uploads would pin 1,500 CPU-minutes of `ffmpeg` inside your API fleet, evicting everything else the API does.
+- **Deploys:** when the deployment system restarts the API pods, which happens daily, every in-flight transcode dies with the process and starts over.
+
+The second naive attempt is only slightly better. The API handler spawns an in-process background thread (or a `goroutine`, or enqueues into an in-memory task list) and returns `202 Accepted` immediately.
+
+The user experience is fixed, but durability is not. Threads die with their process, and in-memory queues vanish on restart. A node that runs out of memory takes its half-finished transcodes with it. No durable record of job state exists anywhere. So the 2 AM question "which of the 4,000 uploads from yesterday are still not processed, and why?" has no answer.
 
 What is missing is a durable unit of work whose lifecycle outlives any single process: the **job**.
 
@@ -80,7 +97,12 @@ CREATE TABLE jobs (
 
 The payload should be a **claim-check pointer** (`s3://raw-videos/vid_9821.mp4`), never the media itself — [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues) showed why passing 12 MB blobs through a broker saturates network and memory.
 
-Why persist a job row when the queue already stores the message? Because queues are deliberately minimal storage: a queue tells you a message exists and how many times it was delivered, but it cannot answer "show me every failed transcode job from yesterday with the error message and progress percentage." A database job table is queryable, indexable, and joinable with domain tables (`videos`, `users`). The queue carries the *trigger*; the job table carries the *state and observability*. The two stay consistent because the producer writes them together: insert the `videos` row, insert the `jobs` row, and insert the outbox row in one ACID transaction, then let the outbox relay publish to the broker — the [Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/event-driven-architecture) lesson covers that relay in detail.
+Why persist a job row when the queue already stores the message? Because queues are deliberately minimal storage.
+
+- **The queue** tells you a message exists and how many times it was delivered. It cannot answer "show me every failed transcode job from yesterday with the error message and progress percentage."
+- **A database job table** is queryable, indexable, and joinable with domain tables (`videos`, `users`).
+
+The queue carries the *trigger*; the job table carries the *state and observability*. The two stay consistent because the producer writes them together. It inserts the `videos` row, the `jobs` row, and the outbox row in one ACID transaction, then lets the outbox relay publish to the broker. The [Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/event-driven-architecture) lesson covers that relay in detail.
 
 ### The Job State Machine
 
@@ -102,15 +124,61 @@ stateDiagram-v2
 
 Three details separate a toy implementation from a production one:
 
-- **Leased is distinct from Running.** The lease is the broker's promise that nobody else will receive the message for the visibility window; Running is the worker's admission that it began executing. Keeping both lets you distinguish "the job is executing" from "the message was delivered but the worker has not loaded it yet" — the difference matters when diagnosing stalled workers.
-- **Completed and Dead are the only terminal states.** A job that exits Running via a transient error (a downstream API timeout) goes to RetryScheduled with an incremented attempt counter; only after `attempts` reaches `max_attempts` does it become Dead, which moves the message to a dead-letter queue for human or automated triage — the subject of the next lesson, [Dead-Letter Queues](/courses/system-design/06-event-driven-architecture/dead-letter-queues).
+- **Leased is distinct from Running.**
+  - The lease is the broker's promise that nobody else will receive the message for the visibility window.
+  - Running is the worker's admission that it began executing.
+
+  Keeping both lets you distinguish "the job is executing" from "the message was delivered but the worker has not loaded it yet." The difference matters when diagnosing stalled workers.
+- **Completed and Dead are the only terminal states.** A job that exits Running via a transient error (a downstream API timeout) goes to RetryScheduled with an incremented attempt counter. Only after `attempts` reaches `max_attempts` does it become Dead. That moves the message to a dead-letter queue for human or automated triage, the subject of the next lesson, [Dead-Letter Queues](/courses/system-design/06-event-driven-architecture/dead-letter-queues).
 - **Lease expiry is a transition, not a failure.** When a worker crashes, the broker flips the message back to visible and the job re-enters Queued automatically. Recovery is structural, not an exception handler.
 
 ### Leases, Heartbeats, and Long Jobs
 
-The lease mechanics come straight from [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues): receive under a visibility timeout, acknowledge after the work is durably done. Workers add one crucial extension: the **heartbeat**. A 15-minute transcode cannot use a 30-second visibility timeout, and a 15-minute visibility timeout delays crash recovery badly. The standard compromise is a modest visibility timeout (say 60 seconds) plus a background timer in the worker that **extends the lease** every 20–30 seconds while the job runs. If the worker dies, the lease lapses within a minute; if the worker lives, the lease never expires.
+The lease mechanics come straight from [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues): receive under a visibility timeout, acknowledge after the work is durably done.
 
-A second worker-specific pattern is the **progress checkpoint**. Long jobs write their progress (`renditions 2 of 3 complete`) to the job row periodically. This gives you observability, and it also supports resume-after-crash designs: some pipelines checkpoint intermediate artifacts (the completed 360p rendition) so a retried job skips finished steps instead of redoing 14 minutes of work.
+Workers add one crucial extension: the **heartbeat**. A 15-minute transcode cannot use a 30-second visibility timeout, and a 15-minute visibility timeout delays crash recovery badly. The standard compromise has two parts:
+
+- A modest visibility timeout (say 60 seconds).
+- A background timer in the worker that **extends the lease** every 20–30 seconds while the job runs.
+
+If the worker dies, the lease lapses within a minute. If the worker lives, the lease never expires.
+
+A second worker-specific pattern is the **progress checkpoint**. Long jobs write their progress (`renditions 2 of 3 complete`) to the job row periodically.
+
+This gives you observability. It also supports resume-after-crash designs. Some pipelines checkpoint intermediate artifacts (the completed 360p rendition), so a retried job skips finished steps instead of redoing 14 minutes of work.
+
+```pixel
+title: Borrowing a job, not owning it
+api = server 0,0 API
+q = queue 1.5,0.8 Jobs {0/4}
+a = server 3.1,0 Worker A
+b = server 3.1,1.8 Worker B
+t = clock 1.5,2.2 Lease
+api -- q
+q -- a
+q -- b
+t .. q
+# Reply first, work later | Making the video takes minutes. The API saves a job and answers the user right away.
+api > q: make video
+@q accent "" 1
+@api ok "202 Accepted"
+# Take a lease | Worker A gets the job for 60 seconds, not forever.
+q > a: make video
+@a accent "working"
+@t accent "60 s left"
+# Keep renewing | The job is long, so A sends a heartbeat now and then to extend the lease.
+a > q: still working
+@t ok "renewed: 60 s"
+# Worker A dies | The heartbeats stop, and the lease runs out by itself.
+@a off "crashed"
+@t bad "0 s left"
+# The job is free again | Worker B picks it up. Nobody had to notice the crash by hand.
+q > b: make video
+b > q: finished !ok
+@b ok "finished"
+@q ok "" 0
+@t none ""
+```
 
 ### Retries and Idempotent Job Execution
 
@@ -119,7 +187,10 @@ Because delivery is at-least-once ([Delivery Guarantees](/courses/system-design/
 - **Transient failures** (network blips, provider brownouts, lock contention): retry with **exponential backoff and jitter**, as covered in [Retries and Exponential Backoff](/courses/system-design/05-distributed-systems/retries-and-exponential-backoff). The job goes to RetryScheduled with `next_run_at = now + backoff(attempts)`.
 - **Deterministic failures** (malformed input, corrupt source file, unknown job type): retrying is pure waste. Fail fast, increment attempts to max immediately or send straight to Dead, and rely on the DLQ.
 
-Every job handler must be **idempotent**: executing twice must converge to the same outcome. For transcoding, that means deterministic output keys (`renditions/vid_9821/720p.mp4`) and writing through a temporary name followed by an atomic rename, so a half-written rendition from a crashed worker can never be mistaken for a complete one. For email, it means the deduplication guard (`processed_events` unique key on `job_id`) from [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees), or better, an `email_sent` marker row claimed before dispatch.
+Every job handler must be **idempotent**: executing twice must converge to the same outcome.
+
+- **For transcoding**, that means deterministic output keys (`renditions/vid_9821/720p.mp4`) and writing through a temporary name followed by an atomic rename. A half-written rendition from a crashed worker can then never be mistaken for a complete one.
+- **For email**, it means the deduplication guard (`processed_events` unique key on `job_id`) from [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees). Better still is an `email_sent` marker row claimed before dispatch.
 
 ### Autoscaling the Pool on Queue Depth
 
@@ -129,9 +200,16 @@ A fixed worker pool sized for peak traffic wastes money 23 hours a day; sized fo
 - **Oldest message age** (`ApproximateAgeOfOldestMessage`): how long the most senior message has waited — the metric that actually maps to user-visible delay. A depth of 5,000 messages might mean "seconds of work" or "an hour of work" depending on job cost; the oldest message's age tells you directly.
 - **Backlog drain estimate:** depth divided by the net drain rate tells you whether the SLA ("thumbnails ready in 5 minutes") is about to break.
 
-The controller target is usually expressed as a **desired depth near zero** or **backlog per worker** (KEDA's common pattern is `queueLength` divided by replicas). Scale-up is urgent and generous; scale-down must be slow and drain-aware: a worker holding an in-flight lease must finish or release it before termination, or you convert a healthy job into a crash-recovery event on every deploy.
+The controller target is usually expressed as a **desired depth near zero** or **backlog per worker** (KEDA's common pattern is `queueLength` divided by replicas).
 
-Two constraints bound how far scaling helps. First, **downstream ceilings**: if the email provider accepts at most 300 emails per second, scaling from 60 worker slots to 150 does not raise throughput — it raises throttling errors. Second, **cold-start latency**: booting instances, pulling container images, and warming JIT runtimes takes minutes; capacity arrives after the spike begins. Both push you toward keeping a floor of warm workers and scaling aggressively above it.
+Scale-up is urgent and generous. Scale-down must be slow and drain-aware. A worker holding an in-flight lease must finish or release it before termination, or you convert a healthy job into a crash-recovery event on every deploy.
+
+Two constraints bound how far scaling helps:
+
+1. **downstream ceilings**: suppose the email provider accepts at most 300 emails per second. Scaling from 60 worker slots to 150 does not raise throughput. It raises throttling errors.
+2. **cold-start latency**: booting instances, pulling container images, and warming JIT runtimes takes minutes. Capacity arrives after the spike begins.
+
+Both push you toward keeping a floor of warm workers and scaling aggressively above it.
 
 ## Practical Worked Examples
 
@@ -170,10 +248,21 @@ Autoscaler lag:
 </Calculation>
 
 <WorkedExample title="Why Scaling Past the Downstream Ceiling Makes Things Worse">
-Streamly's email worker sends through a provider with a contractual ceiling of 300 emails per second. Each worker slot sends sequentially, spending 200 ms per API call, so one slot sustains 5 emails per second. The math says 300 / 5 = 60 slots saturate the provider exactly. An on-call engineer, seeing a 120,000-email backlog, scales to 150 slots. Offered send rate becomes 750 emails per second against a 300-per-second ceiling: roughly 60 percent of calls are throttled with 429 responses, every throttled call enters exponential backoff holding its slot hostage, and measured throughput falls BELOW the 60-slot configuration because most workers spend their time sleeping in backoff instead of sending. The correct design caps worker concurrency at (provider ceiling x safety margin) per slot rate — 54 slots, not 150 — and lets the queue buffer the rest. This is load leveling applied to your own fleet: the queue protects the provider from you.
+Streamly's email worker sends through a provider with a contractual ceiling of 300 emails per second. Each worker slot sends sequentially, spending 200 ms per API call, so one slot sustains 5 emails per second. The math says 300 / 5 = 60 slots saturate the provider exactly.
+
+An on-call engineer, seeing a 120,000-email backlog, scales to 150 slots. Here is what follows:
+
+- Offered send rate becomes 750 emails per second against a 300-per-second ceiling. Roughly 60 percent of calls are throttled with 429 responses.
+- Every throttled call enters exponential backoff holding its slot hostage.
+- Measured throughput falls BELOW the 60-slot configuration, because most workers spend their time sleeping in backoff instead of sending.
+
+The correct design caps worker concurrency at (provider ceiling x safety margin) per slot rate, which is 54 slots, not 150. It lets the queue buffer the rest. This is load leveling applied to your own fleet: the queue protects the provider from you.
 </WorkedExample>
 
-Thumbnailing closes the loop with the cheap end of the spectrum: extracting one poster frame takes about 300 ms of CPU, so a single dedicated worker handles 200 thumbnails per minute. Even so it belongs in a worker, not the request: 300 ms would double the publish request's p99, and a thumbnail burst after a bulk CSV import (10,000 products) would pin the API fleet for 50 minutes if done inline.
+Thumbnailing closes the loop with the cheap end of the spectrum. Extracting one poster frame takes about 300 ms of CPU, so a single dedicated worker handles 200 thumbnails per minute. Even so it belongs in a worker, not the request:
+
+- 300 ms would double the publish request's p99.
+- A thumbnail burst after a bulk CSV import (10,000 products) would pin the API fleet for 50 minutes if done inline.
 
 ## Step-by-Step Walkthrough
 
@@ -185,7 +274,12 @@ Walk one Streamly upload through the full pipeline, then trace the two failure p
 4. **Lease.** Worker `w-17` receives the message under a 60-second visibility timeout, loads the job row, flips it to `Running`, sets `locked_by = 'w-17'`, and starts a 20-second heartbeat timer.
 5. **Execute with checkpoints.** The worker runs `ffmpeg` for each rendition, writing to `renditions/vid_9821/720p.mp4.part` then atomically renaming on completion, and updating `progress` after each step.
 6. **Complete.** All renditions and the thumbnail exist; the worker updates the job to `Completed`, the video to `READY`, and ACKs the message. The broker deletes it.
-7. **Crash path.** Worker `w-17` is OOM-killed at rendition 2. No ACK arrives. After 60 seconds the broker makes the message visible again; worker `w-31` leases it, sees the job row still `Running` with a stale lease from `w-17`, reclaims it (a conditional `UPDATE ... WHERE state = 'RUNNING' AND locked_by = 'w-17' AND lease_expires_at &lt; now()`), skips the already-renamed 360p output, and continues. The user sees the video go live 70 seconds late instead of never.
+7. **Crash path.** Worker `w-17` is OOM-killed at rendition 2. No ACK arrives.
+   - After 60 seconds the broker makes the message visible again, and worker `w-31` leases it.
+   - `w-31` sees the job row still `Running` with a stale lease from `w-17`. It reclaims it with a conditional `UPDATE ... WHERE state = 'RUNNING' AND locked_by = 'w-17' AND lease_expires_at &lt; now()`.
+   - It skips the already-renamed 360p output and continues.
+
+   The user sees the video go live 70 seconds late instead of never.
 8. **Poison path.** The source file is corrupt. `ffmpeg` fails deterministically three times; the worker increments `attempts`, and at `max_attempts` marks the job `Dead`, records `last_error`, and lets the broker route the message to the DLQ. The user gets a "processing failed, please re-upload" email instead of a silent stuck video.
 
 ## Architecture Diagram
@@ -212,6 +306,7 @@ flowchart LR
   Autoscaler -.->|"scale replicas (drain-aware)"| Pool
   Client -.->|"poll GET /videos/id/status"| API
 ```
+
 </ArchitectureDiagram>
 
 ### Component Responsibilities and Behavior
@@ -243,20 +338,34 @@ flowchart LR
   ]}
 />
 
-The deeper trade-off is between **job-table-centric** and **queue-centric** designs. A queue-centric system treats the broker as the sole job store and accepts thin observability; a job-table-centric system (common in Rails, Django, and Elixir applications via Sidekiq, Celery, and Oban) treats the database as the source of job truth and optionally uses the queue only as a wake-up signal. Job tables win on queryability and transactional enqueueing with domain writes; they lose when job volume (thousands per second of constant row churn) stresses OLTP vacuum and WAL — the crossover point [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues) put at roughly a few hundred jobs per second for a shared PostgreSQL instance.
+The deeper trade-off is between **job-table-centric** and **queue-centric** designs:
+
+- **A queue-centric system** treats the broker as the sole job store and accepts thin observability.
+- **A job-table-centric system** treats the database as the source of job truth and optionally uses the queue only as a wake-up signal. This is common in Rails, Django, and Elixir applications via Sidekiq, Celery, and Oban.
+
+Job tables win on queryability and transactional enqueueing with domain writes. They lose when job volume (thousands per second of constant row churn) stresses OLTP vacuum and WAL. [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues) put that crossover point at roughly a few hundred jobs per second for a shared PostgreSQL instance.
 
 ## Real-World Engineering Context
 
-- **Verified — Amazon SQS autoscaling patterns:** AWS documents scaling EC2 Auto Scaling groups and ECS services on SQS queue metrics; `ApproximateNumberOfMessagesVisible` and `ApproximateAgeOfOldestMessage` are first-class CloudWatch metrics, and the standard target is a **backlog per worker** ratio rather than raw depth.
-- **Verified — AWS Lambda SQS event source mappings:** Lambda consumes SQS queues with automatic concurrency scaling, bounded by a configurable **maximum concurrency** — a concrete implementation of "autoscale on queue depth, capped by a ceiling."
+- **Verified — Amazon SQS autoscaling patterns:** AWS documents scaling EC2 Auto Scaling groups and ECS services on SQS queue metrics. `ApproximateNumberOfMessagesVisible` and `ApproximateAgeOfOldestMessage` are first-class CloudWatch metrics. The standard target is a **backlog per worker** ratio rather than raw depth.
+- **Verified — AWS Lambda SQS event source mappings:** Lambda consumes SQS queues with automatic concurrency scaling, bounded by a configurable **maximum concurrency**. It is a concrete implementation of "autoscale on queue depth, capped by a ceiling."
 - **Verified — KEDA:** a CNCF-incubating project that scales any Kubernetes workload (Deployments, Jobs, KEDA-scaled custom resources) from external queue metrics, with scalers for SQS, Kafka, RabbitMQ, Redis lists, and PostgreSQL.
-- **Verified — Netflix's encoding pipeline:** Netflix's engineering blog describes running its encoding workloads in the Amazon Web Services cloud, fetching source content from S3, running encode instances that are provisioned on demand, and writing derived outputs back to object storage — a background worker pipeline at global scale.
-- **Verified — job frameworks:** Sidekiq (Ruby) persists job state in Redis and moves jobs to a **Dead set** after exhausted retries; Celery (Python) supports per-task retry policies; Oban (Elixir) is an example of the PostgreSQL-job-table pattern with `SKIP LOCKED` claiming. These frameworks encode exactly the state machine above.
-- **Teaching simplification:** "Streamly," its numbers, and its SLAs are hypothetical, constructed so the capacity math is realistic; real platforms see diurnal upload curves with evening peaks and rare viral spikes an order of magnitude above baseline.
+- **Verified — Netflix's encoding pipeline:** Netflix's engineering blog describes running its encoding workloads in the Amazon Web Services cloud. It fetches source content from S3, runs encode instances that are provisioned on demand, and writes derived outputs back to object storage. This is a background worker pipeline at global scale.
+- **Verified — job frameworks:** These frameworks encode exactly the state machine above:
+  - Sidekiq (Ruby) persists job state in Redis and moves jobs to a **Dead set** after exhausted retries.
+  - Celery (Python) supports per-task retry policies.
+  - Oban (Elixir) is an example of the PostgreSQL-job-table pattern with `SKIP LOCKED` claiming.
+- **Teaching simplification:** "Streamly," its numbers, and its SLAs are hypothetical, constructed so the capacity math is realistic. Real platforms see diurnal upload curves with evening peaks and rare viral spikes an order of magnitude above baseline.
 
 ## Code / Pseudocode Example
 
-The core worker loop below claims a message, reclaims or initializes the job row, heartbeats the lease, executes with progress checkpoints, and completes with a conditional state guard so a stale worker can never overwrite a successor's state.
+The core worker loop below:
+
+1. Claims a message.
+2. Reclaims or initializes the job row.
+3. Heartbeats the lease.
+4. Executes with progress checkpoints.
+5. Completes with a conditional state guard, so a stale worker can never overwrite a successor's state.
 
 ```ts
 interface JobMessage {
@@ -329,29 +438,46 @@ export async function runWorkerLoop(deps: {
 
 ### How This Code Works and Its Limitations
 
-- **Inputs and outputs:** `receive()` long-polls the broker and returns a message plus lease. The loop reclaims the persisted job row (conditional on stale ownership), heartbeats the lease, executes steps with progress callbacks, and only ACKs after a conditional `completeJob` succeeds — so a worker whose lease expired mid-run cannot delete a message another worker is now processing, the same receipt-handle discipline from [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues).
+- **Inputs and outputs:** `receive()` long-polls the broker and returns a message plus lease. The loop then:
+  - Reclaims the persisted job row (conditional on stale ownership).
+  - Heartbeats the lease and executes steps with progress callbacks.
+  - ACKs only after a conditional `completeJob` succeeds.
+
+  So a worker whose lease expired mid-run cannot delete a message another worker is now processing. This is the same receipt-handle discipline from [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues).
 - **Design rationale:** progress reporting, heartbeats, and the conditional state guard are the three mechanisms that make a 15-minute job safe on a 60-second lease.
-- **Limitations:** the sketch omits the Dead-versus-Retry branch bodies, per-step idempotency (checking which renditions already exist before running ffmpeg), and shutdown handling: a production loop traps `SIGTERM`, stops claiming, finishes or releases in-flight work, then exits — the graceful-drain behavior covered in the failure scenarios below.
+- **Limitations:** the sketch omits:
+  - The Dead-versus-Retry branch bodies.
+  - Per-step idempotency (checking which renditions already exist before running ffmpeg).
+  - Shutdown handling. A production loop traps `SIGTERM`, stops claiming, finishes or releases in-flight work, then exits. This is the graceful-drain behavior covered in the failure scenarios below.
 
 ## Common Mistakes and Misconceptions
 
 <Warning title="Visibility Timeout Shorter Than the Job (Without a Heartbeat)">
-A 30-second visibility timeout on a 15-minute transcode guarantees that the broker redelivers the job while worker one is still running. Two workers now transcode the same video and both ACK; under load this doubles fleet cost and triples partial-write races. Either extend the lease with heartbeats every fraction of the window, or set the timeout above the job's realistic p99 duration — and remember the trade-off: longer timeouts delay crash recovery.
+A 30-second visibility timeout on a 15-minute transcode guarantees that the broker redelivers the job while worker one is still running. Two workers now transcode the same video and both ACK. Under load this doubles fleet cost and triples partial-write races.
+
+Either extend the lease with heartbeats every fraction of the window, or set the timeout above the job's realistic p99 duration. Remember the trade-off: longer timeouts delay crash recovery.
 </Warning>
 
 - **Background threads inside the API process:** fate sharing again. Every deploy kills in-flight jobs, and a memory leak in one job OOMs the API serving live traffic. Workers exist precisely to be disposable.
 - **Claiming rows without a lease discipline:** `SELECT ... FOR UPDATE SKIP LOCKED` gives safe claiming, but polling loops that `SELECT` then `UPDATE` in separate statements double-run jobs under concurrency.
-- **Scaling on queue depth alone:** depth is meaningless without per-worker drain rates, and scaling past a downstream ceiling (email provider, database write capacity, GPU fleet) actively degrades throughput via throttling and backoff storms. Scale on **backlog per worker** and **oldest message age**, and cap concurrency at the bottleneck's rate.
+- **Scaling on queue depth alone:** depth is meaningless without per-worker drain rates. Scaling past a downstream ceiling (email provider, database write capacity, GPU fleet) actively degrades throughput via throttling and backoff storms. Scale on **backlog per worker** and **oldest message age**, and cap concurrency at the bottleneck's rate.
 - **Killing workers without draining:** a deploy that hard-kills workers at exactly the wrong moment turns every deploy into a burst of lease expiries and duplicate executions. PreStop hooks plus termination grace periods must let in-flight jobs finish.
-- **No durable job state:** if the only record of a job is a queue message, support cannot query "show me every failed email job for user 42," and postmortems degrade to log archaeology.
+- **No durable job state:** if the only record of a job is a queue message, support cannot query "show me every failed email job for user 42." Postmortems degrade to log archaeology.
 - **Retrying deterministic failures:** a corrupt source video will still be corrupt on attempt five. Retry policies must distinguish transient from deterministic failures early — the [Dead-Letter Queues](/courses/system-design/06-event-driven-architecture/dead-letter-queues) lesson builds the full tiered-retry topology.
 
 ## Failure Scenarios
 
-1. **Duplicate emails after a provider slowdown:** workers slow from 1 s to 40 s per send with a 20-second visibility timeout and no heartbeat. The broker redelivers, a second worker sends the same email, and the first worker's ACK is rejected. Users get two password-reset emails. **Detection:** email-provider send logs keyed by `job_id` show two API calls per job; queue metrics show rising `ApproximateNumberOfMessagesVisible`. **Recovery and prevention:** heartbeat leases, then add the `email_sent` dedup guard from [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees) so even a duplicate execution cannot double-send.
-2. **Poison-job retry storm:** one malformed upload (zero-byte file) fails instantly and infinitely on a short-poll loop, consuming a worker slot and hammering the broker. **Detection:** `attempts` on the job row grows without bound; broker receive-count metrics spike for one message. **Recovery:** max-attempts cutoff into the Dead state plus a DLQ, and an alert on jobs entering Dead so a systemic upload bug is noticed within minutes.
-3. **Autoscaler cold start during a launch spike:** capacity joins 5 minutes after the spike begins, and the extra backlog swells by hundreds of jobs. **Detection:** oldest-message-age breaches the SLA alert threshold before depth does. **Recovery:** keep a warm floor sized for the first minutes of any plausible spike, and consider scheduled pre-scaling for announced launches (a known-date product drop is not a surprise — pre-provision for it).
-4. **Graceful shutdown ignores in-flight work:** Kubernetes sends `SIGTERM`, the process exits immediately, and 40 in-flight leases all expire 60 seconds later and re-run from their last checkpoint. **Recovery:** trap `SIGTERM`, stop claiming new messages, finish the current job (or checkpoint and release), and exit within the termination grace period; scale-down hooks should respect the same discipline.
+1. **Duplicate emails after a provider slowdown:** workers slow from 1 s to 40 s per send with a 20-second visibility timeout and no heartbeat. The broker redelivers, a second worker sends the same email, and the first worker's ACK is rejected. Users get two password-reset emails.
+   - **Detection:** email-provider send logs keyed by `job_id` show two API calls per job. Queue metrics show rising `ApproximateNumberOfMessagesVisible`.
+   - **Recovery and prevention:** heartbeat leases. Then add the `email_sent` dedup guard from [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees) so even a duplicate execution cannot double-send.
+2. **Poison-job retry storm:** one malformed upload (zero-byte file) fails instantly and infinitely on a short-poll loop, consuming a worker slot and hammering the broker.
+   - **Detection:** `attempts` on the job row grows without bound. Broker receive-count metrics spike for one message.
+   - **Recovery:** max-attempts cutoff into the Dead state plus a DLQ, and an alert on jobs entering Dead so a systemic upload bug is noticed within minutes.
+3. **Autoscaler cold start during a launch spike:** capacity joins 5 minutes after the spike begins, and the extra backlog swells by hundreds of jobs.
+   - **Detection:** oldest-message-age breaches the SLA alert threshold before depth does.
+   - **Recovery:** keep a warm floor sized for the first minutes of any plausible spike. Consider scheduled pre-scaling for announced launches (a known-date product drop is not a surprise, so pre-provision for it).
+4. **Graceful shutdown ignores in-flight work:** Kubernetes sends `SIGTERM` and the process exits immediately. 40 in-flight leases all expire 60 seconds later and re-run from their last checkpoint.
+   - **Recovery:** trap `SIGTERM`, stop claiming new messages, finish the current job (or checkpoint and release), and exit within the termination grace period. Scale-down hooks should respect the same discipline.
 
 ## Knowledge Checks
 
@@ -382,8 +508,21 @@ A 30-second visibility timeout on a 15-minute transcode guarantees that the brok
   prompt="Your team already uses a durable message broker with visibility timeouts. Why do production worker pipelines still persist an explicit job-state table (QUEUED, RUNNING, COMPLETED, and so on) in a database alongside the queue?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>The queue's job is efficient, durable <em>delivery</em>; it deliberately stores minimal metadata (receipt handles, receive counts). It cannot answer operational questions: which jobs failed yesterday and why, what progress a stuck transcode reached, which jobs a given user is waiting on, or how long each step of a job type takes on average.</p>
-    <p>A persisted job table provides: <strong>queryable observability</strong> (join jobs with domain tables like videos and users), <strong>audit and support tooling</strong> (find every Dead job with its last error), <strong>resumability</strong> (a reclaimed job can skip steps whose outputs already exist), and <strong>consistency with domain writes</strong> (the video row, job row, and outbox row commit in one ACID transaction so a broker outage can never strand a half-recorded job). The queue carries the trigger; the table carries the truth.</p>
+    <p>The queue's job is efficient, durable <em>delivery</em>. It deliberately stores minimal metadata (receipt handles, receive counts). It cannot answer operational questions:</p>
+    <ul>
+      <li>Which jobs failed yesterday and why?</li>
+      <li>What progress did a stuck transcode reach?</li>
+      <li>Which jobs is a given user waiting on?</li>
+      <li>How long does each step of a job type take on average?</li>
+    </ul>
+    <p>A persisted job table provides:</p>
+    <ul>
+      <li><strong>queryable observability</strong>: join jobs with domain tables like videos and users.</li>
+      <li><strong>audit and support tooling</strong>: find every Dead job with its last error.</li>
+      <li><strong>resumability</strong>: a reclaimed job can skip steps whose outputs already exist.</li>
+      <li><strong>consistency with domain writes</strong>: the video row, job row, and outbox row commit in one ACID transaction. A broker outage can never strand a half-recorded job.</li>
+    </ul>
+    <p>The queue carries the trigger; the table carries the truth.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -395,8 +534,19 @@ A 30-second visibility timeout on a 15-minute transcode guarantees that the brok
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Root cause: shutdown kills in-flight leases, and recovery waits out the full visibility timeout.</strong></p>
-    <p>At deploy time each worker holds one 15-minute transcode under a 10-minute lease. SIGTERM kills the worker 30 seconds later, mid-encode. The broker still considers the message invisible for the remainder of the 10-minute window, so nothing reprocesses the job until the lease lapses — hence jobs 'sitting invisible for 10 minutes.' The retry then restarts from zero (no checkpointing), adding another 15 minutes of work per affected job.</p>
-    <p><strong>Fixes:</strong> (1) Trap SIGTERM and drain: stop claiming new messages, finish or checkpoint the current job, and exit within the grace period. (2) Heartbeat the lease (for example extend every 2–3 minutes) and shrink the visibility timeout so a genuine crash recovers in seconds, not 10 minutes. (3) Checkpoint progress per rendition so any retry resumes instead of restarting. (4) During deploys, prefer restarting workers one at a time (rolling updates with a max-unavailable of one), not the whole pool at once.</p>
+    <ol>
+      <li>At deploy time each worker holds one 15-minute transcode under a 10-minute lease.</li>
+      <li>SIGTERM kills the worker 30 seconds later, mid-encode.</li>
+      <li>The broker still considers the message invisible for the remainder of the 10-minute window. Nothing reprocesses the job until the lease lapses, hence jobs 'sitting invisible for 10 minutes.'</li>
+      <li>The retry then restarts from zero (no checkpointing), adding another 15 minutes of work per affected job.</li>
+    </ol>
+    <p><strong>Fixes:</strong></p>
+    <ol>
+      <li>Trap SIGTERM and drain: stop claiming new messages, finish or checkpoint the current job, and exit within the grace period.</li>
+      <li>Heartbeat the lease (for example extend every 2–3 minutes) and shrink the visibility timeout. A genuine crash then recovers in seconds, not 10 minutes.</li>
+      <li>Checkpoint progress per rendition so any retry resumes instead of restarting.</li>
+      <li>During deploys, prefer restarting workers one at a time (rolling updates with a max-unavailable of one), not the whole pool at once.</li>
+    </ol>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -409,16 +559,22 @@ A 30-second visibility timeout on a 15-minute transcode guarantees that the brok
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Maximum useful slots:</strong> the provider ceiling divided by per-slot throughput: <code>300 / 5 = 60 slots</code>. More slots cannot raise throughput past the downstream ceiling.</p>
     <p><strong>Minimum drain time:</strong> <code>120,000 / 300 = 400 seconds</code>, about 6.7 minutes — and it is the same whether you run 60 slots or 160 slots.</p>
-    <p><strong>Doubling past the cap (120 slots):</strong> offered rate becomes <code>120 x 5 = 600 sends/sec</code> against the 300 ceiling, so roughly half the calls are throttled with 429 responses. Each throttled call enters exponential backoff while occupying its slot, measured throughput drops below 300/sec, retries burn provider quota, and latency becomes erratic. The correct design caps concurrency at 60 (realistically 54 for margin), accepts the 400-second drain, and lets the queue buffer the excess — then raises the provider quota if the SLA demands faster.</p>
+    <p><strong>Doubling past the cap (120 slots):</strong> offered rate becomes <code>120 x 5 = 600 sends/sec</code> against the 300 ceiling, so roughly half the calls are throttled with 429 responses.</p>
+    <ul>
+      <li>Each throttled call enters exponential backoff while occupying its slot.</li>
+      <li>Measured throughput drops below 300/sec.</li>
+      <li>Retries burn provider quota, and latency becomes erratic.</li>
+    </ul>
+    <p>The correct design caps concurrency at 60 (realistically 54 for margin), accepts the 400-second drain, and lets the queue buffer the excess. It then raises the provider quota if the SLA demands faster.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
 ## Key Takeaways
 
 <KeyTakeaways title="Core Summary">
-- Move work off the request path when it is slow, not needed in the response, bursty, or dependent on flaky external systems — keep decisions the caller must see (like payment authorization) synchronous.
+- Move work off the request path when it is slow, not needed in the response, bursty, or dependent on flaky external systems. Keep decisions the caller must see (like payment authorization) synchronous.
 - Model jobs as a persisted state machine (**Queued, Leased, Running, Completed, RetryScheduled, Dead**) in a queryable store; the queue carries the trigger, the job table carries the truth.
 - Long jobs need **heartbeat-extended leases** plus **progress checkpoints** so a 15-minute transcode survives a 60-second visibility timeout and a crashed worker's successor can resume rather than restart.
 - At-least-once delivery makes **idempotent, convergent execution** mandatory: deterministic output keys, atomic temp-then-rename writes, and deduplication guards for side effects like email.
-- Autoscale on **backlog per worker and oldest-message age**, cap concurrency at downstream ceilings (a 60-slot pool at a 300/sec provider limit beats a 150-slot pool in 429-thrash), keep a warm floor for cold starts, and drain in-flight leases on every deploy.
+- Autoscale on **backlog per worker and oldest-message age**. Cap concurrency at downstream ceilings: a 60-slot pool at a 300/sec provider limit beats a 150-slot pool in 429-thrash. Keep a warm floor for cold starts, and drain in-flight leases on every deploy.
 </KeyTakeaways>

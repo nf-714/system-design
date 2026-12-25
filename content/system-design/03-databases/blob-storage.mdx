@@ -32,9 +32,16 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-In Lesson 11, you saw how **S3-style object storage** provides a clean HTTP API and erasure-coded durability for general cloud assets. Yet when platforms like Facebook, Instagram, Pinterest, or LinkedIn store **hundreds of billions of small immutable user photos, thumbnails, and audio clips (`20 KB` to `200 KB` each)** on raw spinning disks, standard filesystems and naive shardings run straight into a physical wall: **random disk seek IOPS**.
+In Lesson 11, you saw how **S3-style object storage** provides a clean HTTP API and erasure-coded durability for general cloud assets.
 
-A **specialized blob storage engine** (pioneered by Facebook's **Haystack** and **f4**, and LinkedIn's **Ambry**) redesigns the disk layout from first principles. Instead of letting the operating system manage billions of tiny files, a blob store packs millions of immutable blobs ("needles") sequentially inside giant `100 GB` volume files and keeps the entire offset directory inside storage-node RAM—cutting disk seeks per photo read from **3+ seeks down to exactly 1 seek**.
+Platforms like Facebook, Instagram, Pinterest, or LinkedIn have a harder problem. They store **hundreds of billions of small immutable user photos, thumbnails, and audio clips (`20 KB` to `200 KB` each)** on raw spinning disks. There, standard filesystems and naive shardings run straight into a physical wall: **random disk seek IOPS**.
+
+A **specialized blob storage engine** redesigns the disk layout from first principles. The idea was pioneered by Facebook's **Haystack** and **f4**, and LinkedIn's **Ambry**. Instead of letting the operating system manage billions of tiny files, a blob store:
+
+- Packs millions of immutable blobs ("needles") sequentially inside giant `100 GB` volume files.
+- Keeps the entire offset directory inside storage-node RAM.
+
+This cuts disk seeks per photo read from **3+ seeks down to exactly 1 seek**.
 
 ## The Problem Before the Solution
 
@@ -48,7 +55,7 @@ At 200 billion files across 10,000 hosts (`20 million` files per host):
    - **Seek 2:** Read the `inode` block from disk to locate data extents.
    - **Seek 3:** Seek to the data extent and read the `60 KB` JPEG!
    Because a spinning disk delivers only `~150 seeks/sec` (`~6.7 ms` per mechanical arm movement), needing **3 seeks per photo cuts per-drive serving throughput down to ~50 photos/sec**—forcing you to buy **3x as many storage servers** purely for disk IOPS rather than terabyte capacity!
-3. **Why not store photos directly in CDN forever?** CDNs absorb the hottest 80–90% of photo traffic, yet the **long tail** (billions of older profile photos and album pictures viewed occasionally) still generates millions of cache misses/sec straight to the origin storage tier.
+3. **Why not store photos directly in CDN forever?** CDNs absorb the hottest 80–90% of photo traffic. Yet the **long tail** (billions of older profile photos and album pictures viewed occasionally) still generates millions of cache misses/sec straight to the origin storage tier.
 
 ## First-Principles Explanation
 
@@ -62,11 +69,37 @@ Every incoming photo or media asset—called a **needle**—is simply **appended
 
 `(blob_key, alt_key) -> (offset_bytes, payload_size, flags)`
 
-When a read arrives for `(blob_key = 9918273, alt_key = "thumb")`, the storage daemon performs **one `O(1)` RAM hash lookup** to obtain `offset = 48,192,410,112` and `size = 42,108`, then issues a single OS syscall:
+When a read arrives for `(blob_key = 9918273, alt_key = "thumb")`, the storage daemon performs **one `O(1)` RAM hash lookup**. This yields `offset = 48,192,410,112` and `size = 42,108`. The daemon then issues a single OS syscall:
 
 `pread(volume_fd, buffer, 42108, 48192410112)`
 
 Zero directory walks. Zero inode disk lookups. **Strictly 1 disk I/O per blob read.**
+
+```pixel
+title: A billion photos, a few big files
+r = server 0,0.7 Photo server
+fs = log 1.7,0 One file each {8/8}
+ix = cache 1.7,1.5 Index in memory
+hay = log 3.3,1.5 One huge file {8/8}
+r -- fs
+r -- ix
+ix -- hay
+# Every photo is a file | A file system must first look up the folder, then the file's details, then the data.
+r > fs: open folder !warn
+r > fs: read details !warn
+r > fs: read photo !warn
+@fs warn "3 disk reads"
+# The disk is the bottleneck | With billions of photos the details do not fit in memory, so most disk work is just finding things.
+@fs bad "mostly lookup"
+# Pack them together | Put millions of photos back to back in one big file, and remember where each one starts.
+@hay accent "photos packed"
+@ix accent "id to position"
+# Now one read is enough | Memory gives the exact position, and the disk makes one trip.
+r > ix: photo 88?
+ix > hay: at byte 5,120 !ok
+hay > r: photo !ok
+@hay ok "1 disk read"
+```
 
 ### 2. Anatomy of a Needle on Disk
 
@@ -79,7 +112,10 @@ A volume file is an unbroken stream of self-describing binary frames called **ne
 - **Data Size (`4 bytes`) + Payload (`N bytes`):** Raw immutable JPEG/WebP/audio bytes.
 - **Footer Magic + CRC32 Checksum (`8 bytes`) + Padding:** Validates integrity against silent disk corruption on every read and during tail recovery.
 
-Because every needle carries its full metadata header on disk, **the in-memory index is purely a rebuildable acceleration cache**: if a host restarts, it either memory-maps a checkpointed index file or scans the sequential volume tails from disk to reconstruct the entire RAM hash map!
+Every needle carries its full metadata header on disk, so **the in-memory index is purely a rebuildable acceleration cache**. If a host restarts, it reconstructs the entire RAM hash map in one of two ways:
+
+- It memory-maps a checkpointed index file.
+- It scans the sequential volume tails from disk.
 
 ### 3. Append-Only Writes, Soft Deletes, and Compaction
 
@@ -87,21 +123,32 @@ Never modify bytes inside the middle of a `100 GB` volume file—random updates 
 
 - **Writes (Append-Only):** New blobs always append to the tail of an active writable volume, turning random small uploads into fast sequential disk writes. Once a volume reaches `100 GB`, it transitions to **read-only**, and a fresh active volume opens.
 - **Updates (Write-New + Atomic Pointer Flip):** Modifying or rotating an image writes a brand-new needle at the tail and updates the in-memory index pointer (or assigns a new `blob_id`).
-- **Deletes (Tombstones):** Deleting a blob appends a small delete record (or sets the deleted bit in the needle flags) and marks the in-memory index entry deleted so subsequent reads return `404 Not Found`. Disk space stays occupied temporarily.
-- **Online Background Compaction:** Once a read-only volume accumulates enough deleted space (for example, `> 20%` dead bytes), a throttled **compaction worker** creates a fresh volume file, copies *only* live non-deleted needles sequentially from the old volume into the new volume, swaps the storage node's in-memory index atomically to the new offsets, and unlinks the fragmented old `100 GB` file!
+- **Deletes (Tombstones):** Deleting a blob appends a small delete record (or sets the deleted bit in the needle flags). It also marks the in-memory index entry deleted, so subsequent reads return `404 Not Found`. Disk space stays occupied temporarily.
+- **Online Background Compaction:** This starts once a read-only volume accumulates enough deleted space (for example, `> 20%` dead bytes). A throttled **compaction worker** then:
+  1. Creates a fresh volume file.
+  2. Copies *only* live non-deleted needles sequentially from the old volume into the new volume.
+  3. Swaps the storage node's in-memory index atomically to the new offsets.
+  4. Unlinks the fragmented old `100 GB` file!
 
 <Callout type="important" title="Why Compaction Requires Spare Free Disk Headroom">
-Because compaction writes a brand-new compacted copy of a `100 GB` volume *before* unlinking the old fragmented volume, every storage node must reserve sufficient scratch disk headroom (typically `15–20%` free capacity) and rate-limit compaction I/O so background garbage collection never starves live `pread()` photo serving!
+Compaction writes a brand-new compacted copy of a `100 GB` volume *before* unlinking the old fragmented volume. So every storage node must:
+
+- Reserve sufficient scratch disk headroom (typically `15–20%` free capacity).
+- Rate-limit compaction I/O so background garbage collection never starves live `pread()` photo serving!
 </Callout>
 
 ### 4. Warm vs. Cold Blob Tiering (`f4` Architecture)
 
-In social media and messaging platforms, **blob access temperature decays exponentially with age**: photos uploaded today receive thousands of reads, whereas a photo uploaded three years ago may be read once a year! Keeping `3` full copies (`3.0x` storage factor) of billions of multi-year-old photos wastes massive datacenter disk and power.
+In social media and messaging platforms, **blob access temperature decays exponentially with age**. Photos uploaded today receive thousands of reads, whereas a photo uploaded three years ago may be read once a year! Keeping `3` full copies (`3.0x` storage factor) of billions of multi-year-old photos wastes massive datacenter disk and power.
 
 Facebook's **f4** architecture solved this by splitting blob storage into **temperature tiers**:
 
 - **Hot / Warm Tier (`Haystack`, `0–90 days`):** Stored with **`3x` replication** across multiple datacenters/racks so high-QPS traffic serves low-latency reads directly from `1-seek` volumes without parity math.
-- **Cold Tier (`f4`, `> 90 days`):** A background migration worker packs aged read-only volumes into **Reed-Solomon `(10, 4)` erasure-coded stripes** within a single datacenter (`1.4x` overhead, surviving 4 disk/rack failures) paired with a lightweight **cross-datacenter XOR parity** (`~2.1x` total multi-DC redundancy instead of `3.0x`!). Cold reads hit the primary data block in `1 seek` during normal operation and reconstruct via RS/XOR parity only when a drive or datacenter is down.
+- **Cold Tier (`f4`, `> 90 days`):** A background migration worker packs aged read-only volumes with two layers of redundancy:
+  - **Reed-Solomon `(10, 4)` erasure-coded stripes** within a single datacenter (`1.4x` overhead, surviving 4 disk/rack failures).
+  - A lightweight **cross-datacenter XOR parity** (`~2.1x` total multi-DC redundancy instead of `3.0x`!).
+
+  Cold reads hit the primary data block in `1 seek` during normal operation. They reconstruct via RS/XOR parity only when a drive or datacenter is down.
 
 ### 5. Content-Addressable Deduplication
 
@@ -145,14 +192,22 @@ Trace both the **write path** and **read path** through a Haystack-style distrib
 
 1. **Client Upload (`POST /photos`):** User uploads a `180 KB` JPEG to the Upload API.
 2. **Directory Service allocates logical volume & ID:** The Upload API calls the **Blob Directory Service**, which returns `{ photoId: 904812, cookie: "7a9c", logicalVolumeId: 4021, writableStores: ["store-11", "store-24", "store-39"] }`.
-3. **Synchronous Quorum Append across 3 Store Hosts:** Upload API pushes the needle concurrently to all 3 storage machines owning Logical Volume `4021`. Each Store Host appends the needle sequentially to `/vol_4021.dat`, writes its `CRC32` footer, updates its local RAM hash index (`904812 -> offset, size`), and replies `200 OK` once disk `fsync` (or buffered group-commit) completes.
+3. **Synchronous Quorum Append across 3 Store Hosts:** Upload API pushes the needle concurrently to all 3 storage machines owning Logical Volume `4021`. Each Store Host:
+   - Appends the needle sequentially to `/vol_4021.dat`.
+   - Writes its `CRC32` footer.
+   - Updates its local RAM hash index (`904812 -> offset, size`).
+   - Replies `200 OK` once disk `fsync` (or buffered group-commit) completes.
 4. **URL Construction:** Upload API records `https://cdn.example.com/v4021/7a9c/904812.jpg` in user metadata and returns immediately.
 5. **Cold Cache-Miss Read:** Six months later, a viewer requests that URL. The CDN misses and forwards `GET /v4021/7a9c/904812` via a routing cache to `store-24`.
-6. **1-Seek Retrieval:** `store-24` checks `904812` in its RAM hash map, verifies `cookie == "7a9c"` and `deleted == false`, issues **one `pread(fd, offset, size)`**, verifies the `CRC32` footer, and streams the JPEG directly back to the CDN!
+6. **1-Seek Retrieval:** `store-24`:
+   - Checks `904812` in its RAM hash map.
+   - Verifies `cookie == "7a9c"` and `deleted == false`.
+   - Issues **one `pread(fd, offset, size)`**.
+   - Verifies the `CRC32` footer and streams the JPEG directly back to the CDN!
 
 ## Architecture Diagram
 
-Below is a visual breakdown of a **Haystack + f4 Blob Storage System**, illustrating how the Directory Service, CDN, Store Hosts with RAM Indexes, Append-Only Packed Volumes, and Background Compaction/Cold Tiering fit together.
+Below is a visual breakdown of a **Haystack + f4 Blob Storage System**. It illustrates how these parts fit together: the Directory Service, CDN, Store Hosts with RAM Indexes, Append-Only Packed Volumes, and Background Compaction/Cold Tiering.
 
 <ArchitectureDiagram
   title="Haystack-Style Packed Blob Store with Compaction and Cold Erasure Tiering"
@@ -192,8 +247,11 @@ flowchart LR
 
 ### Scaling and Failure Behavior
 
-- **Scaling:** Adding new storage capacity simply boots fresh Store Hosts and tells the Directory Service to open new writable Logical Volumes (`4022, 4023...`) on them—zero rebalancing of historical `100 GB` read-only volumes needed!
-- **Failure behavior:** If `Store-24` loses a drive holding `Vol 4021`, the Directory marks `Store-24`'s copy offline, routes all reads cleanly to surviving replicas (`Store-11`, `Store-39`), and streams a fresh `100 GB` volume clone onto a replacement drive in the background.
+- **Scaling:** To add new storage capacity, boot fresh Store Hosts and tell the Directory Service to open new writable Logical Volumes (`4022, 4023...`) on them. Historical `100 GB` read-only volumes need zero rebalancing!
+- **Failure behavior:** Suppose `Store-24` loses a drive holding `Vol 4021`. The Directory:
+  1. Marks `Store-24`'s copy offline.
+  2. Routes all reads cleanly to surviving replicas (`Store-11`, `Store-39`).
+  3. Streams a fresh `100 GB` volume clone onto a replacement drive in the background.
 
 ## Engineering Trade-Offs
 
@@ -214,14 +272,27 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry pattern — Facebook Haystack (OSDI 2010):** Built specifically because POSIX file-open metadata lookups bottlenecked serving hundreds of billions of small Facebook photos on HDDs. By packing needles into `100 GB` volumes with a `~10-byte`-per-needle RAM hash index (using `16-bit`/`32-bit` volume-relative offsets and compact open-addressed hash slots), Haystack cut per-read disk I/O to 1 seek and eliminated the NAS NFS metadata layer.
-- **Verified industry pattern — Facebook f4 (OSDI 2014):** Observed that photo read rates drop by **orders of magnitude** after the first few months. Keeping `3x` copies of multi-year-old photos wasted petabytes, so f4 split warm (`Haystack 3x`) from cold (`RS(10,4)` intra-DC + cross-DC `XOR`), cutting cold storage overhead from `3.0x` to `~2.1x` while preserving DC-outage fault tolerance.
+- **Verified industry pattern — Facebook Haystack (OSDI 2010):**
+  - **Why it was built:** POSIX file-open metadata lookups bottlenecked serving hundreds of billions of small Facebook photos on HDDs.
+  - **How it works:** it packs needles into `100 GB` volumes with a `~10-byte`-per-needle RAM hash index (using `16-bit`/`32-bit` volume-relative offsets and compact open-addressed hash slots).
+  - **Result:** Haystack cut per-read disk I/O to 1 seek and eliminated the NAS NFS metadata layer.
+- **Verified industry pattern — Facebook f4 (OSDI 2014):**
+  - **Observation:** photo read rates drop by **orders of magnitude** after the first few months. Keeping `3x` copies of multi-year-old photos wasted petabytes.
+  - **Design:** f4 split warm (`Haystack 3x`) from cold (`RS(10,4)` intra-DC + cross-DC `XOR`).
+  - **Result:** cold storage overhead fell from `3.0x` to `~2.1x` while preserving DC-outage fault tolerance.
 - **Verified industry pattern — LinkedIn Ambry & Azure Blob Storage:** **Ambry** implements an open-source decentralized Haystack-inspired store for LinkedIn's media/attachments with asynchronous replication and compaction. **Azure Blob Storage** separates a partitioned metadata/transaction **Partition Layer** from an append-only extent **Stream Layer** implementing erasure-coded cold extents.
-- **Teaching simplification note:** Introductory explanations sometimes imply Haystack uses zero disk metadata lookups because *everything* fits in RAM. On modern NVMe-heavy fleets with ultra-tiny `<8 KB` payloads, keeping every single key in DRAM can become more expensive than NVMe drives—so modern engines either store indexes on fast NVMe (`RocksDB` / Flash-based indexes) or pack tiny payloads into multi-kilobyte chunks first!
+- **Teaching simplification note:** Introductory explanations sometimes imply Haystack uses zero disk metadata lookups because *everything* fits in RAM. On modern NVMe-heavy fleets with ultra-tiny `<8 KB` payloads, keeping every single key in DRAM can become more expensive than NVMe drives. So modern engines do one of two things:
+  - Store indexes on fast NVMe (`RocksDB` / Flash-based indexes).
+  - Pack tiny payloads into multi-kilobyte chunks first!
 
 ## Code / Pseudocode Example
 
-Below is clean TypeScript modeling a simplified **Haystack-style `BlobVolumeStore`**: sequential binary needle packing into an append-only buffer, an in-memory index providing `1-lookup` reads with CRC verification, soft-delete tombstones, and online **volume compaction** rewriting live needles to reclaim space.
+Below is clean TypeScript modeling a simplified **Haystack-style `BlobVolumeStore`** with:
+
+- Sequential binary needle packing into an append-only buffer
+- An in-memory index providing `1-lookup` reads with CRC verification
+- Soft-delete tombstones
+- Online **volume compaction** rewriting live needles to reclaim space
 
 ```ts
 import { crc32 } from "node:zlib"; // Built-in fast CRC32 in Node >=22 (or custom table)
@@ -344,9 +415,15 @@ export class BlobVolumeStore {
 
 ### How This Code Works and Its Limitations
 
-- **Inputs and outputs:** `appendNeedle(key, cookie, payload)` frames the binary needle sequentially with magic bytes and a `CRC32` footer, saving the exact byte offset in `this.index`. `readNeedle(key, cookie)` validates the anti-scraping cookie and reads the exact slice directly without scanning headers or directories, verifying `CRC32` integrity. `compact()` builds a dense new volume skipping tombstoned keys and swaps atomically.
+- **Inputs and outputs:**
+  - `appendNeedle(key, cookie, payload)` frames the binary needle sequentially with magic bytes and a `CRC32` footer. It saves the exact byte offset in `this.index`.
+  - `readNeedle(key, cookie)` validates the anti-scraping cookie and reads the exact slice directly without scanning headers or directories, verifying `CRC32` integrity.
+  - `compact()` builds a dense new volume skipping tombstoned keys and swaps atomically.
 - **Why structured this way:** Storing `payloadOffset` directly inside the in-memory `Map` mirrors Haystack's single-`pread` lookup model, while `cookie` verification demonstrates low-overhead anti-enumeration built right into the storage engine.
-- **Limitations:** First, using an in-memory `Buffer` omits asynchronous `fs.open` / `fs.read` / `fs.fsync` calls and on-disk delete tombstone persistence (meaning an abrupt crash before compaction would lose soft-delete marks unless persisted in the volume tail). Second, JavaScript `Map` objects carry significant per-entry GC/object overhead (`~64–96 bytes` per entry vs `~16 bytes` in C++/Rust flat open-addressed arrays). Third, `compact()` here freezes mutations briefly; production compactors copy live blobs asynchronously into a shadow file and reconcile concurrent deletes via a short write log before swapping!
+- **Limitations:**
+  - **Durability:** using an in-memory `Buffer` omits asynchronous `fs.open` / `fs.read` / `fs.fsync` calls and on-disk delete tombstone persistence. An abrupt crash before compaction would lose soft-delete marks unless persisted in the volume tail.
+  - **Memory overhead:** JavaScript `Map` objects carry significant per-entry GC/object overhead (`~64–96 bytes` per entry vs `~16 bytes` in C++/Rust flat open-addressed arrays).
+  - **Blocking compaction:** `compact()` here freezes mutations briefly. Production compactors copy live blobs asynchronously into a shadow file and reconcile concurrent deletes via a short write log before swapping!
 
 ## Common Mistakes and Misconceptions
 
@@ -354,15 +431,26 @@ export class BlobVolumeStore {
 A Haystack-style blob store has **no folders, no hierarchical `ls` listing, and no partial byte edits**. If your workload requires listing prefixes (`reports/2026/*`) or mutating blocks inside a live database file, use S3-style Object Storage or Block/Distributed File Storage instead.
 </Warning>
 
-- **Overlooking Index RAM Scaling on Tiny Payloads:** An in-memory hash index works effortlessly when blobs average `100–300 KB`, because `16 bytes` of RAM indexes `200 KB` of disk (`0.008%` RAM-to-disk ratio). If blobs shrink to `1 KB` records, the index needs `1.6%`+ of total disk in expensive DRAM—requiring an SSD-backed index (`RocksDB`) or payload batching!
+- **Overlooking Index RAM Scaling on Tiny Payloads:**
+  - **Blobs averaging `100–300 KB`:** an in-memory hash index works effortlessly, because `16 bytes` of RAM indexes `200 KB` of disk (`0.008%` RAM-to-disk ratio).
+  - **Blobs shrinking to `1 KB` records:** the index needs `1.6%`+ of total disk in expensive DRAM. This requires an SSD-backed index (`RocksDB`) or payload batching!
 - **Letting Compaction Run Unthrottled During Peak Traffic:** Copying `100 GB` volumes at full disk speed saturates SATA/SAS queues, spiking `p99` foreground user photo latency from `8 ms` to `400 ms`. Always cap compaction I/O bandwidth and run heavy compaction during off-peak hours.
-- **Deleting Reference-Counted Deduplicated Blobs Without Tombstone Grace Periods:** In deduplicated content-addressable blob stores, immediately deleting a `SHA-256` chunk when `refCount` hits `0` can race with an incoming duplicate upload referencing that same hash! Always mark chunks eligible with a **grace period (e.g. 24h)** and re-verify `refCount == 0` under lock before purging.
+- **Deleting Reference-Counted Deduplicated Blobs Without Tombstone Grace Periods:** In deduplicated content-addressable blob stores, do not immediately delete a `SHA-256` chunk when `refCount` hits `0`. That can race with an incoming duplicate upload referencing that same hash! Always mark chunks eligible with a **grace period (e.g. 24h)** and re-verify `refCount == 0` under lock before purging.
 
 ## Failure Scenarios
 
-1. **RAM Index Corruption / Process Restart Without Checkpoint:** A storage node crashes abruptly due to a power supply reset. Without a clean RAM checkpoint, the node cannot answer reads until it rebuilds its `Map` of 500 million needles—which takes several minutes scanning `100 GB` volumes sequentially. *Mitigation:* persist periodic snapshot checkpoints of the hash index to SSD and replay only the small un-checkpointed volume tail on startup, while routing traffic to surviving replicas during recovery.
-2. **Volume Disk-Full Deadlock During Compaction:** An operations team lets storage nodes reach `98%` disk utilization before triggering compaction on a volume with `40%` deleted blobs. Because compaction needs `60 GB` of contiguous free space to write the clean replacement volume *before* deleting the `100 GB` old volume, compaction fails with `ENOSPC`! *Mitigation:* enforce a hard write-admission ceiling at `80–85%` capacity so compaction always retains scratch headroom.
-3. **Cold Erasure-Coded Rebuild Cascading Overloads (`f4`):** During a double disk failure in a cold `RS(10, 4)` volume group, reconstructing cold blocks requires fetching 10 peer blocks across datacenter switches. If an aggressive batch analytics job scrapes millions of cold archive images simultaneously during degraded mode, cross-rack network links congest. *Mitigation:* apply strict rate limits on cold degraded reads and isolate cold-tier network VLANs from hot-tier traffic.
+1. **RAM Index Corruption / Process Restart Without Checkpoint:**
+   - **Cause:** a storage node crashes abruptly due to a power supply reset, without a clean RAM checkpoint.
+   - **Effect:** the node cannot answer reads until it rebuilds its `Map` of 500 million needles. That takes several minutes of scanning `100 GB` volumes sequentially.
+   - **Mitigation:** persist periodic snapshot checkpoints of the hash index to SSD and replay only the small un-checkpointed volume tail on startup. Route traffic to surviving replicas during recovery.
+2. **Volume Disk-Full Deadlock During Compaction:**
+   - **Cause:** an operations team lets storage nodes reach `98%` disk utilization before triggering compaction on a volume with `40%` deleted blobs.
+   - **Effect:** compaction needs `60 GB` of contiguous free space to write the clean replacement volume *before* deleting the `100 GB` old volume. It fails with `ENOSPC`!
+   - **Mitigation:** enforce a hard write-admission ceiling at `80–85%` capacity so compaction always retains scratch headroom.
+3. **Cold Erasure-Coded Rebuild Cascading Overloads (`f4`):**
+   - **Cause:** during a double disk failure in a cold `RS(10, 4)` volume group, reconstructing cold blocks requires fetching 10 peer blocks across datacenter switches.
+   - **Effect:** if an aggressive batch analytics job scrapes millions of cold archive images simultaneously during degraded mode, cross-rack network links congest.
+   - **Mitigation:** apply strict rate limits on cold degraded reads and isolate cold-tier network VLANs from hot-tier traffic.
 
 ## Knowledge Checks
 
@@ -381,7 +469,8 @@ A Haystack-style blob store has **no folders, no hierarchical `ls` listing, and 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — Packing eliminates per-file OS inode and directory-entry disk seeks, reducing cold blob reads from 3+ random seeks down to 1 single pread() seek.</strong></p>
-    <p>At tens of millions of small files per host, kernel slab memory cannot cache every directory block and inode, forcing 2+ extra metadata disk seeks before reading a single 50 KB JPEG. With only ~100 volume files per drive, OS metadata stays tiny in RAM and the blob engine's compact RAM hash table resolves <code>(volume_id, offset, size)</code> directly in <code>O(1)</code> memory time, requiring exactly 1 disk seek per read.</p>
+    <p><strong>Tens of millions of small files per host:</strong> kernel slab memory cannot cache every directory block and inode. This forces 2+ extra metadata disk seeks before reading a single 50 KB JPEG.</p>
+    <p><strong>Only ~100 volume files per drive:</strong> OS metadata stays tiny in RAM. The blob engine's compact RAM hash table resolves <code>(volume_id, offset, size)</code> directly in <code>O(1)</code> memory time, requiring exactly 1 disk seek per read.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -392,7 +481,12 @@ A Haystack-style blob store has **no folders, no hierarchical `ls` listing, and 
   prompt="When a user deletes a photo in a Haystack-style blob store, why does the engine append a soft-delete tombstone rather than overwriting or truncating the bytes directly inside the 100 GB volume file?"
   >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>Truncating or punching holes inside the middle of a giant contiguous 100 GB file requires shifting subsequent gigabytes of data (prohibitively slow) or leaving fragmented variable-sized holes (turning simple append-only tail writes into a complex free-list allocator with external fragmentation). Instead, flipping a tombstone flag in RAM and appending a tiny delete record keeps writes strictly sequential; a background <strong>compaction worker</strong> later copies only live needles into a clean new volume once dead space crosses a threshold (e.g., 20%).</p>
+    <p>Truncating or punching holes inside the middle of a giant contiguous 100 GB file has two bad outcomes:</p>
+    <ul>
+      <li>Shifting subsequent gigabytes of data, which is prohibitively slow.</li>
+      <li>Leaving fragmented variable-sized holes. This turns simple append-only tail writes into a complex free-list allocator with external fragmentation.</li>
+    </ul>
+    <p>Instead, flipping a tombstone flag in RAM and appending a tiny delete record keeps writes strictly sequential. A background <strong>compaction worker</strong> later copies only live needles into a clean new volume once dead space crosses a threshold (e.g., 20%).</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -405,7 +499,11 @@ A Haystack-style blob store has **no folders, no hierarchical `ls` listing, and 
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>What breaks first: DRAM capacity for the in-memory index.</strong></p>
     <p>A 120 TB server storing 300 KB blobs holds <code>400 million</code> needles (<code>~8–12 GB</code> RAM). If average blob size shrinks 150x down to <code>2 KB</code>, that same 120 TB server holds <strong>60 billion needles</strong>—requiring <code>60B × 16 bytes ≈ 960 GB</code> of RAM purely for the index!</p>
-    <p><strong>Adaptations:</strong> (1) Inline tiny <code>&lt;= 4 KB</code> thumbnails directly inside the primary metadata/messaging database or pack related thumbnails (e.g., all message attachments in a conversation page) into larger coalesced blobs; or (2) move the offset index off DRAM onto fast local <strong>NVMe SSDs</strong> (using an LSM/RocksDB index with Bloom filters), trading 1 fast NVMe lookup (<code>~100 microseconds</code>) to save hundreds of gigabytes of DRAM.</p>
+    <p><strong>Adaptations:</strong></p>
+    <ol>
+      <li>Inline tiny <code>&lt;= 4 KB</code> thumbnails directly inside the primary metadata/messaging database, or pack related thumbnails (e.g., all message attachments in a conversation page) into larger coalesced blobs.</li>
+      <li>Move the offset index off DRAM onto fast local <strong>NVMe SSDs</strong> (using an LSM/RocksDB index with Bloom filters). This trades 1 fast NVMe lookup (<code>~100 microseconds</code>) to save hundreds of gigabytes of DRAM.</li>
+    </ol>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -416,7 +514,7 @@ A Haystack-style blob store has **no folders, no hierarchical `ls` listing, and 
   prompt="A 100 GB read-only Haystack volume currently contains 68 GB of live needles and 32 GB of soft-deleted needles. Suppose background compaction copies live needles sequentially at 120 MB/s and the node has 50 GB of free disk space left. Can compaction run safely on this volume, and approximately how long will the sequential copy phase take?"
   >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Can it run? No—this violates safe capacity headroom!</strong> Wait—look carefully: the clean output volume needs <code>68 GB</code> of temporary disk space while the old <code>100 GB</code> volume still exists on disk until atomic swap and unlink! With only <code>50 GB</code> of free space remaining, compaction will hit <code>ENOSPC</code> after copying 50 GB.</p>
+    <p><strong>Can it run? No—this violates safe capacity headroom!</strong> The clean output volume needs <code>68 GB</code> of temporary disk space, while the old <code>100 GB</code> volume still exists on disk until atomic swap and unlink! With only <code>50 GB</code> of free space remaining, compaction will hit <code>ENOSPC</code> after copying 50 GB.</p>
     <p>If sufficient free space (<code>&gt;= 70 GB</code>) <em>were</em> present, copying <code>68 GB = 69,632 MB</code> at <code>120 MB/s</code> takes <code>69,632 ÷ 120 ≈ 580 seconds (~9.7 minutes)</code> (excluding checksum verification overhead).</p>
   </ExpandableAnswer>
 </PracticeQuestion>

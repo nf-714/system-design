@@ -60,6 +60,33 @@ Relational normalization removes redundant storage and update anomalies by ensur
 Notice a subtle domain rule: copying `unit_price_cents` from `products` into `order_items` at checkout time is **not** redundant data—it is an immutable **point-in-time historical fact**. If the catalog price rises next month, past receipts must still show what the buyer actually paid.
 </Callout>
 
+```pixel
+title: One fact, one place
+bad1 = doc 0,0 Order 1
+bad2 = doc 0,1.4 Order 2
+cust = db 1.7,0.7 Customers
+o1 = doc 3.2,0 Order 1 (new)
+o2 = doc 3.2,1.4 Order 2 (new)
+o1 -- cust
+o2 -- cust
+# The email is copied | Both orders store Sam's email inside themselves. It looks convenient.
+@bad1 warn "sam@old.com"
+@bad2 warn "sam@old.com"
+# Sam changes it | One copy is updated and the other is forgotten. Now the database disagrees with itself.
+@bad1 ok "sam@new.com"
+@bad2 bad "sam@old.com"
+# Store it once | Normalizing moves the email to a customers table. Each order keeps only the customer's id.
+@cust accent "7: sam@new.com"
+o1 > cust: customer 7
++ o2 > cust: customer 7
+@o1 accent "customer 7"
+@o2 accent "customer 7"
+# One change fixes everything | Update a single row and every order sees it. The cost is a join when you read.
+@cust ok "one copy"
+cust > o1: current email !ok
++ cust > o2: current email !ok
+```
+
 ### Surrogate Keys vs. Natural Keys vs. Time-Ordered IDs
 
 How you identify each row shapes both storage overhead and index B+Tree health:
@@ -91,15 +118,22 @@ Every secondary index entry stores the secondary key plus the primary key pointe
    - Base table raw size = 500,000,000 × 155 B ≈ 77.5 GB (plus ~20–30% page overhead ≈ 95–100 GB)
 </Calculation>
 
-Look at what that math proves: storing UUIDs as unparsed 36-character strings adds over **100 GiB** of pure bloat to indexes and child foreign keys, pushing working sets out of RAM and degrading buffer-pool hit rates. If external clients need unguessable IDs, store a compact 64-bit integer (`BIGINT` or Snowflake ID) internally for joins/FKs and optionally expose an encoded public ID or binary `UUIDv7` (`16 bytes`) at the edge.
+Look at what that math proves. Storing UUIDs as unparsed 36-character strings adds over **100 GiB** of pure bloat to indexes and child foreign keys. That pushes working sets out of RAM and degrades buffer-pool hit rates.
+
+If external clients need unguessable IDs:
+
+- **Internally:** store a compact 64-bit integer (`BIGINT` or Snowflake ID) for joins/FKs.
+- **At the edge:** optionally expose an encoded public ID or binary `UUIDv7` (`16 bytes`).
 
 ## Step-by-Step Walkthrough
 
 Watch how an engineer walks through data modeling cleanly in an architecture review:
 
-1. **Extract nouns and cardinalities from product flows:** List core entities (`Organization`, `User`, `Project`, `Issue`, `Label`, `Comment`) and annotate relationships (`Organization 1:N Project`, `Project 1:N Issue`, `Issue M:N Label`, `User M:N Organization` via membership role).
+1. **Extract nouns and cardinalities from product flows:**
+   - List core entities (`Organization`, `User`, `Project`, `Issue`, `Label`, `Comment`).
+   - Annotate relationships (`Organization 1:N Project`, `Project 1:N Issue`, `Issue M:N Label`, `User M:N Organization` via membership role).
 2. **Resolve M:N relationships into junction entities:** Never store comma-separated IDs or unindexed arrays when you must query in both directions ("all labels on an issue" AND "all issues for a label"). Create `issue_labels(issue_id, label_id, applied_at)` with a composite primary key `(issue_id, label_id)` plus an inverted secondary index `(label_id, issue_id)`.
-3. **Verify 3NF and separate hot vs. cold columns:** Keep narrow, frequently queried columns (`id, org_id, status, assignee_id, title`) in `issues` while extracting multi-kilobyte markdown descriptions or audit logs into `issue_bodies` or object storage if list queries touch millions of rows.
+3. **Verify 3NF and separate hot vs. cold columns:** Keep narrow, frequently queried columns (`id, org_id, status, assignee_id, title`) in `issues`. If list queries touch millions of rows, extract multi-kilobyte markdown descriptions or audit logs into `issue_bodies` or object storage.
 4. **Choose keys for tenancy and sharding:** Prefix multi-tenant tables with `org_id` in composite keys and indexes so every tenant query hits contiguous key ranges and future sharding by `org_id` stays co-located.
 5. **Plan schema evolution rules:** Require nullable additions (`ALTER TABLE ... ADD COLUMN` with defaults), avoid destructive column renames in place, and enforce foreign key or check constraints where consistency outweighs cross-service decoupling.
 
@@ -160,11 +194,16 @@ erDiagram
     timestamptz applied_at
   }
 ```
+
 </ArchitectureDiagram>
 
 ### Diagram Breakdown
 
-- **Component responsibilities:** `ORGANIZATIONS` anchors tenant boundaries; `ISSUES` holds compact, hot metadata needed by Kanban boards and filter queries; `ISSUE_BODIES` isolates large text payloads (`1:1` vertical partitioning) so scanning 1,000 issue headers does not pull megabytes of markdown into the database buffer pool; `ISSUE_LABELS` converts `M:N` tags into an explicit indexed bridge.
+- **Component responsibilities:**
+  - `ORGANIZATIONS` anchors tenant boundaries.
+  - `ISSUES` holds compact, hot metadata needed by Kanban boards and filter queries.
+  - `ISSUE_BODIES` isolates large text payloads (`1:1` vertical partitioning). Scanning 1,000 issue headers then does not pull megabytes of markdown into the database buffer pool.
+  - `ISSUE_LABELS` converts `M:N` tags into an explicit indexed bridge.
 - **Data flow & access patterns:** Board loads query `ISSUES` filtered by `(org_id, project_id, status)`. Opening an issue modal joins `ISSUE_BODIES` by primary key `issue_id` (`O(log N)` single lookup). Tag filters probe `(label_id, issue_id)` on `ISSUE_LABELS`.
 - **Scaling behavior:** Carrying `org_id` across core tables enables future shard placement where all rows for one organization reside on the same physical shard without cross-shard joins.
 - **Failure behavior:** Foreign keys guarantee no orphan `ISSUE_LABELS` or `PROJECTS` exist if a parent entity is removed. If a write path ever splits `ISSUES` and `ISSUE_BODIES` across separate storage tiers (for example, Postgres + S3), missing transactional coordination creates dangling references unless repaired via background reconciliation.
@@ -188,9 +227,11 @@ erDiagram
 
 ## Real-World Engineering Context
 
-- **Verified industry practice:** Large relational systems such as **Shopify** and **GitHub** rely heavily on normalized MySQL schemas using explicit `shop_id` / `repository_id` tenant scoping columns so that multi-terabyte databases can later be partitioned by tenant without rewriting every table join.
-- **Idiosyncrasies across engines:** In **PostgreSQL**, secondary indexes point to physical heap tuple locations (`ctid`), so primary key size mainly affects child foreign keys—whereas in **MySQL InnoDB**, tables are clustered by the primary key, meaning every secondary index embeds a full copy of the primary key! Thus a 36-byte text UUID in InnoDB inflates *every single secondary index* dramatically.
-- **Teaching simplification vs. production reality:** Textbook normalization drills often present `1NF -> 2NF -> 3NF -> BCNF` purely as academic exercises. In production systems, engineers pair 3NF core tables with carefully scoped **JSONB** columns for sparse, rapidly evolving tenant custom fields—avoiding hundreds of `NULL` columns or complex Entity-Attribute-Value (EAV) tables while keeping core relational columns strongly typed.
+- **Verified industry practice:** Large relational systems such as **Shopify** and **GitHub** rely heavily on normalized MySQL schemas using explicit `shop_id` / `repository_id` tenant scoping columns. Multi-terabyte databases can later be partitioned by tenant without rewriting every table join.
+- **Idiosyncrasies across engines:**
+  - **PostgreSQL:** secondary indexes point to physical heap tuple locations (`ctid`), so primary key size mainly affects child foreign keys.
+  - **MySQL InnoDB:** tables are clustered by the primary key, meaning every secondary index embeds a full copy of the primary key! Thus a 36-byte text UUID in InnoDB inflates *every single secondary index* dramatically.
+- **Teaching simplification vs. production reality:** Textbook normalization drills often present `1NF -> 2NF -> 3NF -> BCNF` purely as academic exercises. In production systems, engineers pair 3NF core tables with carefully scoped **JSONB** columns for sparse, rapidly evolving tenant custom fields. This avoids hundreds of `NULL` columns or complex Entity-Attribute-Value (EAV) tables while keeping core relational columns strongly typed.
 
 ## Code / Pseudocode Example
 
@@ -278,7 +319,10 @@ Modeling custom attributes as generic `(entity_id, attr_name, attr_value_text)` 
 
 1. **Unindexed Reverse Foreign Key Cascading Delete:** Deleting a `label` triggers `ON DELETE CASCADE` on `issue_labels`. Without `idx_issue_labels_reverse(label_id, issue_id)`, the engine performs a full sequential scan of hundreds of millions of `issue_labels` rows while holding table locks, stalling concurrent tag writes. Mitigation: always index foreign key columns on child tables.
 2. **Polymorphic Association Without Integrity:** Modeling `comments(parent_type, parent_id)` for both `issues` and `pull_requests` disables SQL foreign keys, silently accumulating orphaned rows when parent records are deleted. Mitigation: prefer explicit nullable foreign keys (`issue_id`, `pr_id` with a mutual-exclusion `CHECK`) or separate association tables.
-3. **Unbounded Array Columns for `M:N` Relationships:** Storing `label_ids BIGINT[]` on `issues` works at 5 labels/issue, then breaks when an automated bot attaches 5,000 labels—blowing row tuple limits and causing heavy row rewrites on every tag change. Mitigation: use a junction table whenever cardinality is unbounded.
+3. **Unbounded Array Columns for `M:N` Relationships:**
+   - **Cause:** storing `label_ids BIGINT[]` on `issues` works at 5 labels/issue. Then an automated bot attaches 5,000 labels.
+   - **Effect:** this blows row tuple limits and causes heavy row rewrites on every tag change.
+   - **Mitigation:** use a junction table whenever cardinality is unbounded.
 
 ## Knowledge Checks
 
@@ -309,7 +353,12 @@ Modeling custom attributes as generic `(entity_id, attr_name, attr_value_text)` 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>Sequential keys append new rows almost exclusively to the rightmost leaf page of the primary B+Tree index. That single leaf page stays hot in the buffer pool (RAM), fills cleanly, and flushes sequentially to disk.</p>
-    <p>Random <code>UUIDv4</code> values scatter new inserts uniformly across the entire key range. Once the index exceeds available RAM, nearly every insert targets a cold leaf page sitting on disk, forcing a synchronous random disk read into the buffer pool, modifying one page, and triggering frequent 50% leaf page splits and dirty-page evictions—dramatically increasing disk IOPS and write amplification. Time-ordered <code>UUIDv7</code> restores append locality while preserving decentralized generation.</p>
+    <p>Random <code>UUIDv4</code> values scatter new inserts uniformly across the entire key range. Once the index exceeds available RAM, nearly every insert targets a cold leaf page sitting on disk. Each one:</p>
+    <ul>
+      <li>Forces a synchronous random disk read into the buffer pool to modify one page.</li>
+      <li>Triggers frequent 50% leaf page splits and dirty-page evictions.</li>
+    </ul>
+    <p>This dramatically increases disk IOPS and write amplification. Time-ordered <code>UUIDv7</code> restores append locality while preserving decentralized generation.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -321,7 +370,8 @@ Modeling custom attributes as generic `(entity_id, attr_name, attr_value_text)` 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Apply 1:1 vertical partitioning (or move blobs to object storage).</strong></p>
-    <p>Keeping a 200 KB payload inline inside the same hot table row pollutes buffer pool memory—even if queries omit the body column, wide variable-length data fragments pages or forces out-of-line TOAST/overflow page management. Placing metadata (<code>id, folder_id, title, owner_id, updated_at</code>) in <code>documents</code> and the 200 KB body in <code>document_contents(doc_id PK, payload)</code> (or S3/GCS with a versioned key) keeps folder-listing pages tiny, cacheable, and orders of magnitude faster to scan.</p>
+    <p><strong>Problem:</strong> keeping a 200 KB payload inline inside the same hot table row pollutes buffer pool memory. Even if queries omit the body column, wide variable-length data fragments pages or forces out-of-line TOAST/overflow page management.</p>
+    <p><strong>Solution:</strong> place metadata (<code>id, folder_id, title, owner_id, updated_at</code>) in <code>documents</code>. Place the 200 KB body in <code>document_contents(doc_id PK, payload)</code> (or S3/GCS with a versioned key). Folder-listing pages stay tiny, cacheable, and orders of magnitude faster to scan.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

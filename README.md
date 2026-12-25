@@ -36,6 +36,7 @@ npx tsx scripts/check-lesson.mts content/<course>/<module>/<lesson>.mdx
 - **MDX** — lessons are the source of truth, compiled and evaluated at build time
 - **Tailwind CSS** — design system, dark and light mode
 - **Mermaid** — architecture and sequence diagrams rendered inline
+- **Pixel diagrams** — animated step-by-step explainers written as plain text in the lesson
 - **rehype-pretty-code / Shiki** — syntax-highlighted code blocks with copy-to-clipboard
 - **MiniSearch** — client-side full-text search across every lesson (Cmd/Ctrl+K)
 - **Local storage** — progress tracking (completion, continue-learning) with no backend
@@ -110,6 +111,35 @@ flowchart LR
 ```
 
 Supported diagram types: `flowchart`, `graph`, `sequenceDiagram`, `stateDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `xychart-beta`. Always quote labels containing parentheses; never put HTML tags inside labels. Every diagram must be accompanied by prose explaining component responsibilities, data flow, behavior under load, and failure modes.
+
+### Animated pixel diagrams
+
+A `pixel` block plays a concept step by step, with a caption for each step:
+
+````mdx
+```pixel
+title: A read that misses the cache
+app = server 0,0.5 App
+cache = cache 1.6,0 Cache
+db = db 1.6,1.5 Database
+app -- cache
+app -- db
+# Ask the cache first | It does not have the value.
+app > cache: get user 7
+cache > app: nothing !warn
+# Fall back to the database | Slower, but it always knows.
+app > db: get user 7
+db > app: Ana !ok
+@db ok "found it"
+```
+````
+
+- `id = kind column,row Label` places a block. Kinds: `box`, `server`, `db`, `cache`, `client`, `phone`, `user`, `queue`, `log`, `stack`, `bar`, `doc`, `gate`, `router`, `clock`, `lock`, `cloud`, `globe`. Queues, logs, stacks and bars take `{filled/capacity}`.
+- `a -- b` draws a line, `a .. b` a dashed one.
+- `# Headline | Caption` starts a step. `a > b: label` sends something; `+ a > b` sends it together with the previous one.
+- `@id tone "note" fill` changes a block until it is changed again. Tones: `none`, `accent`, `ok`, `warn`, `bad`, `off`. Moves take one too, as `!tone`.
+
+Keep scenes within four columns, labels under about 16 characters, and 3–5 steps. The code lives in `src/lib/pixel-scene.ts` and `src/components/mdx/pixel-*` (the component art is in `pixel-sprites.ts`); a mistake in a block fails `verify:content` and the build.
 
 ## How progress tracking works
 

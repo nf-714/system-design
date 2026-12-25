@@ -30,9 +30,14 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-In distributed caches, partitioned key-value stores, and sticky load balancers, thousands of stateless application servers must independently answer one question in microseconds without talking to a central coordinator: **which storage node owns key `K`?**
+Distributed caches, partitioned key-value stores, and sticky load balancers share a problem. Thousands of stateless application servers must independently answer one question in microseconds, without talking to a central coordinator: **which storage node owns key `K`?**
 
-If you answer that question using `hash(K) % N`, resizing the fleet from `10` nodes to `11` nodes—or losing 1 server to a crash—scrambles nearly **91% of all key mappings simultaneously**. In a distributed cache, that causes a sudden **cache-miss stampede** straight into your primary databases. In a persistent sharded store, it triggers massive cross-network data migrations. **Consistent hashing** solves this by decoupling key placement from the exact count `N`, ensuring that adding or removing a node only moves keys proportional to **`1 / N`** of the dataset.
+Suppose you answer that question using `hash(K) % N`. Resizing the fleet from `10` nodes to `11` nodes—or losing 1 server to a crash—scrambles nearly **91% of all key mappings simultaneously**.
+
+- **In a distributed cache**, that causes a sudden **cache-miss stampede** straight into your primary databases.
+- **In a persistent sharded store**, it triggers massive cross-network data migrations.
+
+**Consistent hashing** solves this by decoupling key placement from the exact count `N`. Adding or removing a node only moves keys proportional to **`1 / N`** of the dataset.
 
 ## The Problem Before the Solution
 
@@ -44,13 +49,13 @@ At 2:00 PM, Cache Node 4 suffers a kernel panic and drops out of health checks (
 2. **Database meltdown:** Cache hit rate collapses from `98.5%` to `~11%` within a single second. Reads hitting PostgreSQL leap from `1,500 QPS` to `88,000 QPS`, saturating connection pools and taking the entire site offline.
 3. **Double pain on recovery:** When Node 4 reboots five minutes later (`N = 9 -> 10`), another ~90% of keys scramble again!
 
-Engineering teams need a deterministic routing function where losing or adding 1 node out of `N` disturbs only **`~1 / N`** of the keys (about `10%`), leaving **`~90%`** of cached data undisturbed on its existing servers.
+Engineering teams need a deterministic routing function. Losing or adding 1 node out of `N` should disturb only **`~1 / N`** of the keys (about `10%`). The other **`~90%`** of cached data stays undisturbed on its existing servers.
 
 ## First-Principles Explanation
 
 ### 1. Why Modulo Hashing Explodes
 
-Suppose two keys map via `hash(key) % 10` and then resize to `hash(key) % 11`. Because `10` and `11` are coprime, a uniformly hashed integer `h` falls in the same bucket `h % 10 == h % 11` **only when `h mod 110 < 10`** (since for remainders `0..9` modulo `110`, both `% 10` and `% 11` yield the same value!).
+Suppose two keys map via `hash(key) % 10` and then resize to `hash(key) % 11`. `10` and `11` are coprime. So a uniformly hashed integer `h` falls in the same bucket `h % 10 == h % 11` **only when `h mod 110 < 10`**. The reason: for remainders `0..9` modulo `110`, both `% 10` and `% 11` yield the same value!
 
 Thus, the fraction of keys that stay on their exact same node is `10 / 110 = 1 / 11 ≈ 9.09%`, while **`10 / 11 ≈ 90.91%`** move! Generally, resizing `N -> N + 1` via modulo remaps roughly **`N / (N + 1)`** of all keys—approaching **100%** as `N` grows.
 
@@ -67,11 +72,51 @@ Now watch what happens when `N` changes:
 - **Adding Node `X`:** Node `X` lands inside one arc between predecessor `P` and successor `S`. **Only keys in the arc `(P, X]` move from `S` to `X`!** Every other arc across the entire ring stays 100% untouched. On average, across `N` uniformly spaced nodes, that arc holds **`K / (N + 1)`** keys.
 - **Removing Node `Y`:** Only keys owned by `Y` (`~K / N` keys) walk clockwise to `Y`'s immediate successor `S`; keys on all other `N - 1` nodes stay completely put.
 
+```pixel
+title: Adding a server without moving everything
+a = server 1.5,0 Server A
+b = server 3,1.1 Server B
+c = server 1.5,2.2 Server C
+d = server 0,1.1 Server D (new)
+k1 = doc 2.6,0.1 Key 1
+k2 = doc 2.6,2.2 Key 2
+k3 = doc 0.3,2.2 Key 3
+a -- b
+b -- c
+c -- d
+d -- a
+@d off "not here yet"
+# Put servers on a circle | Hash each server's name to get its place on a ring.
+@d off "not here yet"
+@a accent ""
+@b accent ""
+@c accent ""
+# A key walks clockwise | Hash the key too, then move clockwise. The first server you meet owns it.
+k1 > b: next is B !ok
+k2 > c: next is C !ok
+k3 > a: next is A !ok
+@k1 ok "on B"
+@k2 ok "on C"
+@k3 ok "on A"
+# Add server D | D lands between C and A. It takes over only the keys in that one slice.
+@d ok "joins"
+k3 > d: now D is first !warn
+@k3 warn "moved to D"
+# The rest stay put | Keys 1 and 2 did not move. With "hash mod N", nearly every key would have changed server at once.
+@k1 ok "still on B"
+@k2 ok "still on C"
+# Even out the slices | Real rings give each server many points, called virtual nodes, so no one gets a huge slice by bad luck.
+@a accent "many points"
+@b accent "many points"
+@c accent "many points"
+@d accent "many points"
+```
+
 ### 3. Why Single-Token Rings Fail in Practice
 
 Assigning just *one* point on the ring per physical server satisfies the `K / N` movement bound on average, yet fails badly in real production clusters for three reasons:
 
-1. **Severe load skew:** Placing only `N = 5` or `N = 10` random points around a `2^32` circle produces wildly uneven arc lengths (the largest arc commonly exceeds the smallest arc by **4x–10x**), overloading one host while starving others.
+1. **Severe load skew:** Placing only `N = 5` or `N = 10` random points around a `2^32` circle produces wildly uneven arc lengths. The largest arc commonly exceeds the smallest arc by **4x–10x**. This overloads one host while starving others.
 2. **Cascading failure on node death:** When Node `Y` crashes, **100% of `Y`'s load dumps onto its single clockwise neighbor `S`**, doubling `S`'s traffic instantly and risking a domino failure around the ring!
 3. **Hardware heterogeneity blindness:** A `256 GB` machine and a `64 GB` legacy node receive equal odds of owning large arcs.
 
@@ -82,11 +127,16 @@ The solution is **virtual nodes (vnodes)**: instead of hashing a server once, ha
 Using `V = 100–256` virtual tokens per physical server fixes all three single-token flaws simultaneously:
 
 - **Smooth statistical balance:** Each physical server owns `V` random small slices scattered around the ring. By the Central Limit Theorem, the **standard deviation of load across physical servers drops roughly as `1 / sqrt(V)`**. With `V = 1`, standard deviation often exceeds `60–100%`; with `V = 200`, standard deviation drops around **`~7%`**.
-- **Distributed failure absorption:** When `cache-04` crashes, its `200` tiny arcs have `200` different clockwise neighbors spread evenly across *all* surviving servers (`~1/(N-1)` extra load per survivor rather than `+100%` on one victim!).
+- **Distributed failure absorption:** When `cache-04` crashes, its `200` tiny arcs have `200` different clockwise neighbors spread evenly across *all* surviving servers. Each survivor takes `~1/(N-1)` extra load rather than `+100%` landing on one victim!
 - **Weighted capacity:** A machine with `2x` RAM or SSD capacity simply registers **`2 * V`** virtual tokens (`400` vnodes vs `200`), automatically absorbing double the keyspace!
 
 <Callout type="warning" title="Don't Push Vnodes Too High in Stateful Clusters">
-Why not set `V = 10,000` everywhere? First, ring lookup structures grow to `O(N × V)` entries, increasing RAM usage and CPU binary-search cache misses on every request. Second—and far more dangerous in **stateful replicated databases like Cassandra**—if each physical node owns 256+ scattered token ranges, every node becomes a replica neighbor of almost *every other node in the cluster*. Losing any 2 random nodes simultaneously has a much higher probability of taking down overlapping replicas of some range! Modern Cassandra lowered its default from `256` down to `16` tokens (`allocate_tokens_for_local_replication_factor`) to bound blast radius.
+Why not set `V = 10,000` everywhere?
+
+- **Cost:** ring lookup structures grow to `O(N × V)` entries, increasing RAM usage and CPU binary-search cache misses on every request.
+- **Blast radius:** this is far more dangerous in **stateful replicated databases like Cassandra**. If each physical node owns 256+ scattered token ranges, every node becomes a replica neighbor of almost *every other node in the cluster*. Losing any 2 random nodes simultaneously has a much higher probability of taking down overlapping replicas of some range!
+
+Modern Cassandra lowered its default from `256` down to `16` tokens (`allocate_tokens_for_local_replication_factor`) to bound blast radius.
 </Callout>
 
 ### 5. Replica Placement on a Consistent Hash Ring
@@ -99,8 +149,13 @@ Instead, the coordinator walks clockwise starting from `hash(key)` and collects 
 
 Three modern algorithms challenge classic hash rings depending on your constraints:
 
-- **Rendezvous Hashing (Highest Random Weight / HRW):** For key `K` and every live node `S_i`, compute `score(K, S_i) = hash(K + ":" + S_i)` and assign `K` to the node with the **maximum score** (or top `RF` scores for replication!). Zero ring state, mathematically uniform load, trivial weighting, and `~1/N` movement—at the cost of **`O(N)` hashing per lookup** (fast for `N <= 200`, slower for `N = 5,000`).
-- **Jump Consistent Hash (Lamping & Veach, Google):** Uses an iterative pseudo-random jump formula taking `(key64, numBuckets)` and returning a bucket in `[0, numBuckets - 1]` in **`O(ln N)` time and `O(1)` memory** with near-zero skew (`<0.00001%`)! Fatal constraint: nodes must be numbered `0..N-1`, so **removing an arbitrary middle node (`node 3` out of `10`) is unsupported** without cascading shifts—making Jump Hash ideal for persistent shard buckets that only append, not ephemeral cache hosts.
+- **Rendezvous Hashing (Highest Random Weight / HRW):** For key `K` and every live node `S_i`, compute `score(K, S_i) = hash(K + ":" + S_i)`. Assign `K` to the node with the **maximum score** (or top `RF` scores for replication!).
+  - **Benefits:** zero ring state, mathematically uniform load, trivial weighting, and `~1/N` movement.
+  - **Cost:** **`O(N)` hashing per lookup** (fast for `N <= 200`, slower for `N = 5,000`).
+- **Jump Consistent Hash (Lamping & Veach, Google):** Uses an iterative pseudo-random jump formula taking `(key64, numBuckets)` and returning a bucket in `[0, numBuckets - 1]`.
+  - **Benefits:** **`O(ln N)` time and `O(1)` memory** with near-zero skew (`<0.00001%`)!
+  - **Fatal constraint:** nodes must be numbered `0..N-1`. So **removing an arbitrary middle node (`node 3` out of `10`) is unsupported** without cascading shifts.
+  - **Best fit:** persistent shard buckets that only append, not ephemeral cache hosts.
 - **Maglev Hashing (Google):** Precomputes a fixed-size permutation lookup table (`M = 65537` prime slots) giving **`O(1)` array-index lookup** for ultra-high-PPS network load balancers while minimizing connection disruption when backends churn.
 
 ## Practical Worked Examples
@@ -132,7 +187,7 @@ Let's compare exact key movement, ring memory footprint, and variance reduction 
 
 ## Step-by-Step Walkthrough
 
-Trace how a request resolves a key and recovers from a crash on a 3-node consistent hash ring (`A`, `B`, `C`) with `V = 2` vnodes per physical node (`2^32` ring, written here as `[0 .. 360°)` for intuitive clarity):
+Trace how a request resolves a key and recovers from a crash on a 3-node consistent hash ring (`A`, `B`, `C`). The ring has `V = 2` vnodes per physical node. It spans `2^32`, written here as `[0 .. 360°)` for intuitive clarity:
 
 1. **Populate sorted vnode ring:**
    - `A#0 -> 30°`, `B#0 -> 90°`, `C#0 -> 140°`, `A#1 -> 210°`, `B#1 -> 270°`, `C#1 -> 330°`.
@@ -149,7 +204,11 @@ Trace how a request resolves a key and recovers from a crash on a 3-node consist
 
 ## Architecture Diagram
 
-Below is a visual representation of a **Consistent Hash Ring with Virtual Nodes**, showing clockwise key resolution, duplicate-physical-node skipping for `RF = 2` replication, and targeted redistribution when `Node B` leaves the cluster.
+Below is a visual representation of a **Consistent Hash Ring with Virtual Nodes**. It shows:
+
+- Clockwise key resolution
+- Duplicate-physical-node skipping for `RF = 2` replication
+- Targeted redistribution when `Node B` leaves the cluster
 
 <ArchitectureDiagram
   title="Consistent Hash Ring with Virtual Nodes and Replica Placement"
@@ -183,8 +242,10 @@ flowchart LR
 
 ### Communication Patterns, Scaling, and Failure Behavior
 
-- **Scaling:** Adding `Node D` inserts `V` new tokens into the sorted array; existing clients start routing only `~1 / (N + 1)` of requests to `D`, leaving `~N / (N + 1)` cache warmth intact across `A, B, C`.
-- **Failure behavior:** Under asymmetric network partitions (where Client 1 marks Node B dead while Client 2 still reaches Node B), **split-view routing** sends reads/writes for `B`'s range to `C` from Client 1 and to `B` from Client 2—harmless in best-effort caches (brief stale hits), but requiring consensus membership or hinted handoff + read repair in stateful databases!
+- **Scaling:** Adding `Node D` inserts `V` new tokens into the sorted array. Existing clients start routing only `~1 / (N + 1)` of requests to `D`, leaving `~N / (N + 1)` cache warmth intact across `A, B, C`.
+- **Failure behavior:** Under asymmetric network partitions, Client 1 may mark Node B dead while Client 2 still reaches Node B. This **split-view routing** sends reads/writes for `B`'s range to `C` from Client 1 and to `B` from Client 2.
+  - **In best-effort caches:** harmless (brief stale hits).
+  - **In stateful databases:** it requires consensus membership or hinted handoff + read repair!
 
 ## Engineering Trade-Offs
 
@@ -205,9 +266,11 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry pattern — Amazon Dynamo & Apache Cassandra:** Dynamo popularized consistent hashing with virtual nodes across a `128-bit` MD5 space to achieve incremental scale-out and smooth heterogeneous capacity handling. Cassandra adopted vnodes (`num_tokens`) so adding hardware streams small ranges from many peers in parallel, though later versions reduced default `num_tokens` from `256` down to `16` (with smart token allocation) to avoid excessive replica-set overlap during simultaneous multi-node failures.
-- **Verified industry pattern — Memcached (`libketama`) & Envoy Proxy:** Stateless cache clients (like `ketama`) and L7 load balancers (`Envoy`'s Ring Hash and **Maglev** load balancers) use consistent hashing to keep cache hit ratios high across ephemeral worker fleets without maintaining centralized routing databases.
-- **Verified industry pattern — Discord & Akamai CDN:** Akamai (where consistent hashing originated in 1997) routes edge CDN content fetches consistently to edge cache servers so hot media objects don't replicate redundantly on every edge node in a PoP.
+- **Verified industry pattern — Amazon Dynamo & Apache Cassandra:**
+  - **Dynamo** popularized consistent hashing with virtual nodes across a `128-bit` MD5 space. It achieved incremental scale-out and smooth heterogeneous capacity handling.
+  - **Cassandra** adopted vnodes (`num_tokens`) so adding hardware streams small ranges from many peers in parallel. Later versions reduced default `num_tokens` from `256` down to `16` (with smart token allocation) to avoid excessive replica-set overlap during simultaneous multi-node failures.
+- **Verified industry pattern — Memcached (`libketama`) & Envoy Proxy:** Stateless cache clients (like `ketama`) and L7 load balancers (`Envoy`'s Ring Hash and **Maglev** load balancers) use consistent hashing. It keeps cache hit ratios high across ephemeral worker fleets without maintaining centralized routing databases.
+- **Verified industry pattern — Discord & Akamai CDN:** Consistent hashing originated at Akamai in 1997. Akamai routes edge CDN content fetches consistently to edge cache servers, so hot media objects don't replicate redundantly on every edge node in a PoP.
 - **Teaching simplification note:** Introductory articles often show `hash(key) % 360` with 3 nodes. Production implementations rely on `32-bit` (`FNV-1a`, `MurmurHash3`) or `64-bit`/`128-bit` (`xxHash`, `MD5`) hash spaces to avoid hash collisions across hundreds of thousands of vnodes.
 
 ## Code / Pseudocode Example
@@ -313,9 +376,17 @@ export class ConsistentHashRing {
 
 ### How This Code Works and Its Limitations
 
-- **Inputs and outputs:** `addNode()` registers `baseVnodes * weight` sorted tokens onto a `32-bit` ring (`[0, 2^32 - 1]`). `getNode(key)` executes a binary search (`upperBoundIndex`) returning the clockwise owning `nodeId` in `O(log(N × V))` time; `getReplicaNodes(key, rf)` walks clockwise from that index skipping duplicate `nodeId` entries to guarantee `rf` physically distinct servers.
-- **Why structured this way:** Keeping a contiguous sorted array ensures fast binary search with great CPU cache locality, while deterministic tie-breaking prevents ordering ambiguity if two tokens ever collide on `32-bit` hashes.
-- **Limitations:** First, `addNode` sorts the entire ring (`O(M log M)`); in high-churn environments, merge-inserting sorted tokens or maintaining a balanced binary search tree / skip list avoids re-sorting. Second, `getReplicaNodes` guarantees distinct *hosts*, not distinct *racks or availability zones*—production placement extends `seen` to track `node.az` as well. Third, consistent hashing guarantees balanced *key counts*, not immunity against a single viral **hot key**!
+- **Inputs and outputs:**
+  - `addNode()` registers `baseVnodes * weight` sorted tokens onto a `32-bit` ring (`[0, 2^32 - 1]`).
+  - `getNode(key)` executes a binary search (`upperBoundIndex`), returning the clockwise owning `nodeId` in `O(log(N × V))` time.
+  - `getReplicaNodes(key, rf)` walks clockwise from that index, skipping duplicate `nodeId` entries to guarantee `rf` physically distinct servers.
+- **Why structured this way:**
+  - Keeping a contiguous sorted array ensures fast binary search with great CPU cache locality.
+  - Deterministic tie-breaking prevents ordering ambiguity if two tokens ever collide on `32-bit` hashes.
+- **Limitations:**
+  - **Sorting cost:** `addNode` sorts the entire ring (`O(M log M)`). In high-churn environments, merge-inserting sorted tokens or maintaining a balanced binary search tree / skip list avoids re-sorting.
+  - **Placement:** `getReplicaNodes` guarantees distinct *hosts*, not distinct *racks or availability zones*. Production placement extends `seen` to track `node.az` as well.
+  - **Hot keys:** consistent hashing guarantees balanced *key counts*, not immunity against a single viral **hot key**!
 
 ## Common Mistakes and Misconceptions
 
@@ -325,13 +396,22 @@ If 80% of your cluster traffic requests a single viral key (such as `config:glob
 
 - **Using Non-Uniform or Low-Entropy Hash Functions:** Relying on naive character-sum hashes or string hashes with clustering causes severe hot ranges on the ring even with hundreds of vnodes. Use well-distributed hashes like **MurmurHash3**, **xxHash**, **FNV-1a**, or **SHA-1/MD5** truncated cleanly.
 - **Skipping Duplicate-Node Checks During Replication:** Walking `RF` consecutive tokens on a vnode ring without checking `seen.has(physicalNodeId)` can place 2 or all 3 replicas onto the exact same physical machine!
-- **Ignoring Client Ring Drift (Split-Brain Routing):** If Service Instance 1 notices Cache Node 7 restarted while Service Instance 2 thinks Node 7 is still dead, requests for Node 7's keys diverge between two hosts, yielding stale cache hits until gossip/health checks converge.
+- **Ignoring Client Ring Drift (Split-Brain Routing):** Service Instance 1 notices Cache Node 7 restarted while Service Instance 2 thinks Node 7 is still dead. Requests for Node 7's keys then diverge between two hosts. This yields stale cache hits until gossip/health checks converge.
 
 ## Failure Scenarios
 
-1. **Domino Cascade Without Virtual Nodes:** On a 6-node cache ring with `V = 1`, Node 3 crashes at 85% peak load. Node 4 instantly absorbs 100% of Node 3's arc, jumping from 85% to 170% load, OOM-crashing within seconds and dumping both Node 3 and Node 4's traffic onto Node 5 until all 6 nodes collapse sequentially. *Mitigation:* use `V >= 100` vnodes so a dead node's load diffuses equally across all 5 survivors (`+20%` each instead of `+100%` on one).
-2. **Simultaneous Ring Reshuffle Storm (Flapping Health Checks):** Aggressive 500 ms health checks mark a GC-pausing node dead and alive every 3 seconds, repeatedly adding and removing its 200 vnodes and streaming redundant state across the ring. *Mitigation:* require consecutive missed heartbeats (e.g., 3 failures over 10s) plus hysteresis/cooldown timers before changing ring membership.
-3. **Vnode Blast-Radius Explosion in Stateful Storage:** A 20-node Cassandra cluster configured with `num_tokens = 256` loses 3 nodes simultaneously across an upgrade glitch; because nearly every node shared vnode replica ranges with those 3 nodes, almost every token range loses quorum simultaneously. *Mitigation:* keep stateful vnode counts modest (`16–32` tokens with rack-aware allocation).
+1. **Domino Cascade Without Virtual Nodes:**
+   - **Cause:** on a 6-node cache ring with `V = 1`, Node 3 crashes at 85% peak load. Node 4 instantly absorbs 100% of Node 3's arc, jumping from 85% to 170% load.
+   - **Effect:** Node 4 starts OOM-crashing within seconds, dumping both Node 3 and Node 4's traffic onto Node 5, until all 6 nodes collapse sequentially.
+   - **Mitigation:** use `V >= 100` vnodes so a dead node's load diffuses equally across all 5 survivors (`+20%` each instead of `+100%` on one).
+2. **Simultaneous Ring Reshuffle Storm (Flapping Health Checks):**
+   - **Cause:** aggressive 500 ms health checks mark a GC-pausing node dead and alive every 3 seconds.
+   - **Effect:** its 200 vnodes are repeatedly added and removed, streaming redundant state across the ring.
+   - **Mitigation:** require consecutive missed heartbeats (e.g., 3 failures over 10s) plus hysteresis/cooldown timers before changing ring membership.
+3. **Vnode Blast-Radius Explosion in Stateful Storage:**
+   - **Cause:** a 20-node Cassandra cluster configured with `num_tokens = 256` loses 3 nodes simultaneously across an upgrade glitch.
+   - **Effect:** nearly every node shared vnode replica ranges with those 3 nodes, so almost every token range loses quorum simultaneously.
+   - **Mitigation:** keep stateful vnode counts modest (`16–32` tokens with rack-aware allocation).
 
 ## Knowledge Checks
 
@@ -350,7 +430,8 @@ If 80% of your cluster traffic requests a single viral key (such as `config:glob
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — (A) ~80%–96% move; (B) ~20% move (10 million keys).</strong></p>
-    <p>Changing modulo from <code>% 20</code> to <code>% 25</code> shares <code>lcm(20, 25) = 100</code>, so only keys with remainder <code>0..19</code> modulo <code>100</code> keep the same index—meaning <code>20%</code> stay and <strong>80% (40 million keys)</strong> relocate! (When N and N+1 are coprime like 20 and 21, ~95%+ move.) Under consistent hashing, the 5 new nodes claim <code>5 / 25 = 20%</code> of the ring evenly across all 20 existing nodes, moving only <strong>10 million keys</strong> while leaving 80% untouched.</p>
+    <p><strong>Modulo hashing:</strong> changing from <code>% 20</code> to <code>% 25</code> shares <code>lcm(20, 25) = 100</code>. Only keys with remainder <code>0..19</code> modulo <code>100</code> keep the same index. So <code>20%</code> stay and <strong>80% (40 million keys)</strong> relocate! (When N and N+1 are coprime like 20 and 21, ~95%+ move.)</p>
+    <p><strong>Consistent hashing:</strong> the 5 new nodes claim <code>5 / 25 = 20%</code> of the ring evenly across all 20 existing nodes. Only <strong>10 million keys</strong> move, leaving 80% untouched.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -389,7 +470,7 @@ If 80% of your cluster traffic requests a single viral key (such as `config:glob
     <ul>
       <li><strong>(a) Key = 41:</strong> First token <code>&gt;= 41</code> clockwise is <code>50 (C)</code> -> owned by <strong>Node C</strong>.</li>
       <li><strong>(b) Key = 97:</strong> No token <code>&gt;= 97</code> before 100, so wrap around past 0 to the first token <code>12 (A)</code> -> owned by <strong>Node A</strong>.</li>
-      <li><strong>(c) Node B dies (tokens 35 and 84 removed):</strong> Remaining ring is <code>12 (A), 50 (C), 68 (A), 95 (C)</code>. Key <code>30</code> (previously owned by B at 35) now advances clockwise to <code>50 (C)</code> -> absorbed by <strong>Node C</strong>. Key <code>75</code> (previously owned by B at 84) advances clockwise to <code>95 (C)</code> -> absorbed by <strong>Node C</strong> (in a larger ring with more vnodes, those two tokens would normally land before distinct physical neighbors!).</li>
+      <li><strong>(c) Node B dies (tokens 35 and 84 removed):</strong> Remaining ring is <code>12 (A), 50 (C), 68 (A), 95 (C)</code>. <ul><li>Key <code>30</code> (previously owned by B at 35) now advances clockwise to <code>50 (C)</code> -> absorbed by <strong>Node C</strong>.</li><li>Key <code>75</code> (previously owned by B at 84) advances clockwise to <code>95 (C)</code> -> absorbed by <strong>Node C</strong>.</li></ul> In a larger ring with more vnodes, those two tokens would normally land before distinct physical neighbors!</li>
     </ul>
   </ExpandableAnswer>
 </PracticeQuestion>

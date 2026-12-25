@@ -22,17 +22,28 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-In Module 2, you saw how Content Delivery Networks (CDNs) route users via DNS and BGP Anycast to nearby Edge Points of Presence (PoPs). Even with a sub-millisecond Redis cluster inside `us-east-1`, a browser in Tokyo querying your origin directly still pays `180–250 ms` of speed-of-light round-trip latency plus TCP/TLS handshakes, while your origin pays expensive cloud egress fees for every byte delivered.
+In Module 2, you saw how Content Delivery Networks (CDNs) route users via DNS and BGP Anycast to nearby Edge Points of Presence (PoPs).
 
-**CDN Caching** extends your caching hierarchy all the way to the global network edge and the user's own browser. By encoding explicit freshness, revalidation, and privacy rules in HTTP headers (`Cache-Control`, `ETag`, `Vary`), you can serve static bundles, images, media segments, and cacheable public API responses in `10–25 ms` globally—while dropping origin traffic and egress costs by 90% to 99%.
+Even with a sub-millisecond Redis cluster inside `us-east-1`, a browser in Tokyo querying your origin directly is expensive on both sides:
+
+- **The user** still pays `180–250 ms` of speed-of-light round-trip latency plus TCP/TLS handshakes.
+- **Your origin** pays expensive cloud egress fees for every byte delivered.
+
+**CDN Caching** extends your caching hierarchy all the way to the global network edge and the user's own browser. You encode explicit freshness, revalidation, and privacy rules in HTTP headers (`Cache-Control`, `ETag`, `Vary`).
+
+You can then serve static bundles, images, media segments, and cacheable public API responses in `10–25 ms` globally. Origin traffic and egress costs drop by 90% to 99%.
 
 ## The Problem Before the Solution
 
 Suppose you launch a global news and e-commerce storefront hosted in `us-east-1`. Initially, you point a CDN domain at your origin load balancer without carefully engineering cache headers or edge topology. Almost immediately, three things go wrong:
 
-1. **Broken freshness vs. zero caching:** Engineers serve `index.html` and JavaScript bundles with default long `max-age=86400`, causing users to load mismatched old HTML referencing deleted JS chunks after deploys—or they panic and set `Cache-Control: no-store` everywhere, turning the CDN into a dumb pass-through proxy with a `0%` hit rate!
-2. **Global purge stampede:** Every time editorial publishes a breaking update and issues an edge purge across `150` global PoPs, all `150` PoPs miss simultaneously and slam the origin with `150×` concurrent fetches—crashing origin servers during big news events.
-3. **Cache key fragmentation and PII leaks:** Query parameters like `?utm_source=twitter` and `?fbclid=...` fragment one popular article into 400 separate cache misses, or worse, an engineer accidentally returns `Cache-Control: public, s-maxage=300` on `/api/me` while setting a `Set-Cookie` header—causing User B in London to receive User A's cached account page!
+1. **Broken freshness vs. zero caching:** Engineers tend to land on one of two extremes.
+   - **Too long:** they serve `index.html` and JavaScript bundles with default long `max-age=86400`. After deploys, users load mismatched old HTML referencing deleted JS chunks.
+   - **None at all:** they panic and set `Cache-Control: no-store` everywhere. The CDN becomes a dumb pass-through proxy with a `0%` hit rate!
+2. **Global purge stampede:** Editorial publishes a breaking update and issues an edge purge across `150` global PoPs. Every time, all `150` PoPs miss simultaneously and slam the origin with `150×` concurrent fetches. Origin servers crash during big news events.
+3. **Cache key fragmentation and PII leaks:**
+   - **Fragmentation:** query parameters like `?utm_source=twitter` and `?fbclid=...` fragment one popular article into 400 separate cache misses.
+   - **Leaks (worse):** an engineer accidentally returns `Cache-Control: public, s-maxage=300` on `/api/me` while setting a `Set-Cookie` header. User B in London receives User A's cached account page!
 
 Mastering CDN caching means treating HTTP cache headers as a formal distributed contract across browsers, edge servers, and origins.
 
@@ -60,7 +71,40 @@ Many production bugs stem from misunderstanding subtle `Cache-Control` semantics
 
 ### Conditional Validation (`ETag` and `304 Not Modified`)
 
-When TTL expires (`age > s-maxage`), the CDN does not necessarily re-download a `2 MB` JSON feed or image. If the origin attached `ETag: "v18-9a2f"`, the edge sends `If-None-Match: "v18-9a2f"`. If the content is unchanged, the origin replies **`304 Not Modified`** with an empty body (`~400 bytes` of headers), resetting the CDN's freshness clock while saving 99%+ of payload egress!
+When TTL expires (`age > s-maxage`), the CDN does not necessarily re-download a `2 MB` JSON feed or image:
+
+1. The origin attached `ETag: "v18-9a2f"` to the original response.
+2. The edge sends `If-None-Match: "v18-9a2f"`.
+3. If the content is unchanged, the origin replies **`304 Not Modified`** with an empty body (`~400 bytes` of headers).
+
+This resets the CDN's freshness clock while saving 99%+ of payload egress!
+
+```pixel
+title: Has it changed? No? Then do not send it
+b = client 0,0.6 Browser
+e = cache 1.6,0.6 CDN edge
+o = server 3.2,0.6 Origin
+b -- e
+e -- o
+# First visit | The origin sends the image with a fingerprint of its content, called an ETag.
+b > e: logo.png
+e > o: logo.png
+o > e: 200 + ETag "v1" !ok
+e > b: 200, 80 KB !ok
+@e ok "v1, fresh"
+@b ok "v1"
+# Time passes | The edge copy is past its max-age. It may still be correct; the edge just is not sure.
+@e warn "v1, stale"
+# Ask instead of download | The edge asks: "I have v1. Is it still current?"
+b > e: logo.png
+e > o: If-None-Match: v1
+@o accent "compares tags"
+# Not modified | The origin answers 304 with no image inside. A tiny reply makes the old copy fresh again.
+o > e: 304, no body !ok
+@e ok "v1, fresh again"
+e > b: logo.png !ok
+@o ok "sent ~0 KB"
+```
 
 ### Cache Key Design & Normalization
 
@@ -119,7 +163,9 @@ Follow a single user request from Tokyo when an edge entry enters its `stale-whi
 2. **Anycast Edge Routing:** DNS resolves `shop.example.com` to the Tokyo Edge PoP (`12 ms` RTT).
 3. **Cache Key Normalization:** The edge node strips `?utm_campaign=fall` from the URL, checks `Accept-Encoding: br`, and computes canonical key `https://shop.example.com/products/shoes|br`.
 4. **SWR Evaluation:** The entry in Tokyo PoP is `340 s` old (`> s-maxage 300 s`, `<= 300 + 600 s`). Tokyo returns `200 OK` with `X-Cache: STALE` immediately (`12 ms` total!).
-5. **Shielded Async Revalidation:** In the background, Tokyo PoP sends an asynchronous `If-None-Match` request to the US-East Origin Shield PoP. If Ashburn Shield already refreshed the object `20 seconds` ago from another user in Europe, Shield answers immediately from its own cache without touching Virginia origin servers! Otherwise Shield collapses concurrent PoP checks and sends 1 revalidation to Origin.
+5. **Shielded Async Revalidation:** In the background, Tokyo PoP sends an asynchronous `If-None-Match` request to the US-East Origin Shield PoP.
+   - **Shield is already fresh:** if Ashburn Shield refreshed the object `20 seconds` ago for another user in Europe, it answers immediately from its own cache without touching Virginia origin servers!
+   - **Otherwise:** Shield collapses concurrent PoP checks and sends 1 revalidation to Origin.
 
 ## Architecture Diagram
 
@@ -141,6 +187,7 @@ flowchart LR
   PurgeAPI -.->|"Mark Stale (Trigger SWR)"| Edge2
   PurgeAPI -.->|"Mark Stale"| Shield
 ```
+
 </ArchitectureDiagram>
 
 Now examine the exact **SWR + Conditional `304` Revalidation Sequence** between Browser, Edge PoP, and Origin Shield:
@@ -174,7 +221,7 @@ sequenceDiagram
 
 - **Communication patterns:** Persistent HTTP/2 or HTTP/3 (QUIC) connections from users to Edge, and pooled persistent connections from Edge -> Shield -> Origin eliminate repeated TCP/TLS handshakes.
 - **Scaling behavior:** Adding more global Edge PoPs improves user proximity without increasing origin load because Origin Shield caps cold fan-out at `O(1)` per asset!
-- **Failure behavior:** If Origin servers go completely dark during a deployment failure, `stale-if-error=3600` instructs Edge PoPs and Origin Shield to continue serving valid cached copies for an hour instead of failing user checkouts or content pages.
+- **Failure behavior:** Origin servers may go completely dark during a deployment failure. `stale-if-error=3600` then instructs Edge PoPs and Origin Shield to continue serving valid cached copies for an hour instead of failing user checkouts or content pages.
 
 ## Engineering Trade-Offs
 
@@ -195,13 +242,26 @@ sequenceDiagram
 
 ## Real-World Engineering Context
 
-- **Verified CDN standards & providers:** **Cloudflare**, **Fastly** (built atop Varnish/VCL), and **AWS CloudFront** all implement **Origin Shielding**, **Edge Request Collapsing**, **`Surrogate-Control`** (an internal CDN-only cache header stripped before forwarding to browsers, avoiding `s-maxage` leaks to intermediate ISP proxies), **`Surrogate-Key`** tag purges, and RFC 5861 **`stale-while-revalidate` / `stale-if-error`**.
-- **Verified real-world failure class:** Multiple high-profile outages across major SaaS apps have occurred when misconfigured CDN rules cached HTTP responses containing `Set-Cookie` or personalized account payloads without `Cache-Control: private, no-store`, serving private session profiles to other customers across shared Edge PoPs.
-- **Teaching simplification:** Note that in RFC 9111 HTTP caching, if a response contains `Authorization` on the request, shared caches must *not* store it unless explicit directives (`public`, `s-maxage`, or `must-revalidate`) permit it—and browsers evaluate `max-age` independently of `s-maxage`. In production, many teams combine `Cache-Control: private, max-age=0, must-revalidate` for user-personalized SSR shells while offloading public sub-fragments and hashed assets to the CDN.
+- **Verified CDN standards & providers:** **Cloudflare**, **Fastly** (built atop Varnish/VCL), and **AWS CloudFront** all implement:
+  - **Origin Shielding** and **Edge Request Collapsing**
+  - **`Surrogate-Control`**, an internal CDN-only cache header. It is stripped before forwarding to browsers, which avoids `s-maxage` leaks to intermediate ISP proxies.
+  - **`Surrogate-Key`** tag purges
+  - RFC 5861 **`stale-while-revalidate` / `stale-if-error`**
+- **Verified real-world failure class:** Multiple high-profile outages across major SaaS apps came from misconfigured CDN rules.
+  - **Cause:** the rules cached HTTP responses containing `Set-Cookie` or personalized account payloads without `Cache-Control: private, no-store`.
+  - **Effect:** shared Edge PoPs served private session profiles to other customers.
+- **Teaching simplification:** Two details of RFC 9111 HTTP caching matter here:
+  - If the request contains `Authorization`, shared caches must *not* store the response unless explicit directives (`public`, `s-maxage`, or `must-revalidate`) permit it.
+  - Browsers evaluate `max-age` independently of `s-maxage`.
+
+  In production, many teams use `Cache-Control: private, max-age=0, must-revalidate` for user-personalized SSR shells, while offloading public sub-fragments and hashed assets to the CDN.
 
 ## Code / Pseudocode Example
 
-Below is TypeScript implementing (1) a **fail-safe origin HTTP cache header builder** that refuses to emit `public` / `s-maxage` if sensitive headers (`Authorization` or `Set-Cookie`) are present, and (2) an **edge cache decision evaluator** modeling `s-maxage`, `stale-while-revalidate`, `stale-if-error`, and `ETag` (`304 Not Modified`).
+Below is TypeScript implementing two pieces:
+
+1. A **fail-safe origin HTTP cache header builder**. It refuses to emit `public` / `s-maxage` if sensitive headers (`Authorization` or `Set-Cookie`) are present.
+2. An **edge cache decision evaluator**. It models `s-maxage`, `stale-while-revalidate`, `stale-if-error`, and `ETag` (`304 Not Modified`).
 
 ```ts
 export interface CachePolicyInput {
@@ -309,22 +369,36 @@ export function evaluateEdgeCache(
 
 - **Inputs & outputs:** `buildSafeCacheHeaders` validates visibility against request/response security context (`hasAuthHeader`, `setsCookie`) and emits canonical `Cache-Control`, `ETag`, and `Vary` headers. `evaluateEdgeCache` determines whether an edge object is fresh, eligible for `304`, inside its `stale-while-revalidate` window, or expired.
 - **Design rationale:** Centralizing header construction behind a security guardrail makes accidental PII leaks structurally impossible even when individual route handlers misconfigure `visibility: "public"`.
-- **Limitations:** Real HTTP/CDN caching also checks `Age` headers from upstream proxies, `Cache-Control: no-cache` / `max-age=0` client request directives, HTTP method rules (`GET`/`HEAD` only by default), and response status codes (default-cacheable codes like `200`, `301`, `404` vs. non-cacheable `5xx`).
+- **Limitations:** Real HTTP/CDN caching also checks:
+  - `Age` headers from upstream proxies
+  - `Cache-Control: no-cache` / `max-age=0` client request directives
+  - HTTP method rules (`GET`/`HEAD` only by default)
+  - Response status codes (default-cacheable codes like `200`, `301`, `404` vs. non-cacheable `5xx`)
 
 ## Common Mistakes and Misconceptions
 
 <Warning title="Never Mark Responses Carrying Set-Cookie or Personal PII as Public">
-Even if a route only intends to cache layout HTML, attaching a user-specific <code>Set-Cookie: session=...</code> header onto a <code>public, s-maxage=300</code> response can hand User A's session cookie to thousands of other visitors through the Edge PoP! Always strip cookies on public endpoints or enforce <code>private, no-store</code>.
+A route may only intend to cache layout HTML. But attaching a user-specific <code>Set-Cookie: session=...</code> header onto a <code>public, s-maxage=300</code> response can hand User A's session cookie to thousands of other visitors through the Edge PoP!
+
+Always strip cookies on public endpoints or enforce <code>private, no-store</code>.
 </Warning>
 
 - **Believing `Cache-Control: no-cache` disables caching:** `no-cache` *stores* the payload in browser/CDN caches and forces conditional origin validation on each request. To forbid storage completely (e.g., medical or financial endpoints), you must send `no-store`.
-- **Caching `index.html` with `immutable` or long `max-age`:** If `index.html` stays cached in browsers for 24 hours while new deploys replace `app.oldhash.js` with `app.newhash.js`, returning visitors load old HTML referencing missing 404 JS bundles! Keep HTML shells at `max-age=0, s-maxage=60, stale-while-revalidate=300` while setting `max-age=31536000, immutable` on hashed JS/CSS assets.
+- **Caching `index.html` with `immutable` or long `max-age`:** Suppose `index.html` stays cached in browsers for 24 hours while new deploys replace `app.oldhash.js` with `app.newhash.js`. Returning visitors load old HTML referencing missing 404 JS bundles! Instead:
+  - **HTML shells:** `max-age=0, s-maxage=60, stale-while-revalidate=300`
+  - **Hashed JS/CSS assets:** `max-age=31536000, immutable`
 - **Including `Vary: User-Agent` or unstripped tracking params:** Splitting cache buckets on every browser patch version or `?fbclid=...` token destroys edge hit ratios.
 
 ## Failure Scenarios
 
-1. **Global Hard Purge Stampede:** An engineer runs `PURGE /*` across `200` Edge PoPs right before a promotional email blast, without Origin Shield or soft-purge enabled. All `200` PoPs simultaneously forward cold misses into Origin, causing `504` timeouts. **Mitigation:** Enable Origin Shield, use **soft purge** (`stale` instead of `delete`) paired with `stale-while-revalidate`, and purge by granular `Surrogate-Key` tags rather than wildcard `/*`.
-2. **Version Skew Across Static Assets During Rolling Deploy:** Pod Group A serves new `index.html` pointing to `app.v2.js`, while Pod Group B (not yet drained) receives the CDN miss for `app.v2.js` and returns `404`—and the CDN caches that `404` for 5 minutes! **Mitigation:** Upload hashed static assets to Object Storage/CDN *before* switching application traffic, and configure short or zero negative TTL (`404` caching `<= 5 s`) on asset origins.
+1. **Global Hard Purge Stampede:**
+   - **Cause:** an engineer runs `PURGE /*` across `200` Edge PoPs right before a promotional email blast, without Origin Shield or soft-purge enabled.
+   - **Effect:** all `200` PoPs simultaneously forward cold misses into Origin, causing `504` timeouts.
+   - **Mitigation:** enable Origin Shield. Use **soft purge** (`stale` instead of `delete`) paired with `stale-while-revalidate`. Purge by granular `Surrogate-Key` tags rather than wildcard `/*`.
+2. **Version Skew Across Static Assets During Rolling Deploy:**
+   - **Cause:** Pod Group A serves new `index.html` pointing to `app.v2.js`. Pod Group B (not yet drained) receives the CDN miss for `app.v2.js` and returns `404`.
+   - **Effect:** the CDN caches that `404` for 5 minutes!
+   - **Mitigation:** upload hashed static assets to Object Storage/CDN *before* switching application traffic. Configure short or zero negative TTL (`404` caching `<= 5 s`) on asset origins.
 3. **Origin Outage Overrunning Edge TTL:** If `s-maxage=60` expires during a 10-minute origin outage without `stale-if-error`, every Edge PoP turns into `502 Bad Gateway` immediately. **Mitigation:** Include generous `stale-if-error=3600` on public cacheable routes.
 
 ## Knowledge Checks
@@ -344,7 +418,13 @@ Even if a route only intends to cache layout HTML, attaching a user-specific <co
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — <code>public, max-age=30, s-maxage=600, stale-while-revalidate=1800</code>.</strong></p>
-    <p><code>public</code> permits shared CDN storage; <code>max-age=30</code> tells browsers to consider it fresh for 30 s; <code>s-maxage=600</code> overrides <code>max-age</code> exclusively for shared CDN caches (10 min); and <code>stale-while-revalidate=1800</code> allows instant stale responses while refreshing asynchronously for the next 30 min. Option A breaks CDN caching because <code>private</code> forbids shared caches.</p>
+    <ul>
+      <li><code>public</code> permits shared CDN storage.</li>
+      <li><code>max-age=30</code> tells browsers to consider it fresh for 30 s.</li>
+      <li><code>s-maxage=600</code> overrides <code>max-age</code> exclusively for shared CDN caches (10 min).</li>
+      <li><code>stale-while-revalidate=1800</code> allows instant stale responses while refreshing asynchronously for the next 30 min.</li>
+    </ul>
+    <p>Option A breaks CDN caching because <code>private</code> forbids shared caches.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -370,7 +450,7 @@ Even if a route only intends to cache layout HTML, attaching a user-specific <co
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><code>Vary</code> tells the CDN to include listed request headers as dimensions of the cache key. <code>Accept-Encoding</code> has very low cardinality (typically just <code>br</code>, <code>gzip</code>, or uncompressed—2–3 variants), preserving a 99% hit rate while avoiding serving compressed bytes to an incompatible client.</p>
-    <p>By contrast, <code>User-Agent</code> has tens of thousands of unique OS/browser strings and <code>Cookie</code> is unique per user session—fragmenting every single URL into thousands or millions of distinct cache buckets and collapsing shared hit rates near 0%.</p>
+    <p>By contrast, <code>User-Agent</code> has tens of thousands of unique OS/browser strings, and <code>Cookie</code> is unique per user session. Either one fragments every single URL into thousands or millions of distinct cache buckets, collapsing shared hit rates near 0%.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

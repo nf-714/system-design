@@ -35,8 +35,14 @@ Treating them as interchangeable "fast hash maps" leads directly to production s
 
 Suppose you run a social platform serving user profiles, real-time game leaderboards, and API session tokens. An engineering squad picks an in-memory cache blindly and immediately hits one of two structural walls:
 
-1. **The Memcached round-trip wall:** If you store a 500-player leaderboard as a serialized JSON array in Memcached, updating one player's score requires `GET`ing the entire array, parsing JSON on the app server, sorting, re-serializing, and executing `CAS` (Compare-And-Swap)—burning network bandwidth and causing optimistic concurrency retries under heavy updates.
-2. **The Redis head-of-line blocking wall:** Conversely, if a developer stores 200,000 items in a single Redis Set and runs `SMEMBERS` or executes `KEYS user:*` on the primary instance, Redis's single command thread freezes for hundreds of milliseconds—stalling every other client's `GET` requests across the entire shard.
+1. **The Memcached round-trip wall:** Suppose you store a 500-player leaderboard as a serialized JSON array in Memcached. Updating one player's score requires you to:
+   - `GET` the entire array
+   - Parse JSON on the app server
+   - Sort and re-serialize
+   - Execute `CAS` (Compare-And-Swap)
+
+   This burns network bandwidth and causes optimistic concurrency retries under heavy updates.
+2. **The Redis head-of-line blocking wall:** Conversely, suppose a developer stores 200,000 items in a single Redis Set and runs `SMEMBERS`, or executes `KEYS user:*` on the primary instance. Redis's single command thread freezes for hundreds of milliseconds. Every other client's `GET` requests stall across the entire shard.
 
 To deploy either engine safely at scale, you must understand their memory allocators, threading designs, and failure domains.
 
@@ -45,24 +51,81 @@ To deploy either engine safely at scale, you must understand their memory alloca
 ### 1. Threading and CPU Execution Model
 
 - **Memcached (Multi-Threaded Event Loops):** Memcached runs a pool of independent worker threads (typically matching physical CPU cores) multiplexed via `libevent`. Incoming connections distribute across worker threads, with fine-grained item locks protecting hash-table buckets. As a result, a single large 32-core Memcached node can scale vertically to millions of simple `GET`/`SET` operations per second.
-- **Redis (Single-Threaded Command Core):** Classic Redis executes all commands sequentially on a **single main thread** backed by OS I/O multiplexing (`epoll` / `kqueue`). Why? Avoiding mutexes inside complex in-memory structures (Sorted Sets, Skip Lists, Hash Tables) eliminates lock overhead and guarantees every command—and multi-step Lua script—executes atomically with zero race conditions. Starting in Redis 6.0, **threaded I/O** (`io-threads`) can offload socket read/write parsing across cores, but command execution itself remains single-threaded on each shard. Therefore, Redis scales across CPU cores by **sharding across multiple Redis processes/nodes**, never by throwing threads at one slow command.
+- **Redis (Single-Threaded Command Core):** Classic Redis executes all commands sequentially on a **single main thread** backed by OS I/O multiplexing (`epoll` / `kqueue`).
+  - **Why?** Redis avoids mutexes inside complex in-memory structures (Sorted Sets, Skip Lists, Hash Tables). This eliminates lock overhead. It also guarantees every command—and multi-step Lua script—executes atomically with zero race conditions.
+  - **Threaded I/O:** starting in Redis 6.0, **threaded I/O** (`io-threads`) can offload socket read/write parsing across cores. Command execution itself remains single-threaded on each shard.
+  - **How it scales:** Redis scales across CPU cores by **sharding across multiple Redis processes/nodes**, never by throwing threads at one slow command.
+
+```pixel
+title: One worker or many
+a = client 0,0 Client A
+b = client 0,1.5 Client B
+q = queue 1.4,0 Redis line {0/5}
+r = cache 2.8,0 Redis
+m1 = server 1.6,1.5 Thread 1
+m2 = server 2.6,2.2 Thread 2
+mc = cache 3.6,1.2 Memcached
+a -- q
+q -- r
+b -- m1
+b -- m2
+m1 -- mc
+m2 -- mc
+# Redis runs one command at a time | Commands wait in a line and one thread works through them.
+a > q: INCR
+q > r: INCR
+@r accent "one worker"
+# Which makes them safe | Nobody can interrupt a command in the middle, so counters and scripts need no locks.
+@r ok "never interrupted"
+# But a slow command blocks all | One command that walks a million keys makes everyone behind it wait.
+a > q: KEYS * !bad
+@r bad "busy"
+@q bad "all waiting" 5
+# Memcached uses many threads | Simple gets and sets run side by side on several CPU cores.
+@q none "" 0
+@r none ""
+b > m1: get
++ b > m2: set
+@m1 ok ""
+@m2 ok ""
+@mc ok "parallel"
+# So choose by need | Rich data types and atomic operations point to Redis. Plain large-scale get and set can suit Memcached.
+@r ok "rich commands"
+```
 
 ### 2. Memory Allocation and Fragmentation
 
 How each engine requests and reuses RAM governs stability under changing object sizes:
 
-- **Memcached Slab Allocator:** At startup or as RAM fills, Memcached allocates **1 MiB pages** and partitions each page into fixed-size chunks belonging to **slab classes** (for example, `96 B`, `120 B`, `152 B`... growing by a factor such as `1.25x`). An incoming item lands in the smallest slab class whose chunk fits `key + value + item metadata`. Slab allocation eliminates global heap fragmentation and runs in predictable `O(1)` time, at the cost of **internal chunk waste** and **slab calcification** (if old small-object pages stay locked to a slab class after traffic shifts to larger objects, though modern slab automove mitigates this).
-- **Redis (`jemalloc` General Allocator):** Redis delegates allocations to **`jemalloc`**, a size-classed general memory allocator that returns unused pages to the OS (`activedefrag` can also compact fragmented arenas online). Redis packs small Hashes, Lists, and Sorted Sets into contiguous `listpack` or `intset` structures to save pointer overhead. However, frequent variable-length writes and deletes can drive up `mem_fragmentation_ratio` (`used_memory_rss / used_memory`), and background snapshots trigger OS **Copy-on-Write (CoW)** duplication.
+- **Memcached Slab Allocator:**
+  1. At startup or as RAM fills, Memcached allocates **1 MiB pages**.
+  2. It partitions each page into fixed-size chunks belonging to **slab classes** (for example, `96 B`, `120 B`, `152 B`... growing by a factor such as `1.25x`).
+  3. An incoming item lands in the smallest slab class whose chunk fits `key + value + item metadata`.
+
+  **Benefit:** slab allocation eliminates global heap fragmentation and runs in predictable `O(1)` time.
+
+  **Cost:** there is **internal chunk waste** and **slab calcification**. Calcification happens if old small-object pages stay locked to a slab class after traffic shifts to larger objects, though modern slab automove mitigates this.
+- **Redis (`jemalloc` General Allocator):** Redis delegates allocations to **`jemalloc`**, a size-classed general memory allocator that returns unused pages to the OS. `activedefrag` can also compact fragmented arenas online.
+  - **Benefit:** Redis packs small Hashes, Lists, and Sorted Sets into contiguous `listpack` or `intset` structures to save pointer overhead.
+  - **Cost:** frequent variable-length writes and deletes can drive up `mem_fragmentation_ratio` (`used_memory_rss / used_memory`). Background snapshots also trigger OS **Copy-on-Write (CoW)** duplication.
 
 ### 3. Data Structures and Protocol Semantics
 
 - **Memcached:** Stores only opaque bytes (`key -> flags + exptime + byte[]`), enforcing a default `1 MB` max value size and `250-byte` max key length. Every partial field edit requires fetching and re-uploading the full object.
-- **Redis:** Operates directly on server-side structures (`String`, `Hash`, `List`, `Set`, `Sorted Set`, `Stream`, `Bitmap`, `HyperLogLog`, `Geo`). Calling `HSET user:42 last_seen 1735000000` updates one field without transmitting the rest of the user object; `ZINCRBY leaderboard 10 player:9` maintains sorted rankings in `O(log N)` server-side; `INCR` provides atomic counters; `EVAL` executes atomic Lua scripts. Max String value size is `512 MB`.
+- **Redis:** Operates directly on server-side structures (`String`, `Hash`, `List`, `Set`, `Sorted Set`, `Stream`, `Bitmap`, `HyperLogLog`, `Geo`). Max String value size is `512 MB`. Examples:
+  - `HSET user:42 last_seen 1735000000` updates one field without transmitting the rest of the user object.
+  - `ZINCRBY leaderboard 10 player:9` maintains sorted rankings in `O(log N)` server-side.
+  - `INCR` provides atomic counters.
+  - `EVAL` executes atomic Lua scripts.
 
 ### 4. Persistence, Replication, and Horizontal Scaling
 
 - **Memcached:** Purely **ephemeral**—zero persistence, zero built-in replication. Horizontal scaling relies on **client-side consistent hashing** (such as Ketama) or a routing proxy like **Mcrouter** or **Twemproxy**. If one of `N` Memcached nodes dies, `1/N` of keys miss and fall back to the database until replaced or healed.
-- **Redis:** Supports optional persistence via **RDB** (point-in-time `fork()` snapshots) and **AOF** (append-only command log, commonly synced every second). Built-in **asynchronous primary-replica replication** pairs with **Redis Sentinel** for automated failover, or **Redis Cluster**, which partitions keys across **16,384 hash slots** using `CRC16(key) mod 16384`. Clients cache the slot map and handle `MOVED` / `ASK` redirects; keys sharing a substring inside braces—such as `` `user:{42}:profile` `` and `` `user:{42}:cart` ``—hash to the same slot so multi-key operations (`MGET`, transactions) stay valid on one shard.
+- **Redis:** Offers optional persistence, built-in replication, and partitioning.
+  - **Persistence:** **RDB** takes point-in-time `fork()` snapshots. **AOF** is an append-only command log, commonly synced every second.
+  - **Replication and failover:** built-in **asynchronous primary-replica replication** pairs with **Redis Sentinel** for automated failover, or with **Redis Cluster**.
+  - **Partitioning:** Redis Cluster partitions keys across **16,384 hash slots** using `CRC16(key) mod 16384`. Clients cache the slot map and handle `MOVED` / `ASK` redirects.
+  - **Hash tags:** keys sharing a substring inside braces hash to the same slot, such as `` `user:{42}:profile` `` and `` `user:{42}:cart` ``. Multi-key operations (`MGET`, transactions) then stay valid on one shard.
 
 <Callout type="tip" title="Always Match Key Co-Location With Hash Tags Carefully">
 Wrapping an entity ID in braces like `` `{tenant_7}:session` `` forces related keys onto one Redis Cluster shard so multi-key pipelines and Lua scripts succeed without `CROSSSLOT` errors. Never wrap a coarse constant like `` `{global}:items` ``—that pins every key to a single shard and destroys horizontal scaling!
@@ -110,7 +173,7 @@ Compare what happens end to end when an application writes and reads keys in **M
 1. **Memcached Sharded Request Flow:**
    - The client library hashes `"session:u91"` via a **Ketama consistent hashing ring** to select `Memcached Node 2`.
    - Over a persistent TCP socket, the client sends `GET session:u91`.
-   - One of Node 2's worker threads reads the socket via `libevent`, acquires the hash-bucket item lock, checks expiration timestamp (`exptime`), reads the fixed-size slab chunk, updates LRU metadata, and writes the raw bytes back.
+   - One of Node 2's worker threads reads the socket via `libevent` and acquires the hash-bucket item lock. It checks the expiration timestamp (`exptime`) and reads the fixed-size slab chunk. It then updates LRU metadata and writes the raw bytes back.
    - No replica receives the write; if Node 2 reboots, those `1/N` keys miss cleanly back to the origin database.
 
 2. **Redis Cluster Request Flow:**
@@ -154,6 +217,7 @@ flowchart TD
   App -->|"CRC16 mod 16384"| R2P
   App -->|"CRC16 mod 16384"| R3P
 ```
+
 </ArchitectureDiagram>
 
 ### Architectural Breakdown
@@ -183,9 +247,11 @@ flowchart TD
 
 ## Real-World Engineering Context
 
-- **Verified industry pattern — Meta Memcache & Mcrouter:** Meta operates one of the world's largest Memcached fleets behind **Mcrouter**, a routing proxy handling consistent hashing, connection pooling, regional invalidation replication, and cold-cache warmup—choosing Memcached for pure stateless lookaside caching where multi-threaded throughput per host shines.
-- **Verified industry pattern — Discord, GitHub, and X (Twitter):** Companies running rate limiters, real-time presence, session registries, queues, and sorted timelines overwhelmingly standardize on **Redis** because atomic `ZADD`, `HINCRBY`, `SET NX EX`, and Lua scripts replace complex client locking.
-- **Ecosystem evolution note:** After Redis's 2024 licensing change, the Linux Foundation launched **Valkey** (a fully compatible open-source fork), while newer engines such as **Dragonfly** employ a shared-nothing multi-threaded architecture implementing the Redis protocol—addressing single-core scaling limits while maintaining Redis data-structure semantics.
+- **Verified industry pattern — Meta Memcache & Mcrouter:** Meta operates one of the world's largest Memcached fleets behind **Mcrouter**. This routing proxy handles consistent hashing, connection pooling, regional invalidation replication, and cold-cache warmup. Meta chose Memcached for pure stateless lookaside caching, where multi-threaded throughput per host shines.
+- **Verified industry pattern — Discord, GitHub, and X (Twitter):** Companies running rate limiters, real-time presence, session registries, queues, and sorted timelines overwhelmingly standardize on **Redis**. The reason: atomic `ZADD`, `HINCRBY`, `SET NX EX`, and Lua scripts replace complex client locking.
+- **Ecosystem evolution note:**
+  - **Valkey:** after Redis's 2024 licensing change, the Linux Foundation launched this fully compatible open-source fork.
+  - **Dragonfly:** newer engines such as this one employ a shared-nothing multi-threaded architecture implementing the Redis protocol. This addresses single-core scaling limits while maintaining Redis data-structure semantics.
 
 ## Code / Pseudocode Example
 
@@ -264,8 +330,12 @@ export async function recordProfileViewMemcached(
 ### How This Code Works and Its Limitations
 
 - **Inputs and outputs:** Both functions increment a user's `profile_views` counter and refresh `last_viewed_at` on every view.
-- **Design rationale:** Redis updates only the mutated hash field inside `` `user:{userId}:stats` `` and pipelines four commands into **one network RTT**, using `{userId}` braces so both keys map to the identical Redis Cluster hash slot. Memcached must fetch the entire serialized JSON blob, modify it in application RAM, and submit a conditional `cas` check that fails and retries if another request modified the key concurrently.
-- **Limitations:** Under extreme contention on one viral user ID, Memcached's `CAS` loop burns retries and network bandwidth, whereas Redis's `HINCRBY` remains lock-free and single-step—though if one key receives hundreds of thousands of writes per second, that single Redis shard still becomes a hot-key CPU bottleneck.
+- **Design rationale:**
+  - **Redis** updates only the mutated hash field inside `` `user:{userId}:stats` `` and pipelines four commands into **one network RTT**. The `{userId}` braces make both keys map to the identical Redis Cluster hash slot.
+  - **Memcached** must fetch the entire serialized JSON blob, modify it in application RAM, and submit a conditional `cas` check. That check fails and retries if another request modified the key concurrently.
+- **Limitations:** Consider extreme contention on one viral user ID.
+  - **Memcached:** the `CAS` loop burns retries and network bandwidth.
+  - **Redis:** `HINCRBY` remains lock-free and single-step. But if one key receives hundreds of thousands of writes per second, that single Redis shard still becomes a hot-key CPU bottleneck.
 
 ## Common Mistakes and Misconceptions
 
@@ -274,15 +344,19 @@ Commands like `KEYS *`, unbounded `SMEMBERS`, `HGETALL` on million-field hashes,
 </Warning>
 
 - **Sizing Redis to 95% of host RAM with snapshots enabled:** Ignoring Linux Copy-on-Write (`fork()`) memory multiplication leads directly to OOM kills during nightly RDB backups or AOF compaction.
-- **Assuming Memcached automatically moves free slabs smoothly under abrupt shifts:** Older or untuned Memcached fleets suffer **slab calcification** when payload sizes change—one slab class runs out of chunks and evicts hot keys while adjacent slab classes sit idle with free memory.
+- **Assuming Memcached automatically moves free slabs smoothly under abrupt shifts:** Older or untuned Memcached fleets suffer **slab calcification** when payload sizes change. One slab class runs out of chunks and evicts hot keys while adjacent slab classes sit idle with free memory.
 - **Expecting Redis pipelines or `MULTI/EXEC` to work across un-tagged keys in Cluster mode:** Without matching `{hash_tag}` substrings, multi-key commands across different slots fail immediately with `CROSSSLOT`.
-- **Treating Redis RDB/AOF as a zero-loss ACID database:** Default `appendfsync everysec` can lose up to 1 second of acknowledged writes on power failure, and async replica failover can drop recent primary commits.
+- **Treating Redis RDB/AOF as a zero-loss ACID database:** Default `appendfsync everysec` can lose up to 1 second of acknowledged writes on power failure. Async replica failover can also drop recent primary commits.
 
 ## Failure Scenarios
 
-1. **Redis Head-of-Line Stall & Cascading Failover:** A developer deploys an admin debug job running `KEYS session:*` across 20M keys. Redis's single thread locks up for `2.4 seconds`, blocking all API `GET` calls, failing health checks, and triggering Sentinel to promote a replica—causing brief write rejections and connection storm reconnects across the API fleet.
-2. **Memcached Slab Calcification Eviction Storm:** A service updates its cached profile schema from `750 bytes` to `1,600 bytes`. Old `1,024 B` slab pages remain allocated to stale classes while the new `2,048 B` slab class starves, driving hit ratio down from 97% to 62% even though total Memcached memory utilization looks healthy.
-3. **Unreplicated Cache-Shard Loss:** Losing 1 out of 4 Memcached hosts (or an un-replicated Redis shard) instantly dumps 25% of cache misses onto the origin database—and worse, if clients retry aggressively without timeouts or circuit breakers, remaining shards and API workers queue behind slow DB queries.
+1. **Redis Head-of-Line Stall & Cascading Failover:**
+   - **Cause:** a developer deploys an admin debug job running `KEYS session:*` across 20M keys. Redis's single thread locks up for `2.4 seconds`.
+   - **Effect:** all API `GET` calls block and health checks fail, which triggers Sentinel to promote a replica. The API fleet sees brief write rejections and connection storm reconnects.
+2. **Memcached Slab Calcification Eviction Storm:**
+   - **Cause:** a service updates its cached profile schema from `750 bytes` to `1,600 bytes`. Old `1,024 B` slab pages remain allocated to stale classes while the new `2,048 B` slab class starves.
+   - **Effect:** hit ratio falls from 97% to 62%, even though total Memcached memory utilization looks healthy.
+3. **Unreplicated Cache-Shard Loss:** Losing 1 out of 4 Memcached hosts (or an un-replicated Redis shard) instantly dumps 25% of cache misses onto the origin database. It gets worse if clients retry aggressively without timeouts or circuit breakers: remaining shards and API workers queue behind slow DB queries.
 
 ## Knowledge Checks
 
@@ -313,7 +387,7 @@ Commands like `KEYS *`, unbounded `SMEMBERS`, `HGETALL` on million-field hashes,
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><code>BGSAVE</code> calls the OS <code>fork()</code> syscall so a child process can stream a consistent snapshot to disk while the parent continues serving traffic. Linux uses <strong>Copy-on-Write (CoW)</strong> on 4 KiB memory pages: whenever the parent process modifies a key during the snapshot, the kernel duplicates that entire 4 KiB page before modifying it.</p>
-    <p>Under heavy random write workloads while a large snapshot streams to disk, 40%–60% of pages can be dirtied, temporarily consuming an extra <code>10–15 GB</code> of RAM and pushing total memory usage past the 32 GB physical ceiling—triggering the Linux OOM killer.</p>
+    <p>Under heavy random write workloads while a large snapshot streams to disk, 40%–60% of pages can be dirtied. That temporarily consumes an extra <code>10–15 GB</code> of RAM and pushes total memory usage past the 32 GB physical ceiling, triggering the Linux OOM killer.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -325,7 +399,11 @@ Commands like `KEYS *`, unbounded `SMEMBERS`, `HGETALL` on million-field hashes,
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>1. Tournament leaderboard -> Redis:</strong> Redis Sorted Sets (<code>ZSET</code>) natively support <code>O(log N)</code> score updates (<code>ZINCRBY</code>) and range queries (<code>ZREVRANGE 0 99</code>) atomically on the server. Using Memcached would force downloading, parsing, sorting, and re-uploading massive blobs with heavy <code>CAS</code> contention.</p>
-    <p><strong>2. Ephemeral HTML fragment cache -> Memcached (or Redis):</strong> Memcached excels here because values are opaque 2 KB blobs read/written whole with zero server-side mutation, zero persistence needs, and multi-threaded <code>libevent</code> workers that saturate multi-core CPUs cleanly on a compact shard footprint.</p>
+    <p><strong>2. Ephemeral HTML fragment cache -> Memcached (or Redis):</strong> Memcached excels here for two reasons:</p>
+    <ul>
+      <li>Values are opaque 2 KB blobs read/written whole, with zero server-side mutation and zero persistence needs.</li>
+      <li>Multi-threaded <code>libevent</code> workers saturate multi-core CPUs cleanly on a compact shard footprint.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -340,7 +418,7 @@ Commands like `KEYS *`, unbounded `SMEMBERS`, `HGETALL` on million-field hashes,
     <p><code>floor(1,048,576 ÷ 1,024) = 1,024</code> objects per 1 MiB page.</p>
     <p><strong>After (1,040-byte objects -> 1,280 B chunks):</strong></p>
     <p><code>1,040 > 1,024</code>, so items spill into Slab Class B (<code>1,280 B</code>): <code>floor(1,048,576 ÷ 1,280) = 819</code> objects per 1 MiB page.</p>
-    <p><strong>Memory increase:</strong> Moving from <code>1,024</code> to <code>819</code> items per page means each object consumes <code>1,024 / 819 = 1.2503x</code> as many pages—a <strong>~25% RAM jump</strong> triggered by just a 4% payload size increase!</p>
+    <p><strong>Memory increase:</strong> Moving from <code>1,024</code> to <code>819</code> items per page means each object consumes <code>1,024 / 819 = 1.2503x</code> as many pages. That is a <strong>~25% RAM jump</strong> triggered by just a 4% payload size increase!</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

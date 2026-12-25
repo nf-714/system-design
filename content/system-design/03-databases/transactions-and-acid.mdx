@@ -24,14 +24,22 @@ After completing this lesson, you will be able to:
 
 A **transaction** groups multiple reads and writes into a single logical unit of work that succeeds completely or leaves zero partial side effects. Without transactions, concurrent traffic and sudden power failures inevitably leave half-applied bank transfers, oversold concert tickets, and orphaned order records.
 
-Understanding **ACID**—especially **Isolation**—is where intermediate engineers separate themselves from beginners. Almost every developer recites the ACID acronym; far fewer know why **Read Committed** allows lost updates, why **Snapshot Isolation (`REPEATABLE READ` in PostgreSQL)** silently permits **write skew**, or why turning `SERIALIZABLE` on blindly causes serialization retries and throughput collapses under contention.
+Understanding **ACID**, especially **Isolation**, is where intermediate engineers separate themselves from beginners. Almost every developer recites the ACID acronym. Far fewer know why:
+
+- **Read Committed** allows lost updates.
+- **Snapshot Isolation (`REPEATABLE READ` in PostgreSQL)** silently permits **write skew**.
+- Turning `SERIALIZABLE` on blindly causes serialization retries and throughput collapses under contention.
 
 ## The Problem Before the Solution
 
 Imagine two bugs hitting an unguarded hospital scheduling system and wallet ledger simultaneously:
 
 1. **Crash mid-transfer:** User A transfers `$100` to User B (`UPDATE accounts SET balance = balance - 100 WHERE id = 'A'`, followed by `UPDATE ... + 100 WHERE id = 'B'`). If the server loses power right after the first write reaches disk, `$100` vanishes permanently.
-2. **Concurrent invariant violation:** Hospital policy mandates that *at least one doctor remains on call* per shift. Both Doctor Alice and Doctor Bob are currently on call (`count = 2`). Simultaneously, both click "Go Off-Call" in their browser. Each API handler runs `SELECT COUNT(*) FROM on_call WHERE shift_id = 9 AND active = true` (both observe `2`), verifies `2 - 1 >= 1`, and updates **their own distinct row** (`alice` and `bob`). Both transactions commit—leaving **zero** doctors on call!
+2. **Concurrent invariant violation:** Hospital policy mandates that *at least one doctor remains on call* per shift. Both Doctor Alice and Doctor Bob are currently on call (`count = 2`).
+   - Simultaneously, both click "Go Off-Call" in their browser.
+   - Each API handler runs `SELECT COUNT(*) FROM on_call WHERE shift_id = 9 AND active = true`. Both observe `2`.
+   - Each verifies `2 - 1 >= 1` and updates **their own distinct row** (`alice` and `bob`).
+   - Both transactions commit, leaving **zero** doctors on call!
 
 Crash atomicity demands durable write-ahead logging, while concurrent multi-row invariants demand strict isolation mechanisms beyond simple row locks.
 
@@ -39,16 +47,89 @@ Crash atomicity demands durable write-ahead logging, while concurrent multi-row 
 
 ### What Each ACID Letter Guarantees Mechanically
 
-- **Atomicity (All-or-Nothing):** Either every mutation in the transaction persists or none does. Storage engines achieve this via **Write-Ahead Logging (WAL)**: before dirty data pages are overwritten on disk, every change (along with an **undo** image or uncommitted transaction ID) is appended sequentially to the WAL. On crash recovery, committed transactions are **redone** and uncommitted ones are **undone** (rolled back).
-- **Consistency (Invariant Preservation):** A transaction moves the database from one valid state to another. Note the subtle boundary: the database enforces schema constraints (`NOT NULL`, `FOREIGN KEY`, `CHECK (balance >= 0)`), while **application code** must coordinate with proper isolation to preserve multi-row domain invariants (like double-entry sums or minimum on-call doctors).
+- **Atomicity (All-or-Nothing):** Either every mutation in the transaction persists or none does. Storage engines achieve this via **Write-Ahead Logging (WAL)**.
+  - **Before dirty data pages are overwritten on disk:** every change (along with an **undo** image or uncommitted transaction ID) is appended sequentially to the WAL.
+  - **On crash recovery:** committed transactions are **redone** and uncommitted ones are **undone** (rolled back).
+- **Consistency (Invariant Preservation):** A transaction moves the database from one valid state to another. Note the subtle boundary:
+  - **The database** enforces schema constraints (`NOT NULL`, `FOREIGN KEY`, `CHECK (balance >= 0)`).
+  - **application code** must coordinate with proper isolation to preserve multi-row domain invariants (like double-entry sums or minimum on-call doctors).
 - **Isolation (Concurrency Illusion):** Concurrent transactions appear to execute without corrupting one another—ideally behaving *as if* they ran sequentially (`Serializability`). Because strict serialization slows throughput, engines expose weaker **Isolation Levels** trading correctness edge cases for concurrency.
-- **Durability (Crash Survival):** Once the engine returns `COMMIT OK` to the client, committed data survives OS crashes and power loss because the WAL log buffer was flushed persistently via `fsync()` / `fdatasync()` to non-volatile storage (and replicated if distributed).
+- **Durability (Crash Survival):** Once the engine returns `COMMIT OK` to the client, committed data survives OS crashes and power loss. That holds because the WAL log buffer was flushed persistently via `fsync()` / `fdatasync()` to non-volatile storage (and replicated if distributed).
+
+```pixel
+title: What if it crashes halfway?
+app = server 0,0.7 Transfer $100
+log = log 1.4,2 Write-ahead log {0/4}
+a = db 1.7,0.4 Ana
+b = db 3.1,0.4 Ben
+app -- a
+a .. b
+app -- log
+# Write the plan down first | Before touching either account, the database records what it intends to do in a log on disk.
+app > log: -100 Ana, +100 Ben
+@log accent "not committed" 2
+@a none "$500"
+@b none "$200"
+# First half done | Ana's balance goes down. For a moment, $100 is in neither account.
+app > a: -100
+@a warn "now $400"
+# Power fails | The machine stops before Ben is paid. Without a log, the money would simply be gone.
+@app off "crash"
+@b bad "never paid"
+# Restart and undo | The log has no "commit" for this transfer, so the database puts Ana's money back. All or nothing.
+@app none "restarted"
+log > a: undo !ok
+@a ok "back to $500"
+@b none "$200"
+# Second try | This time both changes finish and the log says "commit". From here on, a crash cannot lose it.
+app > log: commit !ok
+@log ok "committed" 4
+@a ok "$400"
+@b ok "$300"
+```
 
 ### Pessimistic Locking (2PL) vs. Optimistic MVCC
 
-1. **Two-Phase Locking (2PL):** Transactions acquire **Shared (`S`) locks** on read rows and **Exclusive (`X`) locks** on written rows, holding all locks until commit/abort (growing phase -> shrinking phase). Readers block writers and writers block readers. To prevent **Phantom Reads** (new rows matching a `WHERE` predicate appearing mid-transaction), 2PL adds **Range / Next-Key Locks** (as used by MySQL InnoDB under `REPEATABLE READ` and `SERIALIZABLE`). Downsides: lock contention and **deadlocks** (Tx1 waits for Tx2 while Tx2 waits for Tx1).
-2. **Multi-Version Concurrency Control (MVCC):** Writers never overwrite live rows in place; instead, they create a **new version** stamped with `xmin` (creating transaction ID) while marking the old version's `xmax` (PostgreSQL) or maintaining an undo-log version chain (MySQL InnoDB). Each transaction reads a consistent **snapshot** of versions committed before its snapshot timestamp. Result: **readers never block writers, and writers never block readers!**
+1. **Two-Phase Locking (2PL):** Transactions acquire **Shared (`S`) locks** on read rows and **Exclusive (`X`) locks** on written rows. They hold all locks until commit/abort (growing phase -> shrinking phase). Readers block writers and writers block readers.
+   - **Phantom Reads** are new rows matching a `WHERE` predicate appearing mid-transaction. To prevent them, 2PL adds **Range / Next-Key Locks** (as used by MySQL InnoDB under `REPEATABLE READ` and `SERIALIZABLE`).
+   - **Downsides:** lock contention and **deadlocks** (Tx1 waits for Tx2 while Tx2 waits for Tx1).
+2. **Multi-Version Concurrency Control (MVCC):** Writers never overwrite live rows in place. Instead, they create a **new version**:
+   - **PostgreSQL** stamps it with `xmin` (creating transaction ID) while marking the old version's `xmax`.
+   - **MySQL InnoDB** maintains an undo-log version chain.
+
+   Each transaction reads a consistent **snapshot** of versions committed before its snapshot timestamp. Result: **readers never block writers, and writers never block readers!**
 3. **Serializable Snapshot Isolation (SSI):** Pure Snapshot Isolation prevents Dirty, Non-Repeatable, and Phantom reads—yet still suffers from **Write Skew**. SSI (used by PostgreSQL `ISOLATION LEVEL SERIALIZABLE`) tracks read-write dependency cycles (`SIREAD` predicate locks) without blocking reads, aborting one transaction with SQLSTATE `40001` only when a dangerous serialization cycle forms.
+
+```pixel
+title: Waiting in line or working on versions
+r = client 0,0 Reader
+w = client 0,1.5 Writer
+k = lock 1.4,0.7 Lock
+v1 = doc 2.8,0 Version 1
+v2 = doc 2.8,1.5 Version 2
+r -- k
+w -- k
+r .. v1
+w .. v2
+k -- v1
+# With a lock | The writer locks the row. Anyone else who wants it has to wait.
+w > k: lock
+@k warn "held by writer"
+# Reader waits | The reader only wants to look, but is stuck until the writer finishes.
+r > k: read? !bad
+@r bad "waiting"
+# With versions | Under MVCC the writer makes a new copy and leaves the old one alone.
+@k none "not needed"
+w > v2: write new copy
+@v2 accent "not committed"
+# Reader is not blocked | The reader sees the last committed version straight away. Readers and writers do not get in each other's way.
+r > v1: read !ok
+@r ok "no waiting"
+@v1 ok "last committed"
+# After commit | New readers see version 2. Version 1 is removed once nobody needs it. That clean-up is the price.
+@v2 ok "current"
+@v1 off "cleaned up"
+```
 
 ### All Five Concurrency Isolation Anomalies
 
@@ -61,7 +142,12 @@ Crash atomicity demands durable write-ahead logging, while concurrent multi-row 
 | **5. Write Skew** | Tx A and Tx B read an overlapping premise (`COUNT = 2`), then update **disjoint rows** (`Tx A` updates `Alice`, `Tx B` updates `Bob`). Neither conflicts on a single row lock, yet together they break the invariant (`COUNT = 0`). |
 
 <Callout type="important" title="PostgreSQL REPEATABLE READ vs. MySQL InnoDB REPEATABLE READ">
-Even though both carry the same ANSI SQL name, **PostgreSQL `REPEATABLE READ`** implements Snapshot Isolation (preventing Phantoms via immutable snapshots, while still permitting **Write Skew**!), whereas **MySQL InnoDB `REPEATABLE READ`** uses MVCC for plain `SELECT` snapshots combined with **next-key locks** on locking reads/updates—so mixing plain reads and updates under InnoDB behaves differently from Postgres! Always verify your specific engine's exact implementation rather than trusting ANSI table labels blindly.
+Both carry the same ANSI SQL name, but they behave differently:
+
+- **PostgreSQL `REPEATABLE READ`** implements Snapshot Isolation. It prevents Phantoms via immutable snapshots, while still permitting **Write Skew**!
+- **MySQL InnoDB `REPEATABLE READ`** uses MVCC for plain `SELECT` snapshots combined with **next-key locks** on locking reads/updates. So mixing plain reads and updates under InnoDB behaves differently from Postgres!
+
+Always verify your specific engine's exact implementation rather than trusting ANSI table labels blindly.
 </Callout>
 
 ## Practical Worked Examples
@@ -100,9 +186,9 @@ Suppose every payment for a flash-sale merchant updates the exact same row:
 When designing a critical state mutation in an OLTP service, follow this step-by-step concurrency defense checklist:
 
 1. **Minimize lock hold duration:** Execute all external HTTP calls (Stripe API, fraud scoring, email triggers) **outside** the database transaction. Open the DB transaction only when you hold every input needed to compute and commit changes in a few milliseconds.
-2. **Enforce deterministic lock acquisition ordering:** Whenever transferring between two accounts (`A` and `B`), always lock rows in ascending primary-key order (`LEAST(from_id, to_id)` first, `GREATEST(from_id, to_id)` second) so concurrent `A -> B` and `B -> A` transfers can **never deadlock**.
+2. **Enforce deterministic lock acquisition ordering:** Whenever transferring between two accounts (`A` and `B`), always lock rows in ascending primary-key order: `LEAST(from_id, to_id)` first, `GREATEST(from_id, to_id)` second. Concurrent `A -> B` and `B -> A` transfers can then **never deadlock**.
 3. **Select the weakest *correct* concurrency control strategy:**
-   - Single-row decrement (inventory `stock >= qty`): Use atomic conditional update `UPDATE inventory SET qty = qty - $1 WHERE sku = $2 AND qty >= $1 RETURNING qty;` (safe even under `READ COMMITTED`!).
+   - Single-row decrement (inventory `stock >= qty`): Use atomic conditional update `UPDATE inventory SET qty = qty - $1 WHERE sku = $2 AND qty >= $1 RETURNING qty;`. This is safe even under `READ COMMITTED`!
    - Multi-step check-then-act on one aggregate: Use optimistic concurrency (`WHERE version = $expected`) or pessimistic `SELECT ... FOR UPDATE`.
    - Multi-row cross-record invariants (on-call doctor count, overlapping room bookings): Use `ISOLATION LEVEL SERIALIZABLE` (with retry loop on `40001`), an explicit parent lock (`SELECT ... FOR UPDATE` on the shift row), or PostgreSQL `EXCLUDE USING gist` range constraints.
 4. **Always build bounded exponential-backoff retries for `40001` / `40P01`:** Under `SERIALIZABLE` or `2PL`, serialization aborts and occasional deadlocks are *normal operating behavior*, not fatal errors.
@@ -139,6 +225,7 @@ sequenceDiagram
   Note over DB: Snapshot Isolation allows COMMIT (Count=0 VIOLATION!) / SSI detects rw-antidependency cycle and aborts Bob (40001)
   DB-->>Bob: Snapshot Isolation: OK (BUG!) / SSI: ERROR 40001 (Retry -> sees Count=1 -> Blocked!)
 ```
+
 </ArchitectureDiagram>
 
 ### Diagram Breakdown
@@ -168,8 +255,8 @@ sequenceDiagram
 ## Real-World Engineering Context
 
 - **Verified engine defaults:** **PostgreSQL** and **Oracle** default to **`READ COMMITTED`** (with PostgreSQL's `REPEATABLE READ` actually implementing full Snapshot Isolation and `SERIALIZABLE` running **Serializable Snapshot Isolation (SSI)** added in PostgreSQL 9.1). **MySQL InnoDB** defaults to **`REPEATABLE READ`**, using MVCC snapshots for plain reads and Next-Key Locking for locking queries (`FOR UPDATE`, `UPDATE`, `DELETE`).
-- **Distributed ACID trade-offs:** Engines like **Google Spanner** and **CockroachDB** provide **Strict Serializability / External Consistency** across data centers using Raft consensus + TrueTime/HLC timestamps + MVCC—requiring multi-AZ network round trips (`~2–5 ms` local region, `~40–100 ms` cross-region) inside transaction commits.
-- **Teaching simplification vs. production reality:** Textbooks often show `BEGIN; ... COMMIT;` without mentioning **long-running analytical transactions**. On PostgreSQL MVCC, keeping an idle `"IDLE IN TRANSACTION"` session open for 2 hours prevents `autovacuum` from reclaiming dead tuple versions updated anywhere in the database—causing severe table bloat and latency degradation across unrelated queries! Always set `idle_in_transaction_session_timeout` and `statement_timeout`.
+- **Distributed ACID trade-offs:** Engines like **Google Spanner** and **CockroachDB** provide **Strict Serializability / External Consistency** across data centers. They use Raft consensus + TrueTime/HLC timestamps + MVCC. This requires multi-AZ network round trips (`~2–5 ms` local region, `~40–100 ms` cross-region) inside transaction commits.
+- **Teaching simplification vs. production reality:** Textbooks often show `BEGIN; ... COMMIT;` without mentioning **long-running analytical transactions**. On PostgreSQL MVCC, suppose an idle `"IDLE IN TRANSACTION"` session stays open for 2 hours. It prevents `autovacuum` from reclaiming dead tuple versions updated anywhere in the database. This causes severe table bloat and latency degradation across unrelated queries! Always set `idle_in_transaction_session_timeout` and `statement_timeout`.
 
 ## Code / Pseudocode Example
 
@@ -238,17 +325,29 @@ export async function withSerializableRetry<T>(
 ## Common Mistakes and Misconceptions
 
 <Warning title="Check-Then-Act Under Default READ COMMITTED">
-Writing `const row = await db.query("SELECT balance FROM accounts WHERE id = $1")` followed by `await db.query("UPDATE accounts SET balance = $1 WHERE id = $2", [row.balance - 50, id])` inside `READ COMMITTED` causes classic **Lost Updates** under concurrent requests! Always use atomic SQL increments (`balance = balance - 50 WHERE balance >= 50`), optimistic version checks (`WHERE version = $v`), or `SELECT ... FOR UPDATE`.
+This pattern inside `READ COMMITTED` causes classic **Lost Updates** under concurrent requests:
+
+1. Write `const row = await db.query("SELECT balance FROM accounts WHERE id = $1")`.
+2. Follow it with `await db.query("UPDATE accounts SET balance = $1 WHERE id = $2", [row.balance - 50, id])`.
+
+Always use one of these instead:
+
+- Atomic SQL increments (`balance = balance - 50 WHERE balance >= 50`)
+- Optimistic version checks (`WHERE version = $v`)
+- `SELECT ... FOR UPDATE`
 </Warning>
 
 - **Believing `REPEATABLE READ` guarantees full serializability everywhere:** Under PostgreSQL Snapshot Isolation, `REPEATABLE READ` still allows **Write Skew** on disjoint rows sharing a query invariant.
-- **Holding database transactions open across network calls:** Calling an external payment gateway (`500 ms` HTTP latency) while holding row locks turns a single `100 TPS` lock budget into a `2 TPS` global stall.
+- **Holding database transactions open across network calls:** Suppose you call an external payment gateway (`500 ms` HTTP latency) while holding row locks. A single `100 TPS` lock budget turns into a `2 TPS` global stall.
 - **Retrying non-idempotent external side effects inside a transaction wrapper:** If `work()` posts to Slack and then fails `COMMIT` with `40001`, retries spam duplicate messages.
 
 ## Failure Scenarios
 
 1. **Deadlock Cycle Storm:** Concurrent batch jobs update batches of customer accounts in arbitrary array order (`[10, 5]` vs `[5, 10]`), triggering frequent `40P01` deadlock aborts and `1-second` deadlock-detector pauses. Mitigation: sort entity IDs deterministically before acquiring row locks.
-2. **MVCC Vacuum Bloat from Abandoned Idle Transaction:** A buggy microservice acquires a transaction, hits an uncaught exception without calling `ROLLBACK`, and keeps the connection pooled in `"idle in transaction"`. Dead row versions across the entire database cannot be reclaimed for hours, inflating table size 10x and slowing scans. Mitigation: enforce server-side `idle_in_transaction_session_timeout = '10s'` and use `try/finally` connection release blocks.
+2. **MVCC Vacuum Bloat from Abandoned Idle Transaction:**
+   - **Cause:** a buggy microservice acquires a transaction, hits an uncaught exception without calling `ROLLBACK`, and keeps the connection pooled in `"idle in transaction"`.
+   - **Effect:** dead row versions across the entire database cannot be reclaimed for hours, inflating table size 10x and slowing scans.
+   - **Mitigation:** enforce server-side `idle_in_transaction_session_timeout = '10s'` and use `try/finally` connection release blocks.
 3. **Thundering Retry Herd Under `SERIALIZABLE` Contention:** 200 clients contend on a hot counter under `SERIALIZABLE`; 199 abort with `40001` and retry simultaneously without jitter, creating cascading CPU starvation. Mitigation: use atomic SQL updates or sharded counters for hot rows, and always add exponential backoff with jitter on retries.
 
 ## Knowledge Checks
@@ -268,7 +367,14 @@ Writing `const row = await db.query("SELECT balance FROM accounts WHERE id = $1"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: C — Write Skew.</strong></p>
-    <p>Both transactions read the same committed snapshot (neither performed a dirty read or re-read mid-transaction), and both inserted distinct new expense rows rather than overwriting the exact same row (so there is no row-level Lost Update conflict). However, their shared invariant (<code>SUM(expenses) &lt;= budget</code>) was broken because they updated disjoint rows based on an overlapping premise. Preventing this requires <code>SERIALIZABLE</code> (SSI), locking a shared parent <code>projects</code> row with <code>FOR UPDATE</code>, or storing a materialized budget balance column updated atomically.</p>
+    <p><strong>What did not go wrong:</strong> both transactions read the same committed snapshot, so neither performed a dirty read or re-read mid-transaction. Both inserted distinct new expense rows rather than overwriting the exact same row, so there is no row-level Lost Update conflict.</p>
+    <p><strong>What did:</strong> their shared invariant (<code>SUM(expenses) &lt;= budget</code>) was broken because they updated disjoint rows based on an overlapping premise.</p>
+    <p>Preventing this requires one of:</p>
+    <ul>
+      <li><code>SERIALIZABLE</code> (SSI)</li>
+      <li>Locking a shared parent <code>projects</code> row with <code>FOR UPDATE</code></li>
+      <li>Storing a materialized budget balance column updated atomically</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -280,7 +386,10 @@ Writing `const row = await db.query("SELECT balance FROM accounts WHERE id = $1"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>Modifying scattered 8 KB B+Tree heap and index pages randomly on disk at commit time would require dozens of slow random disk I/Os per transaction. Instead, WAL appends a compact sequential record describing the redo/undo page deltas to a sequential log file and calls <code>fsync()</code> once on that sequential log block before acknowledging <code>COMMIT</code>.</p>
-    <p>This achieves <strong>Durability</strong> quickly via sequential I/O (leaving dirty pages safely cached in RAM to flush asynchronously during checkpoints) and guarantees <strong>Atomicity</strong> on crash recovery by replaying committed WAL records forward (redo) and rolling back any uncommitted mutations (undo).</p>
+    <ul>
+      <li><strong>Durability</strong> is achieved quickly via sequential I/O. Dirty pages stay safely cached in RAM to flush asynchronously during checkpoints.</li>
+      <li><strong>Atomicity</strong> is guaranteed on crash recovery. Committed WAL records are replayed forward (redo), and any uncommitted mutations are rolled back (undo).</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -291,7 +400,11 @@ Writing `const row = await db.query("SELECT balance FROM accounts WHERE id = $1"
   prompt="Your ticketing API sells 50,000 concert tickets in 2 minutes. Currently, a transaction runs `SELECT ... FOR UPDATE` on an `events` row to increment `tickets_sold`, calls a fraud-scoring microservice (180 ms average), inserts a `tickets` row, and commits. Peak throughput has collapsed to ~5 TPS. Identify both root causes and redesign the flow."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Root causes:</strong> (1) Holding an exclusive row lock on the single shared <code>events</code> row serializes all 50,000 buyers into a single queue; (2) Performing a <code>180 ms</code> external HTTP fraud check <em>inside</em> the lock limits throughput to <code>1,000 ms ÷ 180 ms ≈ 5.5 TPS</code>!</p>
+    <p><strong>Root causes:</strong></p>
+    <ol>
+      <li>Holding an exclusive row lock on the single shared <code>events</code> row serializes all 50,000 buyers into a single queue.</li>
+      <li>Performing a <code>180 ms</code> external HTTP fraud check <em>inside</em> the lock limits throughput to <code>1,000 ms ÷ 180 ms ≈ 5.5 TPS</code>!</li>
+    </ol>
     <p><strong>Redesign:</strong></p>
     <ol>
       <li>Execute the 180 ms fraud check <em>before</em> opening any database transaction.</li>

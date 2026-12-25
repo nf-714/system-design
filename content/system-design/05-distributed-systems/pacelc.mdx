@@ -36,13 +36,13 @@ Even when every fiber link and router is 100% healthy, physics prevents you from
 
 Imagine launching a global SaaS workspace with primary customers in Virginia (`us-east`), Frankfurt (`eu-west`), and Tokyo (`ap-northeast`). Your team picks a distributed SQL database configured in **CP** mode across all three continents so user permissions and document edits stay strongly consistent.
 
-No network partitions occur at all during launch week. Yet users in Tokyo and Frankfurt immediately complain that clicking **"Save Settings"** or **"Add Comment"** feels sluggish—every button click takes **170–240 ms** before even counting application logic, and multi-statement workflows stall for **over a full second**.
+No network partitions occur at all during launch week. Yet users in Tokyo and Frankfurt immediately complain that clicking **"Save Settings"** or **"Add Comment"** feels sluggish. Every button click takes **170–240 ms** before even counting application logic, and multi-statement workflows stall for **over a full second**.
 
 An engineer inspects the database telemetry and sees zero CPU bottleneck, zero disk contention, and zero network errors. Why is the database slow?
 
 1. Under CAP, the team chose `CP`—which implies synchronous quorum replication so every read anywhere sees the latest write.
-2. In a 3-region cluster, confirming a quorum (`2 of 3` regions) from Tokyo (`ap-northeast`) requires sending replication packets across the Pacific to Virginia (`~165 ms` RTT) or across Eurasia to Frankfurt (`~225 ms` RTT) **before returning HTTP `200 OK`**.
-3. Switching the cluster to asynchronous local writes (`L`) drops Tokyo write latency from `170 ms` down to **`4 ms`**, immediately making the app feel instant—but now a user in Frankfurt querying a local read replica `80 ms` later sees outdated settings!
+2. In a 3-region cluster, Tokyo (`ap-northeast`) must confirm a quorum (`2 of 3` regions) **before returning HTTP `200 OK`**. That requires sending replication packets across the Pacific to Virginia (`~165 ms` RTT) or across Eurasia to Frankfurt (`~225 ms` RTT).
+3. Switching the cluster to asynchronous local writes (`L`) drops Tokyo write latency from `170 ms` down to **`4 ms`**. The app immediately feels instant. But now a user in Frankfurt querying a local read replica `80 ms` later sees outdated settings!
 
 CAP could not diagnose or frame this trade-off because nothing was partitioned. **PACELC** names the exact force at work: under `Else (normal operation)`, reducing **Latency (`L`)** directly conflicts with guaranteeing **Consistency (`C`)**.
 
@@ -52,8 +52,14 @@ CAP could not diagnose or frame this trade-off because nothing was partitioned. 
 
 Replication exists for two distinct reasons: **durability/availability** (surviving machine or region failure) and **read locality** (keeping copies close to global users). The moment you keep copies on multiple machines, a single fundamental timing constraint appears:
 
-- **To guarantee Consistency (`E -> C`):** When a write arrives at Node 1, it cannot declare victory until enough replicas (typically a majority quorum `floor(N/2) + 1`, or all synchronous replicas) confirm receipt and persistence—AND reads must either hit the leader/quorum or verify freshness. Therefore, **write latency is bounded below by the network round-trip time (RTT) to the furthest required replica in the quorum** plus disk `fsync` time.
-- **To minimize Latency (`E -> L`):** Node 1 accepts the write locally (`fsync` or memory append), replies `200 OK` immediately, and ships replication logs **asynchronously** in the background. Local writes run at single-node speed, and local reads return from the nearest replica without cross-region coordination—at the explicit cost of **stale reads** and **potential loss of un-replicated recent writes** if Node 1 explodes before async shipping finishes.
+- **To guarantee Consistency (`E -> C`):**
+  - **Writes:** when a write arrives at Node 1, it cannot declare victory until enough replicas confirm receipt and persistence. That is typically a majority quorum `floor(N/2) + 1`, or all synchronous replicas.
+  - **Reads** must either hit the leader/quorum or verify freshness.
+
+  Therefore, **write latency is bounded below by the network round-trip time (RTT) to the furthest required replica in the quorum** plus disk `fsync` time.
+- **To minimize Latency (`E -> L`):** Node 1 accepts the write locally (`fsync` or memory append), replies `200 OK` immediately, and ships replication logs **asynchronously** in the background.
+  - **Benefit:** local writes run at single-node speed, and local reads return from the nearest replica without cross-region coordination.
+  - **Cost:** **stale reads** and **potential loss of un-replicated recent writes** if Node 1 explodes before async shipping finishes.
 
 Notice why CAP and PACELC belong together:
 
@@ -61,8 +67,41 @@ Notice why CAP and PACELC belong together:
 - **Second half (`ELC`):** Governs speed vs. freshness every single millisecond the network works!
 
 <Callout type="tip" title="Why Consistency Usually Pairs Consistently Across P and E">
-Most systems that prioritize **Consistency during partitions (`PC`)** also prioritize **Consistency during normal operation (`EC`)**—forming **`PC/EC`**—because synchronous quorum protocols (like Raft or Multi-Paxos) enforce the exact same quorum rule whether the network is healthy or split. Likewise, **Dynamo-style** systems prioritize **Availability during partitions (`PA`)** and **Low Latency normally (`EL`)**—forming **`PA/EL`**. However, tunable engines also create the hybrid **`PA/EC`** class!
+The two halves usually travel together:
+
+- **`PC/EC`:** most systems that prioritize **Consistency during partitions (`PC`)** also prioritize **Consistency during normal operation (`EC`)**. Synchronous quorum protocols (like Raft or Multi-Paxos) enforce the exact same quorum rule whether the network is healthy or split.
+- **`PA/EL`:** likewise, **Dynamo-style** systems prioritize **Availability during partitions (`PA`)** and **Low Latency normally (`EL`)**.
+
+However, tunable engines also create the hybrid **`PA/EC`** class!
 </Callout>
+
+```pixel
+title: The choice you make on a normal day
+c = client 0,0.8 Client
+l = db 1.5,0.8 Leader (US)
+r = db 3.3,0.8 Replica (EU)
+t = bar 1.5,2.4 Wait time {0/8}
+c -- l
+l -- r
+# No failure at all | CAP talks about broken links. But even on a good day, a copy in Europe is about 100 ms away.
+@l accent ""
+@r accent "~100 ms away"
+# Wait for Europe | The leader says "saved" only after the replica has it. Every reader is correct, and every write is slow.
+c > l: save
+l > r: copy
+r > l: got it !ok
+l > c: saved !ok
+@t warn "~100 ms" 7
+@r ok "up to date"
+# Or do not wait | The leader answers right away and copies later. Fast, but Europe is briefly behind.
+c > l: save
+l > c: saved !ok
+l > r: copy later !warn
+@t ok "~2 ms" 1
+@r warn "a bit behind"
+# So PACELC adds a question | If there is a Partition, choose A or C. Else, choose Latency or Consistency. You face the second one all day long.
+@t accent "your choice" 4
+```
 
 ### Decoding All Four PACELC Combinations
 
@@ -77,7 +116,9 @@ Most systems that prioritize **Consistency during partitions (`PC`)** also prior
 3. **`PA/EC` (Consistent Normally, Available Under Failure):**
    - *Partition:* Relaxes consistency or falls back to local/secondary availability (`A` over `C`).
    - *Normal:* Pays quorum latency (`W + R > N` or primary-confirmed reads) for strong/consistent reads (`C` over `L`).
-   - *Examples:* MongoDB with `writeConcern: "majority"` + `readConcern: "majority"` when configured to allow fallback/dirty local reads during partitions, or DynamoDB / Cassandra when tuned to `QUORUM` normally while falling back to `LOCAL_ONE` or eventual reads during cross-region disruptions.
+   - *Examples:*
+     - MongoDB with `writeConcern: "majority"` + `readConcern: "majority"` when configured to allow fallback/dirty local reads during partitions.
+     - DynamoDB / Cassandra when tuned to `QUORUM` normally while falling back to `LOCAL_ONE` or eventual reads during cross-region disruptions.
 4. **`PC/EL` (Consistent Under Partition, Low Latency Normally — Rare):**
    - *Partition:* Rejects ambiguous operations (`C` over `A`) rather than risking split-brain divergence.
    - *Normal:* Uses asynchronous or local timeline propagation (`L` over `C`) to keep normal responses fast.
@@ -129,10 +170,14 @@ Suppose POST /checkout performs 4 sequential dependent mutations on the database
 
 Watch how an engineering team uses PACELC to refactor a sluggish global application without sacrificing financial integrity:
 
-1. **Audit Every Data Domain by Business Invariant:** List every write path and ask: *If a read returns 200 ms stale data, or two regions write concurrently during a split, does the business lose money or corrupt invariants?*
+1. **Audit Every Data Domain by Business Invariant:** List every write path and ask: *Does the business lose money or corrupt invariants if a read returns 200 ms stale data, or if two regions write concurrently during a split?*
    - Account ledger balances, unique usernames, seat reservations -> **Must stay `PC/EC`**.
    - Profile display name, "last seen" timestamp, view counts, recommendation weights -> **Move to `PA/EL`**.
-2. **Co-Locate `PC/EC` Quorums Within One Regional Cluster (3 AZs) Rather Than Across Oceans:** Instead of putting 1 voter in Virginia, 1 in Frankfurt, and 1 in Tokyo (`76–165 ms` RTT), place all 3 or 5 CP voters across 3 Availability Zones inside a single region (`1–2 ms` cross-AZ RTT!). That keeps `PC/EC` latency at **`~6–8 ms`** while surviving an entire Availability Zone outage.
+2. **Co-Locate `PC/EC` Quorums Within One Regional Cluster (3 AZs) Rather Than Across Oceans:**
+   - **Avoid:** putting 1 voter in Virginia, 1 in Frankfurt, and 1 in Tokyo (`76–165 ms` RTT).
+   - **Do instead:** place all 3 or 5 CP voters across 3 Availability Zones inside a single region (`1–2 ms` cross-AZ RTT!).
+
+   That keeps `PC/EC` latency at **`~6–8 ms`** while surviving an entire Availability Zone outage.
 3. **Partition Global Users by Home Region (`Geo-Partitioning`):** Pin European users' `PC/EC` shards to `eu-west` (3 AZs) and Japanese users' `PC/EC` shards to `ap-northeast` (3 AZs). Now local users experience `~6–8 ms` `PC/EC` writes inside their home region while preserving strict consistency!
 4. **Serve Non-Critical Global Reads via `PA/EL` Edge Caches / Async Replicas:** Replicate read-only snapshots asynchronously globally (`76–165 ms` lag) for low-latency analytics and public pages.
 
@@ -165,13 +210,16 @@ flowchart TD
   PC --- PCEL["PC/EL: Yahoo PNUTS (Timeline Sync on Split, Fast Local Reads)"]
   EL --- PCEL
 ```
+
 </ArchitectureDiagram>
 
 ### Component Responsibilities and Behavior
 
 - **Partition Branch (`P`):** Monitors peer heartbeats and quorum reachability. In `PC` systems, minority partitions immediately reject writes/linearizable reads; in `PA` systems, every node continues answering requests locally.
-- **Else Branch (`E`):** Dictates whether normal-case requests pay a synchronous coordination hop (`EC`: `1–2 ms` intra-region across AZs, `75–200 ms` across continents) or return immediately after local persistence (`EL`: sub-millisecond to few milliseconds).
-- **Scaling & Failure Behavior:** Geo-partitioning `PC/EC` shards inside local multi-AZ regions gives horizontal scale without cross-ocean RTT stalls. If an entire region fails in a single-region `PC/EC` cluster, multi-region disaster recovery (covered in Module 7) promotes an async DR standby—explicitly accepting a small Recovery Point Objective (RPO) window unless cross-region synchronous quorum is paid on every write.
+- **Else Branch (`E`):** Dictates what normal-case requests do:
+  - **`EC`:** pay a synchronous coordination hop (`1–2 ms` intra-region across AZs, `75–200 ms` across continents).
+  - **`EL`:** return immediately after local persistence (sub-millisecond to few milliseconds).
+- **Scaling & Failure Behavior:** Geo-partitioning `PC/EC` shards inside local multi-AZ regions gives horizontal scale without cross-ocean RTT stalls. If an entire region fails in a single-region `PC/EC` cluster, multi-region disaster recovery (covered in Module 7) promotes an async DR standby. This explicitly accepts a small Recovery Point Objective (RPO) window unless cross-region synchronous quorum is paid on every write.
 
 ## Engineering Trade-Offs
 
@@ -191,8 +239,19 @@ flowchart TD
 
 ## Real-World Engineering Context
 
-- **Verified Multi-Level Tunability — Azure Cosmos DB:** Rather than locking every workload into a single PACELC cell, Cosmos DB explicitly lets developers select among **five consistency levels**: *Strong* (`PC/EC` linearizable), *Bounded Staleness* (bounds lag by `K` versions or `T` seconds), *Session* (read-your-own-writes), *Consistent Prefix*, and *Eventual* (`PA/EL`). Microsoft documented that relaxing from *Strong* to *Session* or *Eventual* typically cuts read/write latency significantly and doubles read throughput (since *Strong* reads require two-replica quorum verification).
-- **Verified Geo-Partitioning — CockroachDB (`PC/EC`):** Because global `PC/EC` suffers `80–200 ms` cross-ocean consensus RTTs, CockroachDB introduces **regional by row** (`REGIONAL BY ROW`) locality: European customer rows keep their Raft leaseholder and majority voters inside European AZs, while US customer rows keep theirs inside US AZs—achieving local `~5–10 ms` `PC/EC` latency while maintaining strict linearizability!
+- **Verified Multi-Level Tunability — Azure Cosmos DB:** Cosmos DB does not lock every workload into a single PACELC cell. It explicitly lets developers select among **five consistency levels**:
+  - *Strong* (`PC/EC` linearizable)
+  - *Bounded Staleness* (bounds lag by `K` versions or `T` seconds)
+  - *Session* (read-your-own-writes)
+  - *Consistent Prefix*
+  - *Eventual* (`PA/EL`)
+
+  Microsoft documented that relaxing from *Strong* to *Session* or *Eventual* typically cuts read/write latency significantly. It also doubles read throughput, since *Strong* reads require two-replica quorum verification.
+- **Verified Geo-Partitioning — CockroachDB (`PC/EC`):** Global `PC/EC` suffers `80–200 ms` cross-ocean consensus RTTs. So CockroachDB introduces **regional by row** (`REGIONAL BY ROW`) locality:
+  - European customer rows keep their Raft leaseholder and majority voters inside European AZs.
+  - US customer rows keep theirs inside US AZs.
+
+  This achieves local `~5–10 ms` `PC/EC` latency while maintaining strict linearizability!
 - **Teaching simplification:** Academic PACELC classifications sometimes assign a single label (like `"Cassandra = PA/EL"`) to an entire database. In modern production databases (Cassandra, DynamoDB, MongoDB, Cosmos DB), **consistency is tunable per request**, meaning your application code—not just the database vendor logo—determines whether an endpoint behaves as `PA/EL` or `PC/EC`.
 
 ## Code / Pseudocode Example
@@ -293,7 +352,10 @@ export function simulatePacelcWrite(
 
 ### How This Code Works and Its Limitations
 
-- **Inputs & outputs:** Passing `"us-east"` and `"PC/EC"` without partitions returns `observedLatencyMs: 81` (`76 ms` RTT to `"eu-west"` + `5 ms` fsync), confirming `"us-east"` and `"eu-west"` while leaving `"ap-northeast"` asynchronous (`165 ms` lag). Switching to `"PA/EL"` drops write latency to `5 ms` while exposing `"eu-west"` and `"ap-northeast"` to async staleness. If `"us-east"` is partitioned from both peers, `"PC/EC"` rejects the write while `"PA/EC"` degrades gracefully.
+- **Inputs & outputs:**
+  - **`"us-east"` and `"PC/EC"` without partitions** returns `observedLatencyMs: 81` (`76 ms` RTT to `"eu-west"` + `5 ms` fsync). It confirms `"us-east"` and `"eu-west"` while leaving `"ap-northeast"` asynchronous (`165 ms` lag).
+  - **Switching to `"PA/EL"`** drops write latency to `5 ms` while exposing `"eu-west"` and `"ap-northeast"` to async staleness.
+  - **If `"us-east"` is partitioned from both peers**, `"PC/EC"` rejects the write while `"PA/EC"` degrades gracefully.
 - **Design rationale:** Making `rttMsFromOrigin` explicit demonstrates that latency is physically tied to geography and quorum size, not database brand names.
 - **Limitations:** Real consensus protocols also include leader lease verification, TCP congestion variance (jitter/retransmits raising `p99`), and read-side routing latency—meaning `p99` cross-region `EC` latency often reaches `2–3x` the median RTT.
 
@@ -304,14 +366,25 @@ Consistency doesn't improve speed—strong consistency (`EC`) **costs** latency 
 </Warning>
 
 - **Deploying `PC/EC` Consensus Across 3 Continents When Multi-AZ Suffices:** Putting Raft voters in US, EU, and Asia subjects every write to trans-oceanic fiber latency (`80–200 ms`). For most products, 3-AZ regional quorums (`1–2 ms` RTT) or geo-partitioned shards satisfy durability and latency cleanly.
-- **Ignoring Read Latency in `EC` Systems:** Even if writes only take `8 ms` inside a region, linearizable reads in an `EC` cluster cannot blindly hit an arbitrary distant read replica without either accepting stale reads (`EL` reads!) or forwarding reads to the quorum/leader (`EC` reads).
-- **Forgetting the RPO Window of `PA/EL`:** In `PA/EL`, returning `200 OK` before replication means a sudden unrecoverable host disk/AZ fire loses the last `T` milliseconds of acknowledged writes—unacceptable for financial ledgers unless paired with durable client retries or `PC/EC` writes.
+- **Ignoring Read Latency in `EC` Systems:** Even if writes only take `8 ms` inside a region, linearizable reads in an `EC` cluster cannot blindly hit an arbitrary distant read replica. They must either:
+  - Accept stale reads (`EL` reads!).
+  - Forward reads to the quorum/leader (`EC` reads).
+- **Forgetting the RPO Window of `PA/EL`:** In `PA/EL`, `200 OK` returns before replication. A sudden unrecoverable host disk/AZ fire therefore loses the last `T` milliseconds of acknowledged writes. That is unacceptable for financial ledgers unless paired with durable client retries or `PC/EC` writes.
 
 ## Failure Scenarios
 
-1. **Cross-Region Brownout Amplified by `PC/EC`:** Packet loss (`3%`) between `us-east` and `eu-west` spikes TCP retransmission latency from `76 ms` to `450 ms`. If `ap-northeast` is unreachable during maintenance, every write in `us-east` stalls `450+ ms`, exhausting API thread pools globally. **Mitigation:** Keep synchronous `PC/EC` quorums within regional multi-AZ clusters (`<2 ms` RTT) and enforce strict client/DB timeouts.
-2. **Silent Data Loss After Failover in `PA/EL`:** An application writes user billing updates to a primary with asynchronous replication (`PA/EL`, `3 ms` write latency). When the primary host suffers an unexpected hardware failure, failover promotes a replica lagging `400 ms` behind—permanently losing `~400 ms` of acknowledged transactions! **Mitigation:** Enforce synchronous quorum (`PC/EC`) for non-recoverable mutations.
-3. **Unintended `PA/EC` Fallback Split-Brain:** Engineers configure an application to fall back from `QUORUM` writes to `ONE` (`LOCAL_ONE`) during timeouts to stay available—turning a ledger service into an ad-hoc `PA/EC` system that silently forks balances during a brief link flap. **Mitigation:** Never auto-downgrade write consistency levels on invariant-critical endpoints; fail fast or queue cleanly via idempotent retry pipelines.
+1. **Cross-Region Brownout Amplified by `PC/EC`:**
+   - **Cause:** packet loss (`3%`) between `us-east` and `eu-west` spikes TCP retransmission latency from `76 ms` to `450 ms`.
+   - **Effect:** if `ap-northeast` is unreachable during maintenance, every write in `us-east` stalls `450+ ms`, exhausting API thread pools globally.
+   - **Mitigation:** Keep synchronous `PC/EC` quorums within regional multi-AZ clusters (`<2 ms` RTT) and enforce strict client/DB timeouts.
+2. **Silent Data Loss After Failover in `PA/EL`:**
+   - **Cause:** an application writes user billing updates to a primary with asynchronous replication (`PA/EL`, `3 ms` write latency). The primary host suffers an unexpected hardware failure.
+   - **Effect:** failover promotes a replica lagging `400 ms` behind, permanently losing `~400 ms` of acknowledged transactions!
+   - **Mitigation:** Enforce synchronous quorum (`PC/EC`) for non-recoverable mutations.
+3. **Unintended `PA/EC` Fallback Split-Brain:**
+   - **Cause:** engineers configure an application to fall back from `QUORUM` writes to `ONE` (`LOCAL_ONE`) during timeouts to stay available.
+   - **Effect:** a ledger service becomes an ad-hoc `PA/EC` system that silently forks balances during a brief link flap.
+   - **Mitigation:** Never auto-downgrade write consistency levels on invariant-critical endpoints. Fail fast or queue cleanly via idempotent retry pipelines.
 
 ## Knowledge Checks
 
@@ -353,7 +426,8 @@ Consistency doesn't improve speed—strong consistency (`EC`) **costs** latency 
   prompt="You run a global ride-hailing platform across North America and Europe. Dispatch state (assigning one driver to one rider) must never double-book, while driver GPS breadcrumb updates arrive at 200,000 events/sec and simply show moving car icons on riders' maps. How should you design the PACELC profile and regional placement of each?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>1. Ride Dispatch / Matching -&gt; Geo-Partitioned PC/EC:</strong> Double-booking a driver breaks core correctness, so dispatch must be <strong>PC/EC</strong>. However, placing a single global Raft group across the Atlantic adds ~80 ms per state transition. Instead, geo-partition dispatch cells by city/continent so North American rides run 3-AZ regional <code>PC/EC</code> (~5–8 ms RTT) and European rides run regional <code>PC/EC</code> inside EU AZs.</p>
+    <p><strong>1. Ride Dispatch / Matching -&gt; Geo-Partitioned PC/EC:</strong> Double-booking a driver breaks core correctness, so dispatch must be <strong>PC/EC</strong>. However, placing a single global Raft group across the Atlantic adds ~80 ms per state transition.</p>
+    <p>Instead, geo-partition dispatch cells by city/continent. North American rides run 3-AZ regional <code>PC/EC</code> (~5–8 ms RTT), and European rides run regional <code>PC/EC</code> inside EU AZs.</p>
     <p><strong>2. Driver GPS Telemetry -&gt; PA/EL:</strong> Losing or seeing a 300 ms delayed car icon on a map is harmless, whereas dropping 200,000 GPS pings/sec under a brief cross-AZ blip degrades UX. Use <strong>PA/EL</strong> local regional ingestion with asynchronous cross-region/analytics replication.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
@@ -371,13 +445,14 @@ Consistency doesn't improve speed—strong consistency (`EC`) **costs** latency 
       <li>1st remote ACK comes from the second node in <code>us-east</code> (cross-AZ RTT = <code>1 ms</code>).</li>
       <li>2nd remote ACK (reaching <code>3 of 5</code>) must come from outside <code>us-east</code>—fastest peer is <code>us-west</code> at <code>65 ms</code> RTT!</li>
     </ul>
-    <p>Therefore, minimum commit latency = <code>65 ms + 4 ms ≈ 69 ms</code>. Notice how putting 3 nodes in <code>us-east</code> (and 1 each in <code>us-west</code>, <code>eu-west</code>) drops normal-case latency from <code>69 ms</code> down to <code>1 + 4 = 5 ms</code> while still surviving an entire region outage if <code>us-east</code> loses 1 node—though losing all 3 <code>us-east</code> nodes at once would lose quorum!</p>
+    <p>Therefore, minimum commit latency = <code>65 ms + 4 ms ≈ 69 ms</code>.</p>
+    <p>Now put 3 nodes in <code>us-east</code> (and 1 each in <code>us-west</code>, <code>eu-west</code>). Normal-case latency drops from <code>69 ms</code> down to <code>1 + 4 = 5 ms</code>. The cluster still survives an entire region outage if <code>us-east</code> loses 1 node. But losing all 3 <code>us-east</code> nodes at once would lose quorum!</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
 <KeyTakeaways>
 - **PACELC** extends CAP with the **Else (`E`)** branch: when healthy, distributed systems still trade off **Latency (`L`)** against **Consistency (`C`)**.
-- Synchronous replication (`EC`) bounds write latency by the network RTT of the slowest node needed to complete a quorum; asynchronous writes (`EL`) return in single-node time while risking stale reads and RPO loss.
+- Synchronous replication (`EC`) bounds write latency by the network RTT of the slowest node needed to complete a quorum. Asynchronous writes (`EL`) return in single-node time while risking stale reads and RPO loss.
 - Most systems align consistently (**`PC/EC`** or **`PA/EL`**), while tunable engines allow **`PA/EC`** configurations and **`PC/EL`** designs optimize fast local reads over strict timelines.
 - **Geo-partitioned regional `PC/EC` clusters** (multi-AZ within a user's home region) deliver single-digit millisecond latency without sacrificing strong consistency.
 </KeyTakeaways>

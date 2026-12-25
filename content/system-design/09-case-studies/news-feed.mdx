@@ -13,16 +13,26 @@ origin: "newly-authored"
 
 ## 1. Problem Statement & Core Goal
 
-Every social product has one at its center: the **news feed** — a personalized, continuously updating stream of posts from people and pages a user follows. Designing one is the canonical system design interview problem for a reason: it forces a collision between **social-graph write amplification** (one post by one user must reach hundreds of followers each) and **read-path personalization** (no two users see the same feed). The feed is neither a broadcast channel (it is per-user) nor a point-to-point message (it is one-to-many), and that shape breaks both naive designs.
+Every social product has one at its center: the **news feed**, a personalized, continuously updating stream of posts from people and pages a user follows. Designing one is the canonical system design interview problem because it forces a collision between two things:
 
-The two textbook strategies — **fan-out on write** (push each post into every follower's precomputed feed) and **fan-out on read** (assemble the feed live by querying all followees' recent posts) — each fail in a characteristic way: fan-out on write collapses on celebrities (`60 million` followers means `60 million` writes for one post), and fan-out on read collapses on read volume and follow counts (`50,000` QPS of multi-way live merges). Production systems converge on a **hybrid**, and this lesson builds up to it step by step, then extends it with the parts interviewers ask about next: a **staged ranking pipeline**, **feed storage layout**, **pagination correctness**, and **deletion semantics**.
+- **social-graph write amplification**: one post by one user must reach hundreds of followers each.
+- **read-path personalization**: no two users see the same feed.
+
+The feed is neither a broadcast channel (it is per-user) nor a point-to-point message (it is one-to-many). That shape breaks both naive designs.
+
+The two textbook strategies each fail in a characteristic way:
+
+- **fan-out on write** (push each post into every follower's precomputed feed) collapses on celebrities. `60 million` followers means `60 million` writes for one post.
+- **fan-out on read** (assemble the feed live by querying all followees' recent posts) collapses on read volume and follow counts: `50,000` QPS of multi-way live merges.
+
+Production systems converge on a **hybrid**, and this lesson builds up to it step by step. It then extends it with the parts interviewers ask about next: a **staged ranking pipeline**, **feed storage layout**, **pagination correctness**, and **deletion semantics**.
 
 This lesson designs the feed generally (a Facebook-style mixed media feed). The sibling case studies apply these foundations to specific products: [Design Twitter / X](/courses/system-design/09-case-studies/twitter-x) extends the hybrid fan-out with real-time search and trend detection, and [Design Instagram](/courses/system-design/09-case-studies/instagram) adds the media transformation pipeline. It builds on the event-driven primitives from [Pub/Sub](/courses/system-design/06-event-driven-architecture/pub-sub).
 
 ## 2. Clarifying Assumptions
 
 - **Scale:** `300 million` monthly active users (MAU), `150 million` DAU. `400 million` posts/day (text, links, and image/video references — media bytes themselves are out of scope).
-- **Graph shape:** The average user follows `~250` accounts; the median is far lower and the tail is extreme: the top `0.1%` of accounts (celebrities, brands, news outlets) have `1 million` to `60 million` followers.
+- **Graph shape:** The average user follows `~250` accounts. The median is far lower and the tail is extreme: the top `0.1%` of accounts (celebrities, brands, news outlets) have `1 million` to `60 million` followers.
 - **Read behavior:** Each DAU opens their feed `~10 times/day` (each "open" paginates through `1–5` pages of `20–50` items), yielding `1.5 billion` feed views/day.
 - **Feed semantics:** Reverse-chronological by default with an optional ranked mode (the ranking pipeline in Section 12, Stage 3). We design for the ranked feed's *candidate* stage being the same storage as the chronological one.
 - **Delivery freshness:** A post should appear in active followers' feeds within `p95 &lt;= 10 seconds`. Feeds are *eventually* consistent; a post is never lost once accepted.
@@ -134,7 +144,10 @@ CREATE TABLE follows_reverse (          -- shard by followee_id (fan-out reads)
 );
 ```
 
-**Schema rationale:** the post's primary key doubles as its sort order because the ID embeds a millisecond timestamp (a 64-bit Snowflake-style construction — `(timestamp << 22) | machine | sequence`). Sorting by `post_id DESC` is therefore *chronological* without a secondary index, and pagination cursors are literally "the last post ID you saw." The `follows_reverse` table exists because fan-out on write needs "give me all followers of author X" — a query that the forward projection cannot answer without a scatter-gather across every shard.
+**Schema rationale:**
+
+- **The post's primary key doubles as its sort order**, because the ID embeds a millisecond timestamp (a 64-bit Snowflake-style construction: `(timestamp << 22) | machine | sequence`). Sorting by `post_id DESC` is therefore *chronological* without a secondary index. Pagination cursors are literally "the last post ID you saw."
+- **The `follows_reverse` table** exists because fan-out on write needs "give me all followers of author X." The forward projection cannot answer that query without a scatter-gather across every shard.
 
 ## 8. API Design
 
@@ -181,7 +194,9 @@ CREATE TABLE follows_reverse (          -- shard by followee_id (fan-out reads)
 }
 ```
 
-The cursor is opaque to the client but internally is `maxPostId` (plus a rank bucket in ranked mode). **Offset pagination is deliberately rejected:** feeds receive continuous inserts, so `OFFSET 40` re-serves shifted items and skips others — the cursor makes pages stable. Duplicates at page boundaries are still possible when a new post lands between fetches; clients dedupe by `postId` (Section 16 quantifies this).
+The cursor is opaque to the client but internally is `maxPostId` (plus a rank bucket in ranked mode). **Offset pagination is deliberately rejected.** Feeds receive continuous inserts, so `OFFSET 40` re-serves shifted items and skips others. The cursor makes pages stable.
+
+Duplicates at page boundaries are still possible when a new post lands between fetches. Clients dedupe by `postId` (Section 16 quantifies this).
 
 ### Follow — `PUT /v1/users/u_4410/follow` / **Unfollow — `DELETE /v1/users/u_4410/follow`**
 
@@ -221,16 +236,22 @@ flowchart LR
 
 At `17,361` average and `52,083` peak feed reads/sec, Stage 1 fails on the read path long before the write path matters:
 
-1. **The per-read join is O(F) shards of work:** each feed view scans `~250` followee index ranges. Even at `5 ms` per range on warm caches, a single view costs `250` index probes plus a merge; multiplied by `52,000` peak views/sec, the database executes on the order of `13 million` range probes per second — its CPU saturates while the application fleet idles.
+1. **The per-read join is O(F) shards of work:** each feed view scans `~250` followee index ranges. Even at `5 ms` per range on warm caches, a single view costs `250` index probes plus a merge. Multiplied by `52,000` peak views/sec, the database executes on the order of `13 million` range probes per second. Its CPU saturates while the application fleet idles.
 2. **No write amplification spent, all latency paid at read:** fan-out on read spends its cost on *every* read for *every* user forever — the most expensive possible place to put it.
 3. **Single database ceiling:** `160 GB/day` of post writes plus all join work in one engine; connection pool and IOPS exhaust at peak.
-4. **No read-your-writes guarantee for the author:** replication lag or index visibility windows can make your own fresh post missing from your own feed — a user-visible bug that erodes trust in the product.
+4. **No read-your-writes guarantee for the author:** replication lag or index visibility windows can make your own fresh post missing from your own feed. This is a user-visible bug that erodes trust in the product.
 
 ## 12. Incremental Architectural Evolution
 
 ### Stage 2: Fan-Out on Write with Precomputed Timelines
 
-Invert the cost: pay at write time (posts are `4,630/s`; feed reads are `17,361/s` and each read would otherwise repeat the merge) by precomputing each user's feed. When a post is created, the post service persists it and emits a `post.created` event to Kafka; **fan-out workers** read the author's reverse-follower list in batches and append `(post_id, score)` to each follower's timeline — a Redis sorted set `timeline:{user_id}`, trimmed to the most recent `~1,000` entries. Feed reads become a single `ZREVRANGE` plus a batched hydration of post bodies — `1–3 ms` instead of a `250`-way join.
+Invert the cost: pay at write time by precomputing each user's feed. (Posts are `4,630/s`; feed reads are `17,361/s`, and each read would otherwise repeat the merge.)
+
+1. When a post is created, the post service persists it and emits a `post.created` event to Kafka.
+2. **fan-out workers** read the author's reverse-follower list in batches.
+3. They append `(post_id, score)` to each follower's timeline, a Redis sorted set `timeline:{user_id}` trimmed to the most recent `~1,000` entries.
+
+Feed reads become a single `ZREVRANGE` plus a batched hydration of post bodies: `1–3 ms` instead of a `250`-way join.
 
 <ArchitectureDiagram
   title="Stage 2: Fan-Out on Write into Precomputed Redis Timelines"
@@ -250,13 +271,17 @@ flowchart LR
 ```
 </ArchitectureDiagram>
 
-**What Stage 2 solves and what it breaks:** feed reads drop to single-digit milliseconds and survive read spikes; the author's own feed insertion happens synchronously at post time (read-your-writes solved cheaply). But the Section 5 celebrity math arrives exactly as predicted: **one `60M`-follower post costs `60M` sorted-set inserts — roughly `19` seconds of the entire timeline cluster's write capacity** — and during breaking news, several such posts queue behind each other. Fan-out lag balloons from seconds to minutes; worse, the queue delays *every* user's posts, not just celebrities'. Meanwhile, `dormant followers` (users who will not open the app this week) receive timeline writes that will be trimmed away or never read — a large fraction of pure-push work is provably wasted.
+**What Stage 2 solves and what it breaks:** feed reads drop to single-digit milliseconds and survive read spikes. The author's own feed insertion happens synchronously at post time (read-your-writes solved cheaply).
+
+But the Section 5 celebrity math arrives exactly as predicted: **one `60M`-follower post costs `60M` sorted-set inserts — roughly `19` seconds of the entire timeline cluster's write capacity**. During breaking news, several such posts queue behind each other. Fan-out lag balloons from seconds to minutes. Worse, the queue delays *every* user's posts, not just celebrities'.
+
+Meanwhile, `dormant followers` (users who will not open the app this week) receive timeline writes that will be trimmed away or never read. A large fraction of pure-push work is provably wasted.
 
 ### Stage 3: Hybrid Fan-Out with a Celebrity Cutoff
 
 Classify authors at fan-out time by follower count:
 
-- **Regular authors (`followers &lt; 50,000`):** fan-out on write, exactly as Stage 2 — now `~695,000` inserts/s average instead of `1.16M`, because the heavy tail of followers moves out of the pushed set.
+- **Regular authors (`followers &lt; 50,000`):** fan-out on write, exactly as Stage 2. It is now `~695,000` inserts/s average instead of `1.16M`, because the heavy tail of followers moves out of the pushed set.
 - **Celebrity authors (`followers >= 50,000`):** *no follower fan-out at all*. The post is written only to the author's own `author_posts` timeline (and its cache), where it is *pulled* at read time.
 
 At read time, the Feed Service assembles the page from two sources and merges by post ID:
@@ -264,27 +289,76 @@ At read time, the Feed Service assembles the page from two sources and merges by
 1. The reader's precomputed pushed timeline (`ZREVRANGE`).
 2. The recent posts of the (typically `5–30`) celebrity accounts the reader follows — pulled from per-author cached lists in parallel.
 
-The merge is a cheap k-way merge of ID-sorted lists; the pulled celebrity posts are cached in Redis, so a celebrity's post appearing in millions of feeds costs reads on *one* cached list, not millions of writes. The Section 5 arithmetic showed the saving: the worst post in the system drops from `60,000,000` writes to exactly `1`.
+The merge is a cheap k-way merge of ID-sorted lists. The pulled celebrity posts are cached in Redis, so a celebrity's post appearing in millions of feeds costs reads on *one* cached list, not millions of writes. The Section 5 arithmetic showed the saving: the worst post in the system drops from `60,000,000` writes to exactly `1`.
 
 <Callout type="important" title="The cutoff is a dial, not a constant">
-The 50,000-follower threshold is tuned against three costs: timeline write capacity, read-time merge fan-out (a reader following thousands of celebrities pays a real merge cost), and fan-out worker lag. During breaking events, the system can dynamically raise the cutoff (say to 100,000) — trading slightly staler pulled lists for dramatically lower queue pressure. Threshold tuning is a capacity lever precisely because the hybrid made it one.
+The 50,000-follower threshold is tuned against three costs:
+
+- Timeline write capacity.
+- Read-time merge fan-out (a reader following thousands of celebrities pays a real merge cost).
+- Fan-out worker lag.
+
+During breaking events, the system can dynamically raise the cutoff (say to 100,000), trading slightly staler pulled lists for dramatically lower queue pressure. Threshold tuning is a capacity lever precisely because the hybrid made it one.
 </Callout>
+
+```pixel
+title: Push for most people, pull for stars
+n = user 0,0 Regular author
+c = user 0,1.9 Celebrity
+f = queue 1.8,0 Followers' feeds {2/6}
+p = log 1.8,1.9 Celebrity's posts {2/6}
+r = client 3.4,1 Reader
+n -- f
+c -- p
+f -- r
+p -- r
+# A regular author posts | With 300 followers, copying the post into 300 feeds is cheap.
+n > f: copy to each !ok
+@f ok "ready to read" 3
+# A celebrity posts | With 50 million followers, one post would mean 50 million copies.
+c > f: 50M copies !bad
+@f bad "flooded" 6
+# So do not copy | The celebrity's post is saved once, in their own list.
+@f ok "ready to read" 3
+c > p: save once !ok
+@p ok "1 copy" 3
+# Combine when reading | Your feed is your ready-made list plus new posts from the few celebrities you follow.
+f > r: ready-made part !ok
++ p > r: celebrity part !ok
+@r ok "merged"
+```
 
 ### Stage 4: The Ranking Pipeline
 
 Chronology is a ranking strategy with the worst relevance curve: the newest item is often a stranger's low-value repost, while the best item is 40 minutes old. Adding a ranked mode inserts a staged pipeline *behind* the same candidate storage (Kafka-driven, mirroring the fan-out's shape):
 
 1. **Candidate generation:** the same hybrid timeline (pushed + pulled entries), truncated to a candidate window of `~300–500` recent entries per user — the pipeline never re-reads the graph.
-2. **Feature hydration:** a worker joins each candidate against the feature store — author affinity (interaction history), post velocity (likes/comments per minute from the engagement event stream), recency decay, media type, and author-level quality signals. Features are fetched in batched point-lookups, not joins.
-3. **Lightweight scoring:** a small gradient-boosted model (microsecond-latency, CPU-cheap) produces `rankScore` per candidate; a pre-fetch job computes and stores the *pre-ranked next page* (`feed_ranked:{userId}`, top ~`150`) for active users so the read path stays a single cache read.
-4. **Business rules and diversity:** post-score adjustments — author diversity caps (no more than `~3` consecutive items from one author), suppressed-content filters, and must-show items — applied deterministically after scoring, because product guarantees outrank the model.
+2. **Feature hydration:** a worker joins each candidate against the feature store. Features are fetched in batched point-lookups, not joins:
+   - Author affinity (interaction history).
+   - Post velocity (likes/comments per minute from the engagement event stream).
+   - Recency decay.
+   - Media type.
+   - Author-level quality signals.
+3. **Lightweight scoring:** a small gradient-boosted model (microsecond-latency, CPU-cheap) produces `rankScore` per candidate. A pre-fetch job computes and stores the *pre-ranked next page* (`feed_ranked:{userId}`, top ~`150`) for active users, so the read path stays a single cache read.
+4. **Business rules and diversity:** post-score adjustments, applied deterministically after scoring because product guarantees outrank the model:
+   - Author diversity caps (no more than `~3` consecutive items from one author).
+   - Suppressed-content filters.
+   - Must-show items.
 
-The pre-ranked cache is invalidated per user on any of: a new pushed post, a significant engagement by the reader, or TTL (`~5 minutes`) — so a ranked feed refresh costs at most one pipeline run per active user per few minutes, not one per read.
+The pre-ranked cache is invalidated per user on any of:
+
+- A new pushed post.
+- A significant engagement by the reader.
+- TTL (`~5 minutes`).
+
+So a ranked feed refresh costs at most one pipeline run per active user per few minutes, not one per read.
 
 ## 13. Caching Strategy
 
-- **Pushed timelines (`timeline:{userId}`, Redis ZSET):** the `~1.28 TB` working set from Section 5. Entries are `(post_id, score=post_id)`; trimmed to `1,000`; TTL-limited to `30 days` of reader inactivity — dormant users' timelines are evicted and rebuilt lazily on their return from `author_posts` lists (a feed cold-start is a bounded merge, not a graph re-walk).
-- **Pulled celebrity lists (`author_posts:{authorId}`, Redis):** the celebrity path's hot cache; for the very top accounts, replicated as discussed in [Hot Keys](/courses/system-design/04-caching/hot-keys) — a breaking-news post from a `60M`-follower account is read by a large fraction of all feed views within minutes.
+- **Pushed timelines (`timeline:{userId}`, Redis ZSET):** the `~1.28 TB` working set from Section 5.
+  - Entries are `(post_id, score=post_id)`, trimmed to `1,000`, and TTL-limited to `30 days` of reader inactivity.
+  - Dormant users' timelines are evicted and rebuilt lazily on their return from `author_posts` lists. (A feed cold-start is a bounded merge, not a graph re-walk.)
+- **Pulled celebrity lists (`author_posts:{authorId}`, Redis):** the celebrity path's hot cache. For the very top accounts, it is replicated as discussed in [Hot Keys](/courses/system-design/04-caching/hot-keys). A breaking-news post from a `60M`-follower account is read by a large fraction of all feed views within minutes.
 - **Post hydration cache (`post:{postId}`):** cache-aside on the feed service; immutable bodies make invalidation unnecessary except for tombstones. Hydration is batched (`MGET`-style, hundreds of IDs per feed page across shards).
 - **Author/follow metadata caches:** profile cards and follow-state for rendering; short TTLs, pub/sub invalidation on follow changes.
 - **Deletion correctness without cache invalidation:** deletes do not chase entries through millions of timelines. A `tombstone:{postId}` key (TTL `7 days`) is set on delete; the hydration step filters any tombstoned ID before rendering (Section 16 details the race analysis).
@@ -294,39 +368,52 @@ The pre-ranked cache is invalidated per user on any of: a new pushed post, a sig
 Kafka topics and their consumer groups are the system's backbone:
 
 1. **`post.created` → fan-out consumer group:** hybrid routing (regular push / celebrity skip), batched `ZADD` pipelines against Redis, per-author partition ordering so a single author's posts enter timelines in order.
-2. **`post.deleted` → tombstone group:** set tombstone key, evict the post hydration cache, and emit an async scrub event that lazily removes entries from timelines during off-peak compaction (correctness never depends on the scrub).
+2. **`post.deleted` → tombstone group:** set the tombstone key, evict the post hydration cache, and emit an async scrub event that lazily removes entries from timelines during off-peak compaction. (Correctness never depends on the scrub.)
 3. **`engagement.events` → feature/velocity group:** likes, comments, and dwell feed the feature store that the ranking pipeline reads; velocity counters are windowed (1-minute and 1-hour rollups).
 4. **`ranking.prefetch` → ranking group:** per-user pre-ranked page computation for active users (the Stage 4 pipeline), scheduled off a "user is active" signal from the feed service.
-5. **Backpressure is a first-class design element:** fan-out consumers lag during breaking events; the correct response is dynamic cutoff raises plus *dormant-follower skipping* (workers consult a last-active bitmap and skip pushes to users inactive for `7+` days) — dropping `50–70%` of push volume without any user-visible effect, since their feeds rebuild lazily anyway.
+5. **Backpressure is a first-class design element:** fan-out consumers lag during breaking events. The correct response has two parts:
+   - Dynamic cutoff raises.
+   - *Dormant-follower skipping*: workers consult a last-active bitmap and skip pushes to users inactive for `7+` days.
+
+   This drops `50–70%` of push volume without any user-visible effect, since their feeds rebuild lazily anyway.
 
 ## 15. Partitioning, Replication, and Storage Decisions
 
-- **Post store:** hash-sharded by `post_id` (uniform load; no author hotspots, per the reasoning in [Partitioning and Sharding](/courses/system-design/03-databases/partitioning-and-sharding)); `author_posts` is the author-partitioned projection for profile views and pulled lists — one table sharded for feed hydration, one for author locality.
+- **Post store:** hash-sharded by `post_id` (uniform load; no author hotspots, per the reasoning in [Partitioning and Sharding](/courses/system-design/03-databases/partitioning-and-sharding)). `author_posts` is the author-partitioned projection for profile views and pulled lists. One table is sharded for feed hydration, one for author locality.
 - **Graph store:** dual-partitioned adjacency (forward by `follower_id`, reverse by `followee_id`); the reverse table is the fan-out read path and is only fully iterated for sub-cutoff authors.
 - **Timeline cluster:** `32` Redis shards by consistent hash on `user_id`; sorted sets per user. Choice of `32` shards is driven by the `1.28 TB` working set at `40 GB` usable per node with replica pairs across AZs.
-- **Replication:** post store `1 primary + 2 replicas` (semi-sync; posts are the irreplaceable data); timeline cluster `primary + replica` per shard (timelines are rebuildable from `author_posts` — the design tolerates their loss).
+- **Replication:**
+  - Post store: `1 primary + 2 replicas` (semi-sync; posts are the irreplaceable data).
+  - Timeline cluster: `primary + replica` per shard. Timelines are rebuildable from `author_posts`, so the design tolerates their loss.
 - **Media:** referenced only by content-addressed object-store keys; bytes and CDN behavior are the Instagram-style pipeline, out of this lesson's scope.
 
 ## 16. Consistency Model
 
-- **Author read-your-writes:** the post service synchronously inserts the author's own timeline entry at publish time (`timeline:{author}` `ZADD` plus durable `author_posts` write) before returning `201` — the author never misses their own post.
+- **Author read-your-writes:** the post service synchronously inserts the author's own timeline entry at publish time (`timeline:{author}` `ZADD` plus durable `author_posts` write) before returning `201`. The author never misses their own post.
 - **Follower eventual consistency:** seconds-bounded via fan-out lag (`p95 &lt;= 10 s`); monitored as a first-class SLI (`fanout_propagation_delay`), not an afterthought.
-- **Unfollow:** the edge write is strongly consistent; subsequent reads exclude the author. In-flight precomputed entries may linger in the timeline but the read path filters by the *current* follow state for the top candidates — the lingering entries age out of the `1,000`-entry window quickly.
-- **Deletion (the subtle one):** a delete sets the tombstone; any hydrated feed drops tombstoned IDs. The race — "a fan-out worker inserts a post's entry *after* the tombstone was set" — is harmless: the entry points at a tombstoned ID and is filtered at hydration forever after; the async scrub eventually removes it. Delete is *eventually scrubbed but immediately invisible*, which is the correct split: users see the effect in seconds, the system cleans up lazily.
-- **Pagination duplicates:** with continuous inserts, a page fetched after a mid-scroll insert can re-show an item; the contract is cursor stability plus client-side `postId` dedup — the standard pragmatic resolution, and worth stating explicitly in an interview rather than discovering in production.
+- **Unfollow:** the edge write is strongly consistent; subsequent reads exclude the author. In-flight precomputed entries may linger in the timeline, but the read path filters by the *current* follow state for the top candidates. The lingering entries age out of the `1,000`-entry window quickly.
+- **Deletion (the subtle one):** a delete sets the tombstone; any hydrated feed drops tombstoned IDs.
+  - The race "a fan-out worker inserts a post's entry *after* the tombstone was set" is harmless. The entry points at a tombstoned ID and is filtered at hydration forever after. The async scrub eventually removes it.
+  - Delete is *eventually scrubbed but immediately invisible*. That is the correct split: users see the effect in seconds, the system cleans up lazily.
+- **Pagination duplicates:** with continuous inserts, a page fetched after a mid-scroll insert can re-show an item. The contract is cursor stability plus client-side `postId` dedup. This is the standard pragmatic resolution, and worth stating explicitly in an interview rather than discovering in production.
 
 ## 17. Failure Handling and Recovery
 
-- **Redis timeline shard loss:** feeds served from the surviving replica; if a timeline is lost entirely, the Feed Service falls back to *on-demand rebuild* — read the user's follow list, pull each followee's recent `author_posts` (batched, parallel), merge, refill the timeline, serve. Rebuild is the reason timelines are pointers: the authoritative data survives in the post store.
+- **Redis timeline shard loss:** feeds are served from the surviving replica. If a timeline is lost entirely, the Feed Service falls back to *on-demand rebuild*:
+  1. Read the user's follow list.
+  2. Pull each followee's recent `author_posts` (batched, parallel).
+  3. Merge, refill the timeline, serve.
+
+  Rebuild is the reason timelines are pointers: the authoritative data survives in the post store.
 - **Fan-out worker / Kafka lag spike:** dynamic cutoff raise plus dormant-follower skipping (Section 14); posts are never lost — they are durable in the post store; only propagation latency degrades.
-- **Post store shard failure:** semi-sync replica promotion; reads on that shard briefly fail closed for affected author timelines while the rest of the system (the majority of feeds, served from timelines) continues unaffected.
+- **Post store shard failure:** semi-sync replica promotion. Reads on that shard briefly fail closed for affected author timelines. The rest of the system (the majority of feeds, served from timelines) continues unaffected.
 - **Celebrity cache loss:** the pulled lists rebuild from `author_posts` in one shard query — the pull path degrades gracefully by design.
 - **Ranking pipeline outage:** feeds fall back to reverse-chronological (the candidate store is the ranking pipeline's input and the chronological feed's serving path) — ranked mode is an enhancement, never a dependency.
 
 ## 18. Security Considerations
 
 - **Authorization at hydration, not just at fan-out:** private accounts' posts must not leak into unauthorized feeds. Fan-out pushes only to *approved* followers for private authors; the hydration path re-checks visibility for pulled celebrity/private candidates — defense in depth, because timeline entries are untrusted pointers.
-- **Abuse and spam controls:** posting rate limits per user and device (the pattern from the [Rate Limiter case study](/courses/system-design/09-case-studies/rate-limiter) applied at the API gateway), plus author-velocity signals feeding the ranker's quality features.
+- **Abuse and spam controls:** posting rate limits per user and device (the pattern from the [Rate Limiter case study](/courses/system-design/09-case-studies/rate-limiter) applied at the API gateway). Author-velocity signals also feed the ranker's quality features.
 - **Injection and SSRF:** post bodies are sanitized at render; link previews fetched by an isolated scrap service that cannot reach internal ranges.
 - **Cursor integrity:** opaque signed cursors prevent clients from forging pagination state; cursors carry no authorization power, only position.
 - **PII discipline:** feeds log IDs, not bodies; bodies may contain user content whose retention follows the post's own lifecycle.
@@ -337,7 +424,10 @@ Kafka topics and their consumer groups are the system's backbone:
 - **Fan-out health:** `fanout_propagation_delay_ms` (post-created timestamp to last timeline insert — page at `&gt; 30 s`), `fanout_queue_lag`, `celebrity_path_routed` counts, dynamic-cutoff-raise events.
 - **Ranking:** `prefetch_freshness` (age of the pre-ranked page at read), score distribution drift, model-input feature lateness.
 - **Graph:** follow/unfollow write latency, reverse-list read latency per fan-out batch.
-- **Business SLIs (feed-specific and indispensable):** time-to-first-post for new users, feed refresh empty rate (a rising empty-feed rate is usually a fan-out bug, not a user-behavior change), and deduped-pagination duplicate rate (should stay under `~1%`).
+- **Business SLIs (feed-specific and indispensable):**
+  - Time-to-first-post for new users.
+  - Feed refresh empty rate. A rising empty-feed rate is usually a fan-out bug, not a user-behavior change.
+  - Deduped-pagination duplicate rate (should stay under `~1%`).
 
 ## 20. Trade-Offs and Alternatives
 
@@ -383,9 +473,15 @@ flowchart LR
   Kafka --> Tomb["Tombstone / Scrub Workers"]
   Tomb --> RedisAux
 ```
+
 </ArchitectureDiagram>
 
-**Verified real-world context:** Facebook's engineering blog and the academic literature around their feed (EdgeRank and successors) established async fan-out and per-user ranked feed pre-fetching as production patterns; Twitter's architecture is publicly documented as transitioning from fan-out-on-read to hybrid push/pull timelines, which the [Twitter / X case study](/courses/system-design/09-case-studies/twitter-x) develops in depth. The specific 50,000-follower cutoff and component names here are a teaching synthesis sized for this lesson's numbers.
+**Verified real-world context:**
+
+- Facebook's engineering blog and the academic literature around their feed (EdgeRank and successors) established async fan-out and per-user ranked feed pre-fetching as production patterns.
+- Twitter's architecture is publicly documented as transitioning from fan-out-on-read to hybrid push/pull timelines, which the [Twitter / X case study](/courses/system-design/09-case-studies/twitter-x) develops in depth.
+
+The specific 50,000-follower cutoff and component names here are a teaching synthesis sized for this lesson's numbers.
 
 ## 22. Requirement Verification
 
@@ -401,11 +497,18 @@ flowchart LR
 ## 23. Interview Follow-Up Questions
 
 1. **A user follows 5,000 celebrities, all above the cutoff. Does the read path melt?**
-   The merge cost scales with *pulled* list count: 5,000 parallel cache reads would blow the latency budget. Mitigations in order: cap pulled fan-out to the reader's most-recently-active followed celebrities (an active-author index keeps the effective pull set to tens), pre-merge per-user celebrity bundles for pathological users (switching them to push for their celebrity set), and cache the assembled first page briefly. State the progression explicitly: pull is fast *until a user's graph makes it slow*, and the system must detect and re-route those users rather than average over them.
+   The merge cost scales with *pulled* list count: 5,000 parallel cache reads would blow the latency budget. Mitigations in order:
+   1. Cap pulled fan-out to the reader's most-recently-active followed celebrities. An active-author index keeps the effective pull set to tens.
+   2. Pre-merge per-user celebrity bundles for pathological users (switching them to push for their celebrity set).
+   3. Cache the assembled first page briefly.
+
+   State the progression explicitly: pull is fast *until a user's graph makes it slow*, and the system must detect and re-route those users rather than average over them.
 2. **How do you keep pushed and pulled entries ordered when IDs come from different shards?**
-   All ordering rides the time-sortable 64-bit post ID: pushed and pulled lists are each ID-sorted, and the k-way merge is a merge on a total order. Edge case to name: cross-region clock skew can invert creation order for near-simultaneous posts; IDs sort by *generator* timestamp, not absolute truth — an accepted, bounded anomaly.
+   All ordering rides the time-sortable 64-bit post ID. Pushed and pulled lists are each ID-sorted, and the k-way merge is a merge on a total order.
+
+   Edge case to name: cross-region clock skew can invert creation order for near-simultaneous posts. IDs sort by *generator* timestamp, not absolute truth. This is an accepted, bounded anomaly.
 3. **How would you add "mute for 30 days" without rebuilding timelines?**
-   Mute state is a per-user filter evaluated at read time over the top candidates (like tombstones, but scoped to the muter). Rebuilding millions of timelines to enforce a temporary, reversible preference would be absurd; feed assembly is the natural place to apply per-reader, time-bounded exclusions.
+   Mute state is a per-user filter evaluated at read time over the top candidates (like tombstones, but scoped to the muter). Rebuilding millions of timelines to enforce a temporary, reversible preference would be absurd. Feed assembly is the natural place to apply per-reader, time-bounded exclusions.
 
 ## 24. Exercises and Worked Solutions
 
@@ -424,7 +527,9 @@ flowchart LR
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: A.</strong></p>
-    <p>Insert rate = posts/s x followers = <code>4,630 x 250 ≈ 1,157,500/s</code>. The hybrid cutoff removes the top ~0.1% of authors — whose follower counts dominate the *average* (the mean is pulled up by the tail) — so the pushed average drops to ~150 followers per pushed post: <code>4,630 x 150 ≈ 695,000/s</code>. The arithmetic point worth internalizing: in heavy-tailed graphs, the average is decided by the tail, so excluding the tail from push changes the average even though "most authors" are unaffected.</p>
+    <p>Insert rate = posts/s x followers = <code>4,630 x 250 ≈ 1,157,500/s</code>.</p>
+    <p>The hybrid cutoff removes the top ~0.1% of authors. Their follower counts dominate the *average* (the mean is pulled up by the tail). So the pushed average drops to ~150 followers per pushed post: <code>4,630 x 150 ≈ 695,000/s</code>.</p>
+    <p>The arithmetic point worth internalizing: in heavy-tailed graphs, the average is decided by the tail. Excluding the tail from push changes the average even though "most authors" are unaffected.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -435,8 +540,14 @@ flowchart LR
   prompt="An awards-show broadcast drives a celebrity (60M followers) to post every few minutes for three hours. Fan-out consumer lag climbs past two minutes. Walk through what a well-designed hybrid system does, minute by minute, and why no post is lost."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Minute 1:</strong> the celebrity's posts take the pull path (1 author-list write each) — so this account alone cannot cause the lag. The lag therefore comes from the surrounding surge: millions of regular users posting about the show, each fanning out to hundreds of followers, plus elevated read traffic. The system's first response is diagnostic, not reactive: fan-out lag alerts page with the topic and shard breakdown.</p>
-    <p><strong>Minutes 2–5:</strong> automatic load-shedding levers engage: (1) dormant-follower skipping — pushes to users inactive 7+ days are dropped (their feeds rebuild on return), cutting push volume 50–70%; (2) the dynamic cutoff raises (e.g., 50k to 100k followers), moving more mid-tail authors to pull; (3) fan-out worker autoscaling adds consumers. Pull-path reads absorb the shifted authors at read time.</p>
+    <p><strong>Minute 1:</strong> the celebrity's posts take the pull path (1 author-list write each), so this account alone cannot cause the lag. The lag comes from the surrounding surge: millions of regular users posting about the show, each fanning out to hundreds of followers, plus elevated read traffic. The system's first response is diagnostic, not reactive: fan-out lag alerts page with the topic and shard breakdown.</p>
+    <p><strong>Minutes 2–5:</strong> automatic load-shedding levers engage:</p>
+    <ol>
+      <li>Dormant-follower skipping: pushes to users inactive 7+ days are dropped (their feeds rebuild on return), cutting push volume 50–70%.</li>
+      <li>The dynamic cutoff raises (e.g., 50k to 100k followers), moving more mid-tail authors to pull.</li>
+      <li>Fan-out worker autoscaling adds consumers.</li>
+    </ol>
+    <p>Pull-path reads absorb the shifted authors at read time.</p>
     <p><strong>Why nothing is lost:</strong> every post is durable in the post store before <code>201</code>; Kafka retains unprocessed events; timelines are rebuildable from <code>author_posts</code> regardless. Lag degrades freshness (SLA: p95 under 10 s), never correctness — and the freshness SLI dashboard shows the lag draining as levers engage, which is exactly what the pager should see.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
@@ -450,15 +561,18 @@ flowchart LR
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Raw memory:</strong> <code>120,000,000 x 800 x 24 B = 2,304,000,000,000 B ≈ 2.3 TB</code> (2,304 GB).</p>
     <p><strong>At 60% target occupancy:</strong> provisioned capacity must be <code>2,304 / 0.6 ≈ 3,840 GB</code>. With 40 GB usable per primary: <code>3,840 / 40 = 96</code> primaries (plus 96 replicas = 192 nodes).</p>
-    <p><strong>If the entry cap doubles to 1,600:</strong> raw memory doubles to ~4.6 TB, provisioned ~7.68 TB, primaries double to <code>192</code>. The design lesson: the entry cap is the dominant linear cost driver of the timeline store — which is why it is tuned to cover deep-scroll sessions (about 30–50 pages) rather than "all history," with older pages served by merging followee lists on demand.</p>
+    <p><strong>If the entry cap doubles to 1,600:</strong> raw memory doubles to ~4.6 TB, provisioned ~7.68 TB, primaries double to <code>192</code>.</p>
+    <p>The design lesson: the entry cap is the dominant linear cost driver of the timeline store. That is why it is tuned to cover deep-scroll sessions (about 30–50 pages) rather than "all history." Older pages are served by merging followee lists on demand.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
 <KeyTakeaways>
-- The feed problem is **read personalization vs write amplification**: fan-out on write pays O(followers) per post for O(1) reads; fan-out on read pays O(followees) per read for O(1) writes — and the social graph's heavy tail makes each pure strategy fail in a predictable, calculable way.
-- **The hybrid celebrity cutoff is the production answer**: push regular authors into precomputed timelines, pull celebrity posts at read time from author-scoped lists, and treat the cutoff as a tunable capacity lever for burst events.
+- The feed problem is **read personalization vs write amplification**. The social graph's heavy tail makes each pure strategy fail in a predictable, calculable way:
+  - Fan-out on write pays O(followers) per post for O(1) reads.
+  - Fan-out on read pays O(followees) per read for O(1) writes.
+- **The hybrid celebrity cutoff is the production answer.** Push regular authors into precomputed timelines. Pull celebrity posts at read time from author-scoped lists. Treat the cutoff as a tunable capacity lever for burst events.
 - **Timelines are pointers, not bodies**: ~16 bytes per fan-out entry, hydratable once per post for all readers, and cheaply rebuildable when the cache tier loses a shard.
 - **Deletion is immediate visibility plus lazy scrubbing**: tombstones filter at hydration; never synchronously chase a post through millions of caches.
 - **Cursor pagination, never offsets**: feeds are append-heavy; cursors on time-sortable IDs give stable pages and cheap dedup at boundaries.
-- **Ranking rides behind the candidate store as an async pipeline** — pre-ranked pages for active users with TTL refresh — so the ranked mode degrades to chronology rather than becoming an availability dependency.
+- **Ranking rides behind the candidate store as an async pipeline.** It pre-ranks pages for active users with TTL refresh. So the ranked mode degrades to chronology rather than becoming an availability dependency.
 </KeyTakeaways>

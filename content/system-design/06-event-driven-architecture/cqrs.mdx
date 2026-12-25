@@ -22,9 +22,19 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Most applications begin with a single data model serving every screen: the same ORM entity and normalized PostgreSQL tables handle both transactional writes (`POST /orders`, `PATCH /inventory`) and complex user queries (`GET /seller-dashboard?status=PENDING&sort=revenue`). At small scale, sharing one model feels clean and DRY.
+Most applications begin with a single data model serving every screen. The same ORM entity and normalized PostgreSQL tables handle both:
 
-As products mature, reads and writes diverge wildly in shape, index needs, and volume. A write transaction wants strict 3NF normalization, minimal secondary indexes, and strong locking invariants across a small set of rows. Meanwhile, an Order Search or Seller Analytics screen wants full-text fuzzy search, faceted filters, pre-computed totals, and sub-10 ms responses across `60×` higher traffic. **Command Query Responsibility Segregation (CQRS)** resolves that conflict by splitting the **Write (Command) Model** from one or more independent, purpose-built **Read (Query) Models** synchronized asynchronously via domain events.
+- Transactional writes (`POST /orders`, `PATCH /inventory`).
+- Complex user queries (`GET /seller-dashboard?status=PENDING&sort=revenue`).
+
+At small scale, sharing one model feels clean and DRY.
+
+As products mature, reads and writes diverge wildly in shape, index needs, and volume:
+
+- **A write transaction** wants strict 3NF normalization, minimal secondary indexes, and strong locking invariants across a small set of rows.
+- **An Order Search or Seller Analytics screen** wants full-text fuzzy search, faceted filters, pre-computed totals, and sub-10 ms responses across `60×` higher traffic.
+
+**Command Query Responsibility Segregation (CQRS)** resolves that conflict. It splits the **Write (Command) Model** from one or more independent, purpose-built **Read (Query) Models**, synchronized asynchronously via domain events.
 
 ## The Problem Before the Solution
 
@@ -42,11 +52,17 @@ Separating write models from denormalized read projections eliminates lock inter
 
 Originally coined by Greg Young (building on Bertrand Meyer's Command-Query Separation principle), **CQRS** states a simple architectural boundary:
 
-- **Command side (Write Model):** Accepts intent-driven mutations (`ConfirmOrder`, `CancelShipment`), enforces strict domain invariants within a local ACID boundary, updates the authoritative write store, and emits domain events (usually via Transactional Outbox + CDC). It returns minimal metadata (e.g., `orderId`, `newVersion`), never complex nested UI DTOs.
+- **Command side (Write Model):**
+  - Accepts intent-driven mutations (`ConfirmOrder`, `CancelShipment`).
+  - Enforces strict domain invariants within a local ACID boundary and updates the authoritative write store.
+  - Emits domain events (usually via Transactional Outbox + CDC).
+  - Returns minimal metadata (e.g., `orderId`, `newVersion`), never complex nested UI DTOs.
 - **Query side (Read Models / Projections):** Consumes domain events asynchronously via dedicated **Projectors** and builds denormalized, pre-joined, query-optimized views tailored to exact UI or analytical access patterns. Different projections can live in completely different storage engines (PostgreSQL JSONB view tables, Redis hashes, OpenSearch indexes, ClickHouse columnar tables).
 
 <Callout type="important" title="CQRS Does NOT Require Event Sourcing">
-One of the most persistent misconceptions in system design interviews is assuming CQRS implies storing all state as an append-only event log. <strong>CQRS is independent of Event Sourcing.</strong> In fact, most production CQRS systems store authoritative write state in ordinary relational tables (PostgreSQL/MySQL) and synchronize read projections via Transactional Outbox + CDC. You only add Event Sourcing (Lesson 11) when you explicitly need immutable historical replay or temporal audit logs.
+One of the most persistent misconceptions in system design interviews is assuming CQRS implies storing all state as an append-only event log. <strong>CQRS is independent of Event Sourcing.</strong>
+
+In fact, most production CQRS systems store authoritative write state in ordinary relational tables (PostgreSQL/MySQL) and synchronize read projections via Transactional Outbox + CDC. You only add Event Sourcing (Lesson 11) when you explicitly need immutable historical replay or temporal audit logs.
 </Callout>
 
 ### Anatomy of Projection Lag
@@ -57,15 +73,51 @@ Because read models update asynchronously over an event pipeline, there is alway
 
 Notice the sneaky last term (`t_index_visibility`): even after a projector writes a document to Elasticsearch/OpenSearch, its `refresh_interval` (commonly `1,000 ms` by default!) delays search visibility until the next Lucene segment refresh!
 
+```pixel
+title: One side to write, another to read
+w = client 0,0 Write request
+r = client 0,1.9 Read request
+d = db 1.7,0 Write model
+p = server 3.2,0.9 Projector
+v = doc 1.7,1.9 Read model
+w -- d
+d -- p
+p -- v
+r -- v
+# Writes go to one model | It checks the rules and keeps the truth, neatly normalized.
+w > d: ship order 9
+@d ok "9: shipped"
+@v none "9: packed"
+# A projector copies the change | It turns the change into the exact shape the screen needs.
+d > p: 9 shipped
+@p accent "updating"
+# You looked too early | A read just before the copy arrives still shows the old state. This gap is the projection lag.
+r > v: order 9?
+v > r: packed !bad
+@v warn "9: packed"
+# Then it catches up | The read model is updated and reads are quick, with no joins.
+p > v: 9: shipped !ok
+r > v: order 9?
+v > r: shipped !ok
+@v ok "9: shipped"
+@p none ""
+# Hide the gap | After a change, show the user their own update straight away, or wait until the read model has reached that version.
+@r accent "show own change"
+```
+
 ### Mitigating Read-Your-Own-Writes Anomalies
 
-Under `150–600 ms` of projection lag, a classic UX bug occurs: a user submits an order update (`POST /orders/8841/ship`), receives `200 OK`, immediately redirects to `GET /orders/8841`, hits the lagging read projection, and sees the *old* status (`PENDING`) or a `404 Not Found`!
+Under `150–600 ms` of projection lag, a classic UX bug occurs:
+
+1. A user submits an order update (`POST /orders/8841/ship`) and receives `200 OK`.
+2. They immediately redirect to `GET /orders/8841` and hit the lagging read projection.
+3. They see the *old* status (`PENDING`) or a `404 Not Found`!
 
 Four production strategies prevent users from noticing eventual consistency:
 
 1. **Command-Response Payload + Optimistic UI:** The command endpoint returns the new committed state (and `version`) directly in its `200`/`201` response so the client renders it immediately without making an immediate read query.
 2. **Causal Version Watermark (`minVersion`):** Commands return `{ orderId, version: 7 }`. The client passes `?minVersion=7` (or header `X-Min-Version: 7`) on subsequent reads. If the read store shows `version < 7`, the query API either waits briefly via bounded poll/notification (`up to 250 ms`) or transparently falls back once to the authoritative write store!
-3. **Session-Pinned Primary Window:** Store a short-lived flag in Redis (`recent_write:userId -> 5s TTL`) so requests from that specific user route to the write store (or read-through primary) for 5 seconds right after a mutation.
+3. **Session-Pinned Primary Window:** Store a short-lived flag in Redis (`recent_write:userId -> 5s TTL`). Requests from that specific user then route to the write store (or read-through primary) for 5 seconds right after a mutation.
 4. **In-Transaction Synchronous Materialization (Selective Strong Consistency):** For narrow endpoints where zero lag is mandatory, maintain a lightweight denormalized summary table inside the *same* database transaction while keeping heavy search/analytics projections asynchronous.
 
 ### Idempotent Monotonic Projectors
@@ -111,13 +163,16 @@ System Traffic & Storage Profile:
 - Total time to return to steady-state lag = 360,000 / 1,600 = 225 seconds (3 minutes 45 seconds).
 </Calculation>
 
-Notice how cleanly those numbers guide SLA design: during normal operation, `570 ms` lag is invisible on search pages—and for the `20 users/s` doing immediate post-write redirects, passing `minVersion` keeps read-your-own-writes 100% consistent!
+Notice how cleanly those numbers guide SLA design. During normal operation, `570 ms` lag is invisible on search pages. For the `20 users/s` doing immediate post-write redirects, passing `minVersion` keeps read-your-own-writes 100% consistent!
 
 ## Step-by-Step Walkthrough
 
 Trace how a **CQRS Command + Multi-Projection + Version-Watermark Read** flow executes safely from client mutation to eventual query consistency:
 
-1. **Command Execution (`POST /orders/8841/ship`):** The Command API loads the `Order` aggregate from the normalized Write DB, validates state invariants (`status === 'PAID'`), increments `version` from `6` to `7`, and commits both the updated `orders` row and an `OrderShipped (version: 7)` outbox record inside one local ACID transaction.
+1. **Command Execution (`POST /orders/8841/ship`):** The Command API:
+   - Loads the `Order` aggregate from the normalized Write DB.
+   - Validates state invariants (`status === 'PAID'`) and increments `version` from `6` to `7`.
+   - Commits both the updated `orders` row and an `OrderShipped (version: 7)` outbox record inside one local ACID transaction.
 2. **Versioned Response:** Command API returns `200 OK` with `{ orderId: "8841", status: "SHIPPED", version: 7 }`. The client caches `minVersion = 7` locally.
 3. **Async Fan-Out via CDC & Kafka:** Debezium captures the outbox row from WAL and publishes it to `orders.events.v1` partitioned by `orderId`.
 4. **Independent Parallel Projectors:**
@@ -127,7 +182,7 @@ Trace how a **CQRS Command + Multi-Projection + Version-Watermark Read** flow ex
 5. **Version-Aware Query (`GET /orders/8841?minVersion=7`):**
    - Suppose the client immediately navigates to the order detail page `80 ms` later, before the Order View Projector finishes (`140 ms`).
    - The Query API reads `order_summary_views` and sees `version = 6 < minVersion (7)`.
-   - Instead of returning stale data, the Query API performs a bounded wait (`e.g., retry once after 100 ms`) or executes a **fallback read against the Write DB**, returning accurate version `7` state cleanly while shielding the Write DB from the remaining `99.9%` of read traffic!
+   - Instead of returning stale data, the Query API performs a bounded wait (`e.g., retry once after 100 ms`) or executes a **fallback read against the Write DB**. It returns accurate version `7` state cleanly while shielding the Write DB from the remaining `99.9%` of read traffic!
 
 ## Architecture Diagram
 
@@ -166,6 +221,7 @@ sequenceDiagram
     QueryAPI-->>Client: "200 OK (Consistent v7 State)"
   end
 ```
+
 </ArchitectureDiagram>
 
 Next, examine the full **Multi-Projection CQRS Architecture with Blue-Green Rebuilding**:
@@ -203,7 +259,10 @@ flowchart LR
 
 - **Command Service + Write DB:** Enforces invariants (`total >= 0`, state transitions, stock locks) with zero secondary index bloat from dashboard searches.
 - **SQL View, Search, and Analytics Projectors:** Stateless worker groups independently transforming the canonical event stream into engine-specific projections. Each consumer group tracks its own Kafka offset and scales independently.
-- **Shadow Projector (Blue-Green Rebuild):** When a product team wants to add a new column or restructure a search document across 50 million historical orders, they spin up a *new* consumer group (`Group D`) projecting into `order_views_v2` from offset `0` (or snapshot), wait until consumer lag reaches `0`, and atomically swap a database view / OpenSearch alias without taking the site offline!
+- **Shadow Projector (Blue-Green Rebuild):** Suppose a product team wants to add a new column or restructure a search document across 50 million historical orders:
+  1. They spin up a *new* consumer group (`Group D`) projecting into `order_views_v2` from offset `0` (or snapshot).
+  2. They wait until consumer lag reaches `0`.
+  3. They atomically swap a database view / OpenSearch alias without taking the site offline!
 - **Query Service:** Routes requests to the right specialized store and isolates read storms from ever touching the Write DB (capping fallback reads behind a strict circuit breaker / rate limit).
 
 ### Communication Patterns, Scaling, and Failure Behavior
@@ -231,9 +290,12 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry patterns (Polyglot CQRS at e-commerce & SaaS scale):** Companies like **Shopify**, **Amazon**, **Uber**, and **GitHub** routinely separate transactional order/issue write databases (MySQL/PostgreSQL/Vitess) from **Elasticsearch/OpenSearch** search projections and **ClickHouse/Pinot** analytical stores using CDC pipelines (Debezium, Maxwell, or internal binlog tailers).
-- **Verified consistency mechanism (Causal Tokens / Read-Your-Writes):** Distributed databases and platforms (such as **DynamoDB Streams**, **MongoDB Causal Sessions**, and **GitHub**'s MySQL replication-lag tokens) track monotonic log timestamps / LSNs / versions in cookies or headers so users who just wrote data automatically bypass stale replicas or lagging projections during the immediate post-write window.
-- **Teaching simplification:** In small demos, a single projector updates one read table row per event. In real high-throughput search projections (e.g., OpenSearch), projectors **micro-batch** (`500` events or `100 ms` flush window) and coalesce multiple updates to the *same* `orderId` within a batch so bursty status transitions don't hammer the search cluster unnecessarily.
+- **Verified industry patterns (Polyglot CQRS at e-commerce & SaaS scale):** Companies like **Shopify**, **Amazon**, **Uber**, and **GitHub** routinely keep these stores separate, using CDC pipelines (Debezium, Maxwell, or internal binlog tailers):
+  - Transactional order/issue write databases (MySQL/PostgreSQL/Vitess).
+  - **Elasticsearch/OpenSearch** search projections.
+  - **ClickHouse/Pinot** analytical stores.
+- **Verified consistency mechanism (Causal Tokens / Read-Your-Writes):** Distributed databases and platforms track monotonic log timestamps / LSNs / versions in cookies or headers. Examples are **DynamoDB Streams**, **MongoDB Causal Sessions**, and **GitHub**'s MySQL replication-lag tokens. Users who just wrote data automatically bypass stale replicas or lagging projections during the immediate post-write window.
+- **Teaching simplification:** In small demos, a single projector updates one read table row per event. Real high-throughput search projections (e.g., OpenSearch) **micro-batch** (`500` events or `100 ms` flush window). They coalesce multiple updates to the *same* `orderId` within a batch, so bursty status transitions don't hammer the search cluster unnecessarily.
 
 ## Code / Pseudocode Example
 
@@ -367,7 +429,9 @@ export class OrderQueryService {
 
 - **Inputs & outputs:** `OrderCommandService.shipOrder` enforces invariants under row locking, increments `version`, and returns `{ orderId, version }`. `OrderViewProjector.onOrderShipped` enforces `version < incoming.version` monotonicity. `OrderQueryService.getOrderView(orderId, minVersion)` satisfies read-your-own-writes safely without exposing the Write DB to bulk queries.
 - **Design rationale:** Guarding `writeFallback` behind `fallbackBreaker.allowFallback()` is critical: if the projector stalls completely during an outage, `minVersion` misses surge—without a fallback rate cap/breaker, fallback traffic would overwhelm the Write DB!
-- **Limitations:** First, `OrderViewProjector` assumes an initial `OrderPlaced (version: 1)` row already exists before `OrderShipped (version: 2)` executes an `UPDATE`; if events can arrive out of order across topics, use an `INSERT ... ON CONFLICT (order_id) DO UPDATE ... WHERE order_views.version < EXCLUDED.version` upsert or buffer gaps cleanly. Second, when updating denormalized fields joined from *another* entity (e.g., `customerName` changing when a customer updates their profile), the projector must also subscribe to `CustomerRenamed` events and maintain a reverse index (`customer_id -> order_views`)!
+- **Limitations:**
+  1. `OrderViewProjector` assumes an initial `OrderPlaced (version: 1)` row already exists before `OrderShipped (version: 2)` executes an `UPDATE`. If events can arrive out of order across topics, use an `INSERT ... ON CONFLICT (order_id) DO UPDATE ... WHERE order_views.version < EXCLUDED.version` upsert or buffer gaps cleanly.
+  2. Some denormalized fields are joined from *another* entity (e.g., `customerName` changing when a customer updates their profile). To update them, the projector must also subscribe to `CustomerRenamed` events and maintain a reverse index (`customer_id -> order_views`)!
 
 ## Common Mistakes and Misconceptions
 
@@ -375,16 +439,25 @@ export class OrderQueryService {
 Splitting a standard 200-QPS CRUD admin service into separate command APIs, Kafka outboxes, projectors, and eventual read stores adds weeks of infrastructure overhead and read-lag debugging for zero user benefit. Apply CQRS selectively to bounded contexts with genuine read/write asymmetry, multi-store search needs, or heavy aggregation pressure.
 </Warning>
 
-- **Assuming CQRS requires Event Sourcing:** You do not need an event-sourced aggregate store to run CQRS; standard SQL write tables + CDC/Outbox projections deliver 90% of CQRS benefits with far lower operational risk.
-- **Projecting without monotonic version checks (`version < incomingVersion`):** Replaying a Kafka partition or receiving duplicate CDC events without a version guard causes an older `OrderPlaced (v1)` event to overwrite a newer `OrderCancelled (v3)` projection!
-- **Unbounded fallback to the Write DB when projections lag:** If a projector dies for 20 minutes and every stale query automatically falls back to the Write DB, the read storm crushes your transactional primary! Always rate-limit/circuit-break write-store fallbacks.
+- **Assuming CQRS requires Event Sourcing:** You do not need an event-sourced aggregate store to run CQRS. Standard SQL write tables + CDC/Outbox projections deliver 90% of CQRS benefits with far lower operational risk.
+- **Projecting without monotonic version checks (`version < incomingVersion`):** Suppose you replay a Kafka partition or receive duplicate CDC events without a version guard. An older `OrderPlaced (v1)` event then overwrites a newer `OrderCancelled (v3)` projection!
+- **Unbounded fallback to the Write DB when projections lag:** Suppose a projector dies for 20 minutes and every stale query automatically falls back to the Write DB. The read storm crushes your transactional primary! Always rate-limit/circuit-break write-store fallbacks.
 - **Forgetting multi-entity denormalization maintenance:** If `order_views` embeds `sellerName` from the Seller service, your projector must subscribe to `SellerProfileUpdated` events (and handle `UPDATE order_views SET seller_name = ... WHERE seller_id = ...` across potentially thousands of historical rows).
 
 ## Failure Scenarios
 
-1. **Stale Read Regression After Partition Replay:** An operator resets a Kafka projector's consumer offsets back 24 hours to recover 5 missing records without resetting the read table or checking versions. Older `Status = PENDING` events overwrite `Status = DELIVERED` rows across `300,000` orders! **Mitigation:** Enforce `WHERE read_views.version < incoming.version` on every projection write so replays are strictly non-regressive.
-2. **Hot-Key Lock Contention on Denormalized Fan-Out:** A high-volume merchant with `2,000,000` historical orders changes their storefront display name (`SellerRenamed`). A naive projector fires `UPDATE order_views SET seller_name = $1 WHERE seller_id = $2`, locking 2 million rows in one massive transaction and stalling read replicas! **Mitigation:** Chunk denormalized bulk updates into small `500-row` batches (`LIMIT 500` with brief pauses) or join ultra-volatile attributes (`sellerName`) at read-time via a tiny Redis hash cache.
-3. **Blue-Green Rebuild Drift / Alias Swap Race:** During a schema migration from `orders_v1` to `orders_v2`, an engineer builds `orders_v2` from a static DB dump taken at `t = 0`, starts live streaming from `t = +10 min`, and drops `orders_v1`—silently missing 10 minutes of events (`240,000` orders)! **Mitigation:** Record the exact Kafka partition offsets / WAL LSN *before* snapshotting, replay `orders_v2` continuously from that checkpoint offset with idempotent version checks, and swap aliases only after `lag === 0` is verified.
+1. **Stale Read Regression After Partition Replay:**
+   - **Cause:** an operator resets a Kafka projector's consumer offsets back 24 hours to recover 5 missing records, without resetting the read table or checking versions.
+   - **Effect:** older `Status = PENDING` events overwrite `Status = DELIVERED` rows across `300,000` orders!
+   - **Mitigation:** Enforce `WHERE read_views.version < incoming.version` on every projection write so replays are strictly non-regressive.
+2. **Hot-Key Lock Contention on Denormalized Fan-Out:**
+   - **Cause:** a high-volume merchant with `2,000,000` historical orders changes their storefront display name (`SellerRenamed`). A naive projector fires `UPDATE order_views SET seller_name = $1 WHERE seller_id = $2`.
+   - **Effect:** it locks 2 million rows in one massive transaction and stalls read replicas!
+   - **Mitigation:** Chunk denormalized bulk updates into small `500-row` batches (`LIMIT 500` with brief pauses). Or join ultra-volatile attributes (`sellerName`) at read-time via a tiny Redis hash cache.
+3. **Blue-Green Rebuild Drift / Alias Swap Race:**
+   - **Cause:** during a schema migration from `orders_v1` to `orders_v2`, an engineer builds `orders_v2` from a static DB dump taken at `t = 0`, starts live streaming from `t = +10 min`, and drops `orders_v1`.
+   - **Effect:** 10 minutes of events (`240,000` orders) are silently missing!
+   - **Mitigation:** Record the exact Kafka partition offsets / WAL LSN *before* snapshotting. Replay `orders_v2` continuously from that checkpoint offset with idempotent version checks. Swap aliases only after `lag === 0` is verified.
 
 ## Knowledge Checks
 
@@ -420,7 +493,7 @@ Splitting a standard 200-QPS CRUD admin service into separate command APIs, Kafk
       <li><strong>Effective catch-up rate:</strong> While draining, <code>600 new events/s</code> keep arriving, so net backlog reduction is <code>1,800 - 600 = 1,200 events/s</code>.</li>
       <li><strong>Drain time:</strong> <code>360,000 ÷ 1,200 = 300 seconds = 5.0 minutes</code>.</li>
     </ul>
-    <p>Notice that if live peak traffic surged to <code>1,800 events/s</code> right after upgrade, net catch-up rate would drop to <code>0</code> until either live load subsides or you scale projector shards / Elasticsearch indexing capacity!</p>
+    <p>Now suppose live peak traffic surged to <code>1,800 events/s</code> right after upgrade. Net catch-up rate would drop to <code>0</code> until either live load subsides or you scale projector shards / Elasticsearch indexing capacity!</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -431,8 +504,17 @@ Splitting a standard 200-QPS CRUD admin service into separate command APIs, Kafk
   prompt="Why is `WHERE existing.version < incoming.version` mandatory inside CQRS projectors, and why isn't deduplicating by `eventId` alone always sufficient?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>Deduplicating solely via a fixed-window <code>processed_events(event_id)</code> table stops exact duplicate deliveries, but it does <strong>not</strong> protect against <strong>out-of-order delivery</strong> (e.g., an event from a retry topic arriving after a newer update on the main topic, or a partial topic rewind after TTL pruned older <code>event_id</code> rows).</p>
-    <p>Checking a monotonic per-aggregate <code>version</code> (<code>WHERE version &lt; incoming.version</code>) prevents both duplicates (since <code>v == v</code> is rejected) <em>and</em> stale regressions (since <code>v &gt; v_old</code> rejects out-of-order older versions) using a single atomic column check with zero separate deduplication table bloat.</p>
+    <p>Deduplicating solely via a fixed-window <code>processed_events(event_id)</code> table stops exact duplicate deliveries. It does <strong>not</strong> protect against <strong>out-of-order delivery</strong>. Examples:</p>
+    <ul>
+      <li>An event from a retry topic arrives after a newer update on the main topic.</li>
+      <li>A partial topic rewind happens after TTL pruned older <code>event_id</code> rows.</li>
+    </ul>
+    <p>Checking a monotonic per-aggregate <code>version</code> (<code>WHERE version &lt; incoming.version</code>) prevents both problems:</p>
+    <ul>
+      <li>Duplicates, since <code>v == v</code> is rejected.</li>
+      <li><em>And</em> stale regressions, since <code>v &gt; v_old</code> rejects out-of-order older versions.</li>
+    </ul>
+    <p>It uses a single atomic column check with zero separate deduplication table bloat.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -446,7 +528,7 @@ Splitting a standard 200-QPS CRUD admin service into separate command APIs, Kafk
     <ol>
       <li><strong>Return committed state + version from the command:</strong> Return <code>{`{ profile, version: 12 }`}</code> from <code>PATCH /profile</code> so the mobile client updates its UI cache immediately without needing an instant re-fetch.</li>
       <li><strong>Pass causal watermark on subsequent reads:</strong> Client stores <code>minVersion = 12</code> locally for that entity and sends <code>GET /profile?minVersion=12</code> on refresh.</li>
-      <li><strong>Query API causal guard:</strong> If the read projection returns <code>version &lt; 12</code>, the Query API performs a short bounded wait (e.g., <code>100 ms</code>) and, if still behind, executes a single rate-limited fallback read against the authoritative Write DB—guaranteeing read-your-own-writes while 99.9% of other users still read exclusively from the fast read projection.</li>
+      <li><strong>Query API causal guard:</strong> If the read projection returns <code>version &lt; 12</code>, the Query API performs a short bounded wait (e.g., <code>100 ms</code>). If still behind, it executes a single rate-limited fallback read against the authoritative Write DB. This guarantees read-your-own-writes while 99.9% of other users still read exclusively from the fast read projection.</li>
     </ol>
   </ExpandableAnswer>
 </PracticeQuestion>

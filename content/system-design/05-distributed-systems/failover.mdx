@@ -22,24 +22,64 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Eliminating single points of failure with standby replicas is only half the battle. When a primary database crashes, a cloud Availability Zone loses networking, or a regional load balancer degrades, your system must execute **failover**: safely shifting live responsibility from the unhealthy component to a healthy standby.
+Eliminating single points of failure with standby replicas is only half the battle. A primary database can crash, a cloud Availability Zone can lose networking, or a regional load balancer can degrade. Your system must then execute **failover**: safely shifting live responsibility from the unhealthy component to a healthy standby.
 
-Fast failover looks straightforward in an architecture diagram—draw an arrow from Primary to Standby and label it *"automatic failover."* In production, naive failover is responsible for some of the worst outages and data corruption incidents in industry history. Promote a replica too slowly and you violate your availability SLA; promote a replica prematurely during a brief network blip without fencing the old primary, and two primaries accept conflicting writes (**split-brain**), permanently diverging your database.
+Fast failover looks straightforward in an architecture diagram: draw an arrow from Primary to Standby and label it *"automatic failover."* In production, naive failover is responsible for some of the worst outages and data corruption incidents in industry history.
+
+- **Promote a replica too slowly** and you violate your availability SLA.
+- **Promote a replica prematurely** during a brief network blip, without fencing the old primary, and two primaries accept conflicting writes (**split-brain**). This permanently diverges your database.
 
 ## The Problem Before the Solution
 
-Imagine a payments ledger running a primary PostgreSQL instance (`db-primary`) in Zone A and an asynchronously replicated standby (`db-standby`) in Zone B, fronted by a Route 53 DNS record (`db.internal`, `TTL = 300s`).
+Imagine a payments ledger with:
+
+- A primary PostgreSQL instance (`db-primary`) in Zone A.
+- An asynchronously replicated standby (`db-standby`) in Zone B.
+- A Route 53 DNS record in front (`db.internal`, `TTL = 300s`).
 
 At `02:14:00 UTC`, a brief fiber brownout disconnects `db-primary` from the monitoring agent for 10 seconds—while existing TCP connections between `API Pod 3` and `db-primary` remain open!
 
 1. **Premature promotion without fencing:** The health monitor declares `db-primary` dead after two missed pings and promotes `db-standby` to read-write primary.
-2. **Split-brain divergence:** Meanwhile, `API Pod 3` still holds a pooled connection to `db-primary` and commits 400 new ledger debits on the old primary while `API Pods 1 & 2` commit 600 debits on the newly promoted `db-standby`!
+2. **Split-brain divergence:** Meanwhile, `API Pod 3` still holds a pooled connection to `db-primary` and commits 400 new ledger debits on the old primary. `API Pods 1 & 2` commit 600 debits on the newly promoted `db-standby`!
 3. **DNS TTL drag:** Even for newly spawned connections, recursive resolvers cache `db.internal` for `300 seconds`, continuing to route traffic to the old IP long after promotion.
 4. **Silent data loss on async replication:** Even if `db-primary` truly died, 350 milliseconds of committed writes sitting in its local WAL never replicated to `db-standby`, vanishing silently.
 
 Safe failover requires solving **failure detection**, **fencing**, **state consistency**, and **routing convergence** together as one coordinated protocol.
 
 ## First-Principles Explanation
+
+```pixel
+title: Promoting the standby
+c = client 0,0.9 App
+p = db 1.7,0 Primary
+s = db 1.7,1.9 Standby
+m = gate 3.1,0.9 Monitor
+c -- p
+c .. s
+p -- s
+m .. p
+m .. s
+# Normal day | The app writes to the primary, which copies changes to the standby a moment later.
+c > p: write 10 !ok
+p > s: copy 10 !ok
+@p ok "up to 10"
+@s none "up to 10"
+# The primary dies | It accepted write 11 but had not copied it yet.
+c > p: write 11
+@p off "had 11"
+@s warn "only up to 10"
+# Is it really dead? | The monitor waits for several missed checks. Too quick means false alarms, too slow means a longer outage.
+m > p: alive? !bad
+m > p: alive? !bad
+@m warn "3 checks missed"
+# Promote | The standby becomes the new primary and the app is pointed at it.
+m > s: you lead !ok
+c > s: write 12 !ok
+@s ok "new primary"
+@m ok ""
+# Two costs to know | Write 11 is lost, because it was never copied. And the old primary must be blocked before it returns, or there will be two.
+@p bad "11 lost, fenced off"
+```
 
 ### RTO and RPO: The Two Axes of Failover
 
@@ -56,7 +96,10 @@ Every failover design optimizes two concrete service-level metrics:
    - **Hot Standby (Sync / Semi-Sync Quorum):** Standby stays fully warmed in memory (buffer pool hot) and receives synchronous or Raft-quorum WAL replication (`RTO: 2–15 sec`, `RPO = 0`).
 2. **Active-Active (Multi-Primary or Multi-Region Sharded):**
    - Multiple nodes or regions serve live traffic simultaneously (`RTO: near 0`—merely draining traffic away from the failed region).
-   - **Crucial distinction:** Active-Active for *stateless compute* is trivial. Active-Active for *writable databases* requires either **partitioned data ownership** (EU users write in Frankfurt, US users write in Virginia) or **conflict resolution** (CRDTs, Last-Write-Wins) unless backed by globally consensus-replicated writes (which add cross-region RTT latency).
+   - **Crucial distinction:** Active-Active for *stateless compute* is trivial. Active-Active for *writable databases* requires one of:
+     - **partitioned data ownership** (EU users write in Frankfurt, US users write in Virginia)
+     - **conflict resolution** (CRDTs, Last-Write-Wins)
+     - Globally consensus-replicated writes (which add cross-region RTT latency)
 
 ### The Five Phases of Safe Automated Failover
 
@@ -67,7 +110,10 @@ Every failover design optimizes two concrete service-level metrics:
    - **STONITH ("Shoot The Other Node In The Head"):** Power-off/network-detach the old VM via hypervisor or cloud API before promotion.
 3. **Candidate Selection & Promotion:** Pick the standby with the **highest committed WAL Log Sequence Number (LSN) / Raft log index** so replicated transactions are preserved.
 4. **Routing Convergence:** Shift clients via **L4/L7 proxy health checks**, **BGP Anycast / Virtual IP (VIP)** reassignment, or **driver topology discovery**—avoiding slow DNS TTL propagation on internal hops.
-5. **Rejoin & Reconciliation:** When the crashed old primary reboots, it must come up **demoted as a read-only replica**, rewind any uncommitted divergent WAL tail (`pg_rewind` or Raft log truncation), and catch up cleanly.
+5. **Rejoin & Reconciliation:** When the crashed old primary reboots, it must:
+   - Come up **demoted as a read-only replica**.
+   - Rewind any uncommitted divergent WAL tail (`pg_rewind` or Raft log truncation).
+   - Catch up cleanly.
 
 <Callout type="important" title="Why Fencing Tokens Matter More Than Timeouts">
 If a primary pauses for 15 seconds due to JVM garbage collection or hypervisor preemption, its lease expires and a new primary takes over. When the old primary unfreezes, it still believes it is the leader and flushes buffered writes—unless storage checks a monotonically increasing <strong>fencing epoch token</strong>.
@@ -119,11 +165,14 @@ Note: Parallel availability A = 1 - (1 - p)^n assumes near-instant failover. Any
 Trace what happens step by step during an unplanned primary crash in a **Quorum-Fenced Automated Failover**:
 
 1. **Lease Failure:** Primary A fails to renew its 3-second lease with the 3-node `etcd` / Raft consensus cluster (`Z1`, `Z2`, `Z3`) because Zone A lost power.
-2. **Quorum Consensus & Epoch Increment:** At `t = 3.0s`, `etcd` witnesses observe the expired lease, elect Standby B (which holds the highest committed WAL LSN), and atomically commit `leader = B, epoch = 43` (bumping from `42`).
+2. **Quorum Consensus & Epoch Increment:** At `t = 3.0s`, `etcd` witnesses observe the expired lease and elect Standby B (which holds the highest committed WAL LSN). They atomically commit `leader = B, epoch = 43` (bumping from `42`).
 3. **Storage & Proxy Fencing:** The consensus controller pushes `minEpoch = 43` to storage nodes / L4 proxy routers. Even if Primary A wasn't dead (merely partitioned), any incoming write tagged `epoch = 42` is immediately rejected with `StaleEpochError`.
-4. **Standby Promotion & Cache Warmth:** Because Standby B ran in **hot standby** mode keeping its buffer pool hot on production read traffic (or WAL pre-warm), it activates write acceptance in under `1s` without a cold-disk cliff.
+4. **Standby Promotion & Cache Warmth:** Standby B ran in **hot standby** mode, keeping its buffer pool hot on production read traffic (or WAL pre-warm). It therefore activates write acceptance in under `1s` without a cold-disk cliff.
 5. **Connection Draining & Topology Update:** L4 proxies close idle sockets to A, route new connections to B, and push cluster topology updates to smart database drivers (`0` DNS TTL wait).
-6. **Safe Rejoin:** When Primary A boots back up 4 minutes later, its local startup script queries `etcd`, discovers `epoch = 43, leader = B`, truncates any uncommitted local WAL frames, and attaches as a read-only follower.
+6. **Safe Rejoin:** Primary A boots back up 4 minutes later. Its local startup script:
+   - Queries `etcd` and discovers `epoch = 43, leader = B`.
+   - Truncates any uncommitted local WAL frames.
+   - Attaches as a read-only follower.
 
 ## Architecture Diagram
 
@@ -158,6 +207,7 @@ sequenceDiagram
   Store-->>StbB: "COMMIT OK"
   StbB-->>Client: "200 OK (Zero split-brain)"
 ```
+
 </ArchitectureDiagram>
 
 ### Component Responsibilities, Scaling, and Failure Behavior
@@ -186,9 +236,14 @@ sequenceDiagram
 
 ## Real-World Engineering Context
 
-- **Verified production tools & systems:** PostgreSQL clusters frequently rely on **Patroni** backed by **etcd/Consul** (using TTL leases + `pg_rewind` + Linux watchdog fencing) to eliminate split-brain during automated promotion. Similarly, **Amazon Aurora** decouples compute from a 6-way quorum storage fleet spanning 3 AZs—allowing failover to promote a warm read replica in tens of seconds while storage enforces generation/epoch fencing across storage nodes.
-- **Verified multi-region DNS/Anycast behavior:** Large global edges (Cloudflare, AWS Global Accelerator) rely on **BGP Anycast** and health-checked IP routing to drain unhealthy data centers in seconds without waiting for stubborn ISP DNS resolvers that ignore short 30-second TTLs.
-- **Teaching simplification:** In our worked diagram, `Store` enforces the epoch check directly. For traditional single-node SQL engines whose local SSD does not natively understand Raft epochs, engineers use **Linux kernel hardware watchdogs**, **cloud-API instance termination (STONITH)**, or **connection-proxy fencing** (like PgBouncer/ProxySQL draining) to achieve equivalent split-brain prevention.
+- **Verified production tools & systems:**
+  - PostgreSQL clusters frequently rely on **Patroni** backed by **etcd/Consul** (using TTL leases + `pg_rewind` + Linux watchdog fencing) to eliminate split-brain during automated promotion.
+  - Similarly, **Amazon Aurora** decouples compute from a 6-way quorum storage fleet spanning 3 AZs. Failover promotes a warm read replica in tens of seconds while storage enforces generation/epoch fencing across storage nodes.
+- **Verified multi-region DNS/Anycast behavior:** Large global edges (Cloudflare, AWS Global Accelerator) rely on **BGP Anycast** and health-checked IP routing to drain unhealthy data centers in seconds. They do not wait for stubborn ISP DNS resolvers that ignore short 30-second TTLs.
+- **Teaching simplification:** In our worked diagram, `Store` enforces the epoch check directly. Traditional single-node SQL engines have a local SSD that does not natively understand Raft epochs. For these, engineers achieve equivalent split-brain prevention with:
+  - **Linux kernel hardware watchdogs**
+  - **cloud-API instance termination (STONITH)**
+  - **connection-proxy fencing** (like PgBouncer/ProxySQL draining)
 
 ## Code / Pseudocode Example
 
@@ -279,7 +334,9 @@ export class QuorumFailoverCoordinator {
 
 - **Inputs & outputs:** `QuorumFailoverCoordinator.promoteBestStandby` accepts the suspected failed leader ID and current standby health snapshots (`walLsn`), returning `{ newLeaderId, epoch }`. `FencedStorageEngine.write` validates `epoch >= minEpoch` on every mutation.
 - **Design rationale:** Sequencing matters critically: `storage.advanceFence(this.currentEpoch)` executes **before** returning the promotion grant so there is never an overlap window where both the old and new leaders possess valid write authority.
-- **Limitations:** In a real distributed environment, `QuorumFailoverCoordinator` cannot live as a single in-memory class—that itself would be a SPOF! Production systems implement coordinator state transitions inside a multi-node Raft/Paxos quorum (`etcd`, ZooKeeper, or Consul) and enforce epochs across replicated storage peers. Also, choosing the highest `walLsn` under *asynchronous* replication still allows committed-on-old-primary writes that never reached *any* standby to be lost (`RPO > 0`).
+- **Limitations:**
+  - **SPOF:** in a real distributed environment, `QuorumFailoverCoordinator` cannot live as a single in-memory class. That itself would be a SPOF! Production systems implement coordinator state transitions inside a multi-node Raft/Paxos quorum (`etcd`, ZooKeeper, or Consul) and enforce epochs across replicated storage peers.
+  - **Data loss:** choosing the highest `walLsn` under *asynchronous* replication can still lose committed-on-old-primary writes that never reached *any* standby (`RPO > 0`).
 
 ## Common Mistakes and Misconceptions
 
@@ -289,13 +346,19 @@ Setting a <code>5s</code> DNS TTL does not guarantee <code>5s</code> failover. J
 
 - **Auto-failover triggering on transient network blips (flapping):** Setting heartbeat timeouts to `500 ms` across noisy cloud networks causes constant unnecessary promotions—turning minor congestion into full connection drops and cache resets. Pair multi-probe quorum checks with backoff cooldowns between failovers.
 - **Forgetting cold-buffer-pool shock on passive standbys:** A newly promoted standby that never served reads starts with an empty RAM buffer pool (`0%` cache hit rate). Sudden production traffic hitting disk directly can drive `100%` IOPS saturation right after failover! Warm standbys by routing non-critical read traffic or periodic cache pre-warming (`pg_prewarm`).
-- **Never testing failover in production ("Schrödinger's HA"):** Unexercised failover automation silently rots—wrong IAM permissions, expired TLS certs on the standby, or lagging replication slots are discovered only during an actual 3 AM crisis. Run periodic GameDay failover drills.
+- **Never testing failover in production ("Schrödinger's HA"):** Unexercised failover automation silently rots. Wrong IAM permissions, expired TLS certs on the standby, or lagging replication slots are discovered only during an actual 3 AM crisis. Run periodic GameDay failover drills.
 
 ## Failure Scenarios
 
 1. **Split-Brain Dual Primary Write Divergence:** A partition disconnects `Primary A` from the control plane while `API Pod 4` retains an open TCP connection to `A`. Without epoch fencing, `A` and newly promoted `B` both accept conflicting increments on account `#9021`, forcing painful manual data reconciliation. **Mitigation:** Lease-based autonomous step-down + mandatory storage/proxy fencing epochs.
-2. **Failover Storm / Cascading Overload After Promotion:** Standby `B` runs on a smaller instance size (`db.r6g.large` vs. `db.r6g.4xlarge`) to "save money," or starts with a cold cache. Upon failover, `100%` traffic crushes `B` within 10 seconds, triggering a second failover back and forth! **Mitigation:** Always size hot standbys identically to the primary (`N+1` equal capacity) and verify buffer warmup.
-3. **DNS/Connection Pool Pinning:** After `Primary A` restarts as a read-only replica, stale client connection pools still pointing at `A`'s IP keep sending writes and failing with `ERROR: cannot execute INSERT in a read-only transaction`. **Mitigation:** Smart drivers check `is_primary` on connect and drop pooled connections immediately when role flips; proxies refuse writes on read-only backends.
+2. **Failover Storm / Cascading Overload After Promotion:**
+   - **Cause:** Standby `B` runs on a smaller instance size (`db.r6g.large` vs. `db.r6g.4xlarge`) to "save money," or starts with a cold cache.
+   - **Effect:** upon failover, `100%` traffic crushes `B` within 10 seconds, triggering a second failover back and forth!
+   - **Mitigation:** Always size hot standbys identically to the primary (`N+1` equal capacity) and verify buffer warmup.
+3. **DNS/Connection Pool Pinning:**
+   - **Cause:** after `Primary A` restarts as a read-only replica, stale client connection pools still point at `A`'s IP.
+   - **Effect:** they keep sending writes and failing with `ERROR: cannot execute INSERT in a read-only transaction`.
+   - **Mitigation:** Smart drivers check `is_primary` on connect and drop pooled connections immediately when role flips. Proxies refuse writes on read-only backends.
 
 ## Knowledge Checks
 
@@ -314,7 +377,8 @@ Setting a <code>5s</code> DNS TTL does not guarantee <code>5s</code> failover. J
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: C — Enforcing monotonically increasing fencing epoch tokens at the storage/proxy layer.</strong></p>
-    <p>Existing TCP connections inside <code>API Pod 2</code> bypass DNS lookups completely, so DNS TTLs cannot stop in-flight writes on open sockets. By bumping the monotonic epoch (e.g., <code>42 -&gt; 43</code>) and instructing the storage/proxy layer to reject any request carrying <code>epoch &lt; 43</code>, Primary A's zombie writes fail harmlessly even if Primary A stays alive and reachable by some clients.</p>
+    <p><strong>Why DNS is not enough:</strong> existing TCP connections inside <code>API Pod 2</code> bypass DNS lookups completely. DNS TTLs cannot stop in-flight writes on open sockets.</p>
+    <p><strong>What fencing does:</strong> bump the monotonic epoch (e.g., <code>42 -&gt; 43</code>) and instruct the storage/proxy layer to reject any request carrying <code>epoch &lt; 43</code>. Primary A's zombie writes then fail harmlessly, even if Primary A stays alive and reachable by some clients.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -352,7 +416,12 @@ Setting a <code>5s</code> DNS TTL does not guarantee <code>5s</code> failover. J
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>In <strong>Active-Passive</strong>, a single active primary serializes all inventory decrements in one place, preventing two customers from buying the last unit simultaneously (<code>stock &gt;= 0</code> invariant stays strongly consistent).</p>
-    <p>In <strong>Active-Active multi-primary</strong> across regions (for example, US and EU both accepting concurrent writes locally before syncing asynchronously), two customers in different regions can each decrement <code>stock = 1</code> down to <code>0</code> independently. When asynchronous replication merges the writes later, the system has oversold inventory (a write-write conflict requiring manual compensation or backorders)—unless writes are synchronously coordinated across WAN (adding <code>50–150 ms</code> latency) or inventory shards are strictly home-pinned per SKU.</p>
+    <p>Consider <strong>Active-Active multi-primary</strong> across regions (for example, US and EU both accepting concurrent writes locally before syncing asynchronously). Two customers in different regions can each decrement <code>stock = 1</code> down to <code>0</code> independently.</p>
+    <p>When asynchronous replication merges the writes later, the system has oversold inventory. This is a write-write conflict requiring manual compensation or backorders. Avoiding it requires one of:</p>
+    <ul>
+      <li>Writes synchronously coordinated across WAN (adding <code>50–150 ms</code> latency).</li>
+      <li>Inventory shards strictly home-pinned per SKU.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 

@@ -69,6 +69,37 @@ In classic `M/M/1` queueing theory, if a server can process `mu` requests/sec an
 
 At `50%` utilization (`rho = 0.5`), latency is `2x` base service time. At `80%` utilization, latency jumps to `5x`. At `95%` utilization, latency explodes to **`20x`**—and any tiny burst pushes `rho >= 1`, causing unbounded queue growth!
 
+```pixel
+title: Why a busy server suddenly gets slow
+in = user 0,0.5 Requests
+q = queue 1.3,0.5 Waiting line {0/8}
+s = server 2.6,0.5 Server
+w = bar 3.8,0.8 Wait time {1/10}
+in -- q
+q -- s
+# Half busy | At 50% use, most requests walk straight in. The line stays almost empty.
+in > q
+q > s: served !ok
+@s ok "50% busy"
+@w ok "short" 1
+@q 1
+# Getting busy | At 80%, a small burst makes a small line. Waiting is still tolerable.
+in > q
+@s accent "80% busy"
+@w accent "growing" 3
+@q 3
+# Nearly full | At 95%, there is no spare time to catch up after a burst. Each new request waits behind all the others.
+in > q: burst !warn
+@s warn "95% busy"
+@w bad "explodes" 9
+@q warn 8
+# Same work, long wait | The server is not slower at doing the work. The time is lost in the line. Leave headroom so the line can drain.
+@s ok "70% busy"
+@q none 2
+@w ok "short again" 2
+q > s: steady !ok
+```
+
 ### 4. Tail-Latency Amplification in Fan-Out
 
 When a user request waits for **all** `N` parallel sub-requests (e.g., searching `N` partitioned shards) where each shard independently exceeds target latency with probability `p`:
@@ -110,7 +141,7 @@ An API tier serves **3,000 requests/second** (`lambda = 3,000`). Normally each r
    N = 100 shards: P(slow) = 1 - 0.99^100 ≈ 63.4% (More than half of all searches are slow!)
 </Calculation>
 
-Notice why systems operate at `50%–70%` target CPU/pool utilization during peak hours rather than `95%`: the extra 30% headroom is not "waste"—it keeps latency off the vertical wall of the queueing hockey stick.
+Notice why systems operate at `50%–70%` target CPU/pool utilization during peak hours rather than `95%`. The extra 30% headroom is not "waste." It keeps latency off the vertical wall of the queueing hockey stick.
 
 ## Step-by-Step Walkthrough
 
@@ -118,8 +149,12 @@ When tuning an existing system or designing a new service pipeline, resolve late
 
 1. **Step 1 — Measure Baseline Service Time vs. Queue Wait Time:** Separate actual work time (`5 ms` SQL execution) from waiting time (`180 ms` stuck in thread/connection pool queue). Queue wait dominates under overload.
 2. **Step 2 — Check Little's Law Concurrency Caps:** Calculate `L = peak_QPS * p95_latency`. Ensure downstream connection pools, worker threads, and semaphore bounds exceed `L`—or apply explicit admission control / load shedding before queues overflow.
-3. **Step 3 — Introduce Bounded Dual-Trigger Batching for High Write Throughput:** Where individual writes saturate network RTT or disk `fsync` (telemetry, logs, analytics), buffer into micro-batches triggered by **whichever arrives first**: `maxBatchSize` (e.g., 200 items) OR `maxWaitMs` (e.g., 20 ms).
-4. **Step 4 — Bound Fan-Out Tail Latency:** When aggregating across many shards, issue **hedged requests** (if shard hasn't replied by `p95`, send duplicate read to replica) or accept **partial degraded results** on non-critical scatter-gather queries.
+3. **Step 3 — Introduce Bounded Dual-Trigger Batching for High Write Throughput:** Use this where individual writes saturate network RTT or disk `fsync` (telemetry, logs, analytics). Buffer into micro-batches triggered by **whichever arrives first**:
+   - `maxBatchSize` (e.g., 200 items)
+   - OR `maxWaitMs` (e.g., 20 ms)
+4. **Step 4 — Bound Fan-Out Tail Latency:** When aggregating across many shards, choose one:
+   - Issue **hedged requests** (if shard hasn't replied by `p95`, send duplicate read to replica).
+   - Accept **partial degraded results** on non-critical scatter-gather queries.
 5. **Step 5 — Enforce Strict Headroom Thresholds:** Configure autoscaling to trigger around `60%–65%` utilization, never `90%`, so scale-out finishes before the queueing hockey stick hits.
 
 ## Architecture Diagram
@@ -150,8 +185,10 @@ flowchart LR
 ### Component Responsibilities, Flow, and Failure Behavior
 
 - **Bounded Ring Buffer & Dual-Trigger Batch Writer:** Absorbs high-rate individual events (`20,000/s`) and converts them into `100` compact batch writes/sec (`200 items/batch`). During quiet overnight traffic, the `25 ms` flush timer guarantees events never stall waiting to fill a batch.
-- **Query Aggregator with Hedged Reads:** Sends primary reads to all required shards concurrently. If any single shard misses its expected latency window (say `15 ms`), the aggregator dispatches a hedged read to that shard's replica and takes whichever finishes first, cutting `p99` dramatically without doubling steady-state load.
-- **Scaling & Failure Behavior:** If `Storage` slows down, `BoundedQ` fills up quickly and `IngestAPI` rejects excess load with `429 Too Many Requests` / `503` backpressure instead of letting unbounded memory grow until OOM crash. During hedged reads, capping hedged traffic at e.g. 5% token budget prevents duplicate requests from overloading an already struggling shard cluster.
+- **Query Aggregator with Hedged Reads:** Sends primary reads to all required shards concurrently. If any single shard misses its expected latency window (say `15 ms`), the aggregator dispatches a hedged read to that shard's replica. It takes whichever finishes first. This cuts `p99` dramatically without doubling steady-state load.
+- **Scaling & Failure Behavior:**
+  - **Slow `Storage`:** `BoundedQ` fills up quickly, and `IngestAPI` rejects excess load with `429 Too Many Requests` / `503` backpressure. Unbounded memory never grows until OOM crash.
+  - **Hedged reads:** capping hedged traffic at e.g. 5% token budget prevents duplicate requests from overloading an already struggling shard cluster.
 
 ## Engineering Trade-Offs
 
@@ -172,7 +209,9 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry research:** Google's classic engineering paper *"The Tail at Scale"* (Dean & Barroso, 2013) proved mathematically and empirically why fan-out architectures across thousands of servers cannot rely on single-node `p99` behavior—demonstrating techniques like **hedged requests**, **tied requests**, and **canary mitigation** in Bigtable and Search.
+- **Verified industry research:** Google's classic engineering paper *"The Tail at Scale"* (Dean & Barroso, 2013) covers fan-out architectures across thousands of servers.
+  - **Finding:** it proved mathematically and empirically why they cannot rely on single-node `p99` behavior.
+  - **Techniques:** it demonstrated **hedged requests**, **tied requests**, and **canary mitigation** in Bigtable and Search.
 - **Verified production pattern:** **Apache Kafka** producers implement dual-trigger micro-batching natively using `batch.size` (byte threshold) paired with `linger.ms` (max wait timer). Setting `linger.ms = 5` and `batch.size = 64 KB` routinely lifts throughput from tens of thousands to millions of messages per second at a tiny `5 ms` latency cost.
 
 ## Code / Pseudocode Example
@@ -250,7 +289,9 @@ export class MicroBatcher<T> {
 
 - **Inputs & outputs:** `enqueue(payload)` accepts a single event and returns a `Promise` that resolves only after its batch completes `flushBatch(items)`. It immediately rejects if `maxQueueCapacity` is reached, providing bounded backpressure.
 - **Design rationale:** Dual triggers (`maxBatchSize` for high load + `maxWaitMs` for low load) decouple downstream round-trip overhead from individual event arrivals without leaving low-volume callers stranded.
-- **Limitations:** While waiting inside `this.buffer`, acknowledged durability has *not* happened yet—if the process crashes before `flushBatch` completes, callers receive a connection drop and must retry (or an upstream durable queue must hold the unacked offset). Also, high `activeFlushes` concurrency without an upper limit could still overwhelm a slow downstream DB unless bounded by a semaphore.
+- **Limitations:**
+  - **Durability:** while waiting inside `this.buffer`, acknowledged durability has *not* happened yet. If the process crashes before `flushBatch` completes, callers receive a connection drop and must retry (or an upstream durable queue must hold the unacked offset).
+  - **Concurrency:** high `activeFlushes` concurrency without an upper limit could still overwhelm a slow downstream DB unless bounded by a semaphore.
 
 ## Common Mistakes and Misconceptions
 
@@ -258,7 +299,7 @@ export class MicroBatcher<T> {
 Running servers at 90%–95% utilization looks efficient on cloud billing charts until the first minor traffic bump sends queueing wait time up the hockey-stick curve, turning 15 ms responses into 2-second timeouts.
 </Warning>
 
-- **Tracking only average (`mean`) latency:** Five `5 ms` cache hits and one `5,000 ms` cold disk read average `837 ms`, telling you neither what normal users feel nor how bad the tail is. Always monitor `p50`, `p95`, and `p99`.
+- **Tracking only average (`mean`) latency:** Five `5 ms` cache hits and one `5,000 ms` cold disk read average `837 ms`. That number tells you neither what normal users feel nor how bad the tail is. Always monitor `p50`, `p95`, and `p99`.
 - **Adding bigger queues to "fix" overload:** An unbounded queue does not raise downstream throughput (`mu`); it merely turns fast failures into agonizing multi-second timeouts and out-of-memory crashes.
 - **Using hedged reads blindly across write endpoints:** Hedging is safe only for **idempotent read operations**—hedging non-idempotent writes causes duplicate mutations!
 

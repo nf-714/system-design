@@ -13,9 +13,16 @@ origin: "newly-authored"
 
 ## 1. Problem Statement & Core Goal
 
-**Pastebin** (and similar developer scratchpads such as GitHub Gist or PrivateBin) enables users to upload arbitrary text, source code, stack traces, or configuration snippets and immediately receive a short, shareable URL (`https://paste.io/x9Kp2mQ`) to view or download that snippet later.
+**Pastebin** (and similar developer scratchpads such as GitHub Gist or PrivateBin) enables users to upload arbitrary text, source code, stack traces, or configuration snippets. They immediately receive a short, shareable URL (`https://paste.io/x9Kp2mQ`) to view or download that snippet later.
 
-At first glance Pastebin resembles a URL shortener, because both map a compact key to stored content. In practice, their operational physics diverge sharply: instead of storing a fixed `200-byte` redirect string, Pastebin stores **variable payloads ranging from 100 bytes up to 10 MB**. Dropping multi-megabyte blobs into relational database rows destroys buffer-pool hit rates, bloats backups, slows replication, and triggers write stalls. Solving Pastebin cleanly requires **decoupling compact metadata from compressed object storage**, enforcing **strict size-bounded caching**, supporting **ephemeral TTL and atomic burn-after-read lifetimes**, and shielding origin bandwidth when a paste goes viral.
+At first glance Pastebin resembles a URL shortener, because both map a compact key to stored content. In practice, their operational physics diverge sharply. Instead of storing a fixed `200-byte` redirect string, Pastebin stores **variable payloads ranging from 100 bytes up to 10 MB**. Dropping multi-megabyte blobs into relational database rows destroys buffer-pool hit rates, bloats backups, slows replication, and triggers write stalls.
+
+Solving Pastebin cleanly requires:
+
+- **decoupling compact metadata from compressed object storage**
+- Enforcing **strict size-bounded caching**
+- Supporting **ephemeral TTL and atomic burn-after-read lifetimes**
+- Shielding origin bandwidth when a paste goes viral
 
 ## 2. Clarifying Assumptions
 
@@ -23,7 +30,11 @@ At first glance Pastebin resembles a URL shortener, because both map a compact k
 - **Read-to-write ratio:** `5:1` (`5,000,000` reads per day on average, with viral bursts capable of sending `5,000+ QPS` to a single public paste).
 - **Payload sizes:** Average uncompressed paste is `10 KB`; hard maximum upload size is `10 MB` per paste.
 - **Compression:** Text, JSON, and source code compress well (`~3:1` average ratio with `zstd`), shrinking a `10 KB` paste to roughly `~3.5 KB` at rest.
-- **Lifetimes & modes:** Users choose an expiration (`10 minutes`, `1 hour`, `1 day`, `30 days`, `never` capped at `5 years` default retention), visibility (`PUBLIC`, `UNLISTED`), optional syntax highlighting tag, and an optional **`burnAfterRead`** flag (deleted permanently after the first successful view).
+- **Lifetimes & modes:** Users choose:
+  - An expiration (`10 minutes`, `1 hour`, `1 day`, `30 days`, `never` capped at `5 years` default retention).
+  - Visibility (`PUBLIC`, `UNLISTED`).
+  - An optional syntax highlighting tag.
+  - An optional **`burnAfterRead`** flag (deleted permanently after the first successful view).
 - **Immutability:** Standard anonymous/unlisted pastes are **immutable** once written (edits create a fork/new key unless owned by an authenticated user). Immutability unlocks aggressive CDN and cache safety.
 
 ## 3. Functional Requirements
@@ -84,7 +95,7 @@ At first glance Pastebin resembles a URL shortener, because both map a compact k
 
 Look closely at what separates Pastebin's capacity curve from a URL shortener's:
 - **Metadata is tiny (`~821 GB` over 5 years)** and fits comfortably on a replicated relational database without premature multi-shard complexity for years.
-- **Blob bandwidth and size variance dominate:** A single `100 KB` paste shared on Hacker News can drive `4 Gbps` of egress, while storing `18 TB` of raw text inside PostgreSQL would wreck database cache efficiency.
+- **Blob bandwidth and size variance dominate:** A single `100 KB` paste shared on Hacker News can drive `4 Gbps` of egress. Storing `18 TB` of raw text inside PostgreSQL would wreck database cache efficiency.
 
 ## 6. Core Entities
 
@@ -134,7 +145,7 @@ CREATE INDEX idx_pastes_owner_created
 
 - **Partial indexes keep hot B-trees tiny:** Indexing only `WHERE status = 1` prevents deleted, consumed, or non-expiring pastes from bloating the expiration and public-feed indexes.
 - **`object_key` indirection + `content_sha256`:** Decouples key naming from storage path layout (enabling date-partitioned S3 keys or content-addressed deduplication later) and validates payload integrity end to end.
-- **Atomic `burn_after_read` flag + `status`:** Allows a single transactional `UPDATE pastes SET status = 2 WHERE paste_key = $1 AND status = 1 AND burn_after_read = TRUE RETURNING ...` to prevent concurrent double-reads.
+- **Atomic `burn_after_read` flag + `status`:** Prevents concurrent double-reads by allowing a single transactional `UPDATE pastes SET status = 2 WHERE paste_key = $1 AND status = 1 AND burn_after_read = TRUE RETURNING ...`.
 
 ## 8. API Design
 
@@ -206,14 +217,20 @@ flowchart LR
 ## 10. End-to-End Request Flow
 
 1. **Create:** Client posts `2 MB` log dump -> API generates random 7-char key -> PostgreSQL writes `2 MB` across WAL + heap/TOAST pages -> API responds `201`.
-2. **Read:** Client requests `GET /k8Pm3Qz` -> API runs `SELECT` -> PostgreSQL pulls toasted chunks off disk into shared buffers, deserializes `2 MB` over DB wire protocol into API memory -> API serializes JSON to client.
+2. **Read:**
+   - Client requests `GET /k8Pm3Qz`, and the API runs `SELECT`.
+   - PostgreSQL pulls toasted chunks off disk into shared buffers and deserializes `2 MB` over DB wire protocol into API memory.
+   - The API serializes JSON to client.
 
 ## 11. Bottlenecks in the Initial Design
 
 Diagnosing Stage 1 against realistic workloads reveals immediate physical breakdowns:
 
-1. **Database Buffer-Pool Poisoning & WAL Bloat:** Relational DBs rely on keeping hot indexes and small rows in RAM (`shared_buffers`). Writing `10 KB–10 MB` text blobs pushes `18+ TB` of raw text through the database, evicting hot B-tree index pages, multiplying WAL replication bandwidth (`3×`), and turning `VACUUM` / `pg_basebackup` into multi-hour operations.
-2. **Egress & Memory Exhaustion Under Viral Spikes:** A single viral `100 KB` paste getting `5,000 QPS` demands `4 Gbps` egress—saturating the single API server's NIC and crashing Node/JVM heaps if multiple `10 MB` payloads buffer in RAM simultaneously.
+1. **Database Buffer-Pool Poisoning & WAL Bloat:** Relational DBs rely on keeping hot indexes and small rows in RAM (`shared_buffers`). Writing `10 KB–10 MB` text blobs pushes `18+ TB` of raw text through the database. This:
+   - Evicts hot B-tree index pages.
+   - Multiplies WAL replication bandwidth (`3×`).
+   - Turns `VACUUM` / `pg_basebackup` into multi-hour operations.
+2. **Egress & Memory Exhaustion Under Viral Spikes:** A single viral `100 KB` paste getting `5,000 QPS` demands `4 Gbps` egress. This saturates the single API server's NIC, and crashes Node/JVM heaps if multiple `10 MB` payloads buffer in RAM simultaneously.
 3. **Expiration Delete Storms:** Running `DELETE FROM pastes WHERE expires_at < NOW()` against millions of large TOASTed rows triggers heavy I/O locks and table bloat.
 4. **No Burn-After-Read Concurrency Safety or CDN Separation:** Putting `Cache-Control` blindly or caching inside a naive proxy can expose one-time pastes to second readers.
 
@@ -221,7 +238,12 @@ Diagnosing Stage 1 against realistic workloads reveals immediate physical breakd
 
 ### Stage 2: Stateless API Fleet + Hybrid Metadata/Object Storage + Size-Bounded Redis Cache
 
-First, split **Metadata** (`PostgreSQL`, `300 B/row`) from **Blob Content** (`S3-compatible Object Storage`, `zstd`-compressed), place stateless API instances behind a Load Balancer, and introduce a **Size-Bounded Redis Cache** (`<= 512 KB` pastes only) plus KGS key generation.
+Stage 2 makes four changes:
+
+- Split **Metadata** (`PostgreSQL`, `300 B/row`) from **Blob Content** (`S3-compatible Object Storage`, `zstd`-compressed).
+- Place stateless API instances behind a Load Balancer.
+- Introduce a **Size-Bounded Redis Cache** (`<= 512 KB` pastes only).
+- Add KGS key generation.
 
 <ArchitectureDiagram
   title="Stage 2: Hybrid Metadata + Object Storage with Size-Bounded Cache"
@@ -237,15 +259,48 @@ flowchart LR
 ```
 </ArchitectureDiagram>
 
-**What Stage 2 solves and what remains:** PostgreSQL shrinks by `30×` (`~821 GB` instead of `18+ TB`), hot small pastes resolve in `~2 ms`, and `burnAfterRead` writes bypass Redis safely. However, three issues remain: (1) viral `100 KB–5 MB` public pastes still pull `Gbps` of traffic through our API tier; (2) large `10 MB` uploads tie up API worker memory/connections; and (3) expired objects accumulate indefinitely in S3 and Postgres without automated lifecycle cleanup and secret/abuse scanning.
+**What Stage 2 solves and what remains:** PostgreSQL shrinks by `30×` (`~821 GB` instead of `18+ TB`), hot small pastes resolve in `~2 ms`, and `burnAfterRead` writes bypass Redis safely. However, three issues remain:
+
+1. Viral `100 KB–5 MB` public pastes still pull `Gbps` of traffic through our API tier.
+2. Large `10 MB` uploads tie up API worker memory/connections.
+3. Expired objects accumulate indefinitely in S3 and Postgres without automated lifecycle cleanup and secret/abuse scanning.
+
+```pixel
+title: Small facts here, big text there
+u = client 0,0.9 User
+a = server 1.4,0.9 API
+m = db 3,0 Metadata DB
+o = cloud 3,1.8 Object storage
+u -- a
+a -- m
+a -- o
+# A paste has two parts | A few small facts, such as owner and expiry, and the text itself, which can be huge.
+u > a: new paste
+@a accent "splits it"
+# Store the text first | The large text goes to cheap object storage.
+a > o: text !ok
+@o ok "big and cheap"
+# Then the facts | The database keeps a small row that points to the text. It stays small and quick.
+a > m: owner, expiry, pointer !ok
+@m ok "small and fast"
+# Why this order? | If the second step fails, you have an unused file, which is easy to clean up. The other order leaves a row pointing at nothing.
+@o warn "orphan is harmless"
+# Reading | Look up the row, check that it has not expired, then fetch the text.
+a > m: abc123?
+a > o: get text
+a > u: paste !ok
+@o ok ""
+```
 
 ### Stage 3: CDN Edge Caching + Streaming/Pre-Signed Large Blobs + Async Expiration & Secret Scanning
 
 To solve viral egress and operational hygiene:
 
-1. **CDN Edge Offload:** Public/unlisted immutable pastes (with `burnAfterRead = false`) return edge-cacheable headers (`Cache-Control: public, max-age=300` or immutable hashed asset URLs for raw downloads), letting CDN PoPs absorb `95%+` of viral read bandwidth (`4 Gbps -> ~200 Mbps` origin).
-2. **Pre-Signed Direct Upload/Download for Large Pastes (`> 512 KB`):** For multi-megabyte uploads/downloads, API workers can issue short-lived pre-signed Object Storage URLs or stream chunks directly without buffering `10 MB` strings inside JSON heaps.
-3. **Async Kafka Pipeline & Expiration Lifecycle:** Emit `paste.created` to Kafka for asynchronous secret/credential scanning (detecting leaked AWS keys/tokens) and malware checks; configure **S3 Lifecycle TTL rules** (e.g., prefix/tag-based expiration buckets `ttl-1d/`, `ttl-30d/`) alongside a batched PostgreSQL sweeper.
+1. **CDN Edge Offload:** Public/unlisted immutable pastes (with `burnAfterRead = false`) return edge-cacheable headers: `Cache-Control: public, max-age=300` or immutable hashed asset URLs for raw downloads. CDN PoPs then absorb `95%+` of viral read bandwidth (`4 Gbps -> ~200 Mbps` origin).
+2. **Pre-Signed Direct Upload/Download for Large Pastes (`> 512 KB`):** For multi-megabyte uploads/downloads, API workers have two options. They can issue short-lived pre-signed Object Storage URLs, or stream chunks directly without buffering `10 MB` strings inside JSON heaps.
+3. **Async Kafka Pipeline & Expiration Lifecycle:**
+   - Emit `paste.created` to Kafka for asynchronous secret/credential scanning (detecting leaked AWS keys/tokens) and malware checks.
+   - Configure **S3 Lifecycle TTL rules** (e.g., prefix/tag-based expiration buckets `ttl-1d/`, `ttl-30d/`) alongside a batched PostgreSQL sweeper.
 
 <ArchitectureDiagram
   title="Stage 3: CDN Edge Offload, Pre-Signed Large Payloads, and Async Lifecycle Workers"
@@ -264,6 +319,7 @@ flowchart LR
   Sweeper["Batch Expiration Sweeper"] -->|"Soft-Delete Expired Rows"| PG
   Scanner -->|"Quarantine Malicious Paste"| PG
 ```
+
 </ArchitectureDiagram>
 
 ## 13. Caching Strategy
@@ -353,15 +409,21 @@ export class PasteService {
 ```
 
 **Design Rationale & Limitations:**
-- **Why compress before caching & storing?** Storing compressed bytes cuts both S3 storage (`3×`) and Redis RAM (`3×`) simultaneously; if the HTTP client sends `Accept-Encoding: gzip`, the API can stream the cached compressed buffer directly with zero decompression CPU!
+- **Why compress before caching & storing?** Storing compressed bytes cuts both S3 storage (`3×`) and Redis RAM (`3×`) simultaneously. If the HTTP client sends `Accept-Encoding: gzip`, the API can stream the cached compressed buffer directly with zero decompression CPU!
 - **Atomic Burn-After-Read guarantee:** `consumeBurnAfterReadAtomically` executes `UPDATE pastes SET status = 2 WHERE paste_key = $1 AND status = 1 AND (expires_at IS NULL OR expires_at > $2) RETURNING *`. PostgreSQL's row lock ensures **exactly one** concurrent caller receives the row; the second caller gets `0` rows and receives `410 Gone`.
-- **Limitation:** Checking metadata before Redis cache when `burnAfterRead` pastes exist adds 1 DB read unless you skip cache lookup only when needed—in practice, encoding a 1-bit hint into the key prefix (or caching metadata `paste:meta:{key}` with `burnAfterRead: false` in Redis) lets normal reads skip the DB completely!
+- **Limitation:** When `burnAfterRead` pastes exist, checking metadata before Redis cache adds 1 DB read unless you skip cache lookup only when needed. In practice, there are two ways to let normal reads skip the DB completely:
+  - Encode a 1-bit hint into the key prefix.
+  - Cache metadata `paste:meta:{key}` with `burnAfterRead: false` in Redis.
 
 ## 14. Asynchronous Processing & Queues
 
 1. **Secret & Malware Scanning:** Publish `{pasteKey, objectKey, visibility}` to Kafka on creation. Scanner workers pull the blob, run regex + entropy checks for leaked AWS/Stripe/GitHub tokens or malicious scripts, and automatically alert/quarantine public leaks.
-2. **Asynchronous Blob Garbage Collection:** Deleting an object in S3 takes `20–100 ms`; instead of blocking `DELETE` or burn-after-read responses on S3 deletion, mark metadata `status = DELETED`/`CONSUMED` immediately and enqueue `{objectKey}` on a cleanup topic (or rely on S3 lifecycle prefix expiration).
-3. **Batch Expiration Sweeper:** Every 5 minutes, a cron/worker queries `idx_pastes_expires_active` (`LIMIT 5000`), transitions expired rows to `status = 3`, enqueues S3 deletes, and runs during off-peak hours to delete long-expired metadata rows safely.
+2. **Asynchronous Blob Garbage Collection:** Deleting an object in S3 takes `20–100 ms`. Do not block `DELETE` or burn-after-read responses on it. Instead, mark metadata `status = DELETED`/`CONSUMED` immediately and enqueue `{objectKey}` on a cleanup topic (or rely on S3 lifecycle prefix expiration).
+3. **Batch Expiration Sweeper:** Every 5 minutes, a cron/worker:
+   - Queries `idx_pastes_expires_active` (`LIMIT 5000`).
+   - Transitions expired rows to `status = 3` and enqueues S3 deletes.
+
+   It also runs during off-peak hours to delete long-expired metadata rows safely.
 
 ## 15. Partitioning, Replication, and Storage Decisions
 
@@ -371,7 +433,10 @@ export class PasteService {
 
 ## 16. Consistency Model
 
-- **Strong Consistency on Creation, Burn-After-Read, and Explicit Deletion:** Single-shard primary PostgreSQL transactions guarantee immediate read-after-write consistency for creators (`POST /v1/pastes` -> immediate `GET` works every time), strict single-read guarantees on `burnAfterRead`, and immediate metadata enforcement on `DELETE`.
+- **Strong Consistency on Creation, Burn-After-Read, and Explicit Deletion:** Single-shard primary PostgreSQL transactions guarantee:
+  - Immediate read-after-write consistency for creators (`POST /v1/pastes` -> immediate `GET` works every time).
+  - Strict single-read guarantees on `burnAfterRead`.
+  - Immediate metadata enforcement on `DELETE`.
 - **Eventual Consistency on CDN/Public Feeds:** CDN edge caches (`max-age=300`) and the "recent public pastes" feed (`60s` cached snapshot) tolerate brief staleness. Purging CDN surrogate keys closes explicit deletion lag to a few seconds globally.
 
 ## 17. Failure Handling and Recovery
@@ -385,7 +450,7 @@ export class PasteService {
 
 1. **XSS & MIME-Sniffing Prevention:** Never render raw user pastes as `text/html` on the primary domain! Serve `/raw/{pasteKey}` strictly with `Content-Type: text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`, and `Content-Disposition: inline`, or serve untrusted rendered views from an isolated sandbox domain (`usercontent.paste-sandbox.net`).
 2. **Preventing Cache-Poisoning of Burn-After-Read:** Force `Cache-Control: no-store, private` and strip `ETag` on burn-after-read responses; skip CDN and Redis content caching completely.
-3. **Upload Bomb & Zip-Bomb Defense:** Stream uploads with strict hard byte counters (`10 MB` limit) at the reverse proxy/gateway before touching API heaps, and verify decompressed byte counts with a bounding cap on decompression streams.
+3. **Upload Bomb & Zip-Bomb Defense:** Stream uploads with strict hard byte counters (`10 MB` limit) at the reverse proxy/gateway before touching API heaps. Verify decompressed byte counts with a bounding cap on decompression streams.
 4. **Enumeration Resistance:** Generate 7–8 character Base62 KGS keys (never sequential integers) for `UNLISTED` pastes so unauthenticated users cannot iterate URLs to scrape private snippets.
 
 ## 19. Observability
@@ -451,9 +516,13 @@ flowchart LR
 ## 23. Interview Follow-Up Questions
 
 1. **What if a user uploads a `10 MB` paste containing an identical 10 MB file pasted 100,000 times?**
-   Because we store `content_sha256` on every upload, you can implement **content-addressed deduplication**: check whether an active `object_key` for that SHA-256 already exists (using a reference-counted `blob_objects` table). However, wait—reference-counted deduplication complicates TTL deletion and burn-after-read deletion (you can only delete the S3 blob when `ref_count == 0`). For `6.4 TB` over 5 years (`~$150/month` on S3!), simple immutable per-paste blobs are usually far cleaner operationally unless abuse deduplication becomes massive.
+   Because we store `content_sha256` on every upload, you can implement **content-addressed deduplication**. Check whether an active `object_key` for that SHA-256 already exists (using a reference-counted `blob_objects` table).
+
+   However, reference-counted deduplication complicates TTL deletion and burn-after-read deletion: you can only delete the S3 blob when `ref_count == 0`. For `6.4 TB` over 5 years (`~$150/month` on S3!), simple immutable per-paste blobs are usually far cleaner operationally unless abuse deduplication becomes massive.
 2. **How would you support editable, versioned private pastes (like GitHub Gists)?**
-   Treat each edit as a new immutable blob revision (`paste_revisions` table with `(paste_key, version_num, object_key, created_at)`), update `pastes.current_version`, invalidate `paste:blob:{pasteKey}` in Redis on commit, and serve immutable per-version keys (`/{pasteKey}/v/{version}`) with long CDN TTLs.
+   - Treat each edit as a new immutable blob revision (`paste_revisions` table with `(paste_key, version_num, object_key, created_at)`).
+   - Update `pastes.current_version`, and invalidate `paste:blob:{pasteKey}` in Redis on commit.
+   - Serve immutable per-version keys (`/{pasteKey}/v/{version}`) with long CDN TTLs.
 
 ## 24. Exercises and Worked Solutions
 
@@ -472,7 +541,8 @@ flowchart LR
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — Large values evict thousands of hot keys and stall the single-threaded event loop.</strong></p>
-    <p>In a 16 GB Redis node, storing just 1,000 pastes of 10 MB each consumes 10 GB of RAM—evicting <strong>2,000,000 hot 5 KB pastes</strong> and tanking the cache hit ratio across the entire fleet. Worse, Redis processes commands on a single main thread: serializing and flushing a 10 MB payload over a slow client buffer causes head-of-line latency spikes for unrelated <code>GET</code> commands on that shard.</p>
+    <p>In a 16 GB Redis node, storing just 1,000 pastes of 10 MB each consumes 10 GB of RAM. That evicts <strong>2,000,000 hot 5 KB pastes</strong> and tanks the cache hit ratio across the entire fleet.</p>
+    <p>Worse, Redis processes commands on a single main thread. Serializing and flushing a 10 MB payload over a slow client buffer causes head-of-line latency spikes for unrelated <code>GET</code> commands on that shard.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -483,7 +553,12 @@ flowchart LR
   prompt="Two users click a burn-after-read link at the exact same millisecond. Explain why checking Redis or running `SELECT` followed by `DELETE` in two separate SQL statements fails, and write the exact SQL statement that prevents double delivery."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Why separate SELECT + DELETE fails (TOCTOU Race):</strong> Both API workers run <code>SELECT * FROM pastes WHERE paste_key = 'xyz'</code> concurrently, both see <code>status = 'ACTIVE'</code>, and both return the secret content before either executes <code>DELETE</code>.</p>
+    <p><strong>Why separate SELECT + DELETE fails (TOCTOU Race):</strong></p>
+    <ol>
+      <li>Both API workers run <code>SELECT * FROM pastes WHERE paste_key = 'xyz'</code> concurrently.</li>
+      <li>Both see <code>status = 'ACTIVE'</code>.</li>
+      <li>Both return the secret content before either executes <code>DELETE</code>.</li>
+    </ol>
     <p><strong>Atomic SQL Solution:</strong> Combine check and state transition in one atomic statement taking advantage of PostgreSQL row-level locking:</p>
     <pre><code>{`UPDATE pastes
 SET status = 2 -- CONSUMED

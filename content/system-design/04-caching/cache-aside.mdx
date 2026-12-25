@@ -49,12 +49,44 @@ In Cache-Aside, items enter the cache **only when requested**:
 
 Because cold records (say, 85% of dormant catalog SKUs never viewed this week) are never queried, they **never consume cache RAM**.
 
+```pixel
+title: How a lazy read fills the cache
+app = server 0,1 App server
+cache = cache 1.7,0.4 Cache
+db = db 1.7,1.7 Database
+app -- cache
+app -- db
+# Ask the cache first | A request needs user 42. The app always checks the cache before anything else.
+app > cache: GET user:42
+@app accent
+# Miss | The cache has never seen this key, so it answers "not here". The cache does not call the database for you.
+cache > app: nil !warn
+@cache warn "empty"
+# The app loads the row itself | In cache-aside, the application does the work. It reads the real value from the database.
+app > db: SELECT user 42
+db > app: row !ok
+@db ok "source of truth"
+# Save a copy with a TTL | The app writes the row into the cache so the next reader does not pay the same cost.
+app > cache: SET user:42, TTL !ok
+@cache ok "user:42 saved"
+# Next read is a hit | The second request stops at the cache. The database never hears about it.
+@db none ""
+app > cache: GET user:42
+cache > app: hit !ok
+```
+
 ### 2. Write Path: Why `DEL` (Invalidate) Beats `SET` (Update)
 
 When mutating data, engineers face two choices: update the cache value (`Write DB -> SET cache`) or delete the cache entry (`Write DB -> DEL cache`). **Deleting (`DEL`) is strongly preferred** in Cache-Aside for three reasons:
 
-- **Concurrent writer reordering corruption:** Suppose Writer A updates price to `$10` and Writer B updates price to `$12` milliseconds apart. PostgreSQL serializes the commits as `A then B`, leaving `$12` in the database. Due to thread scheduling or network jitter, Writer B's `SET` hits Redis *before* Writer A's `SET`. Redis now permanently holds `$10` while the database holds `$12`! Deleting the key (`DEL`) is idempotent across out-of-order writers—the next reader reloads the true `$12` state.
-- **Zero wasted work for write-heavy/cold records:** Updating a derived DTO on every DB write wastes DB read joins, JSON serialization, and cache memory on records that might never be read again before the next mutation.
+- **Concurrent writer reordering corruption:** Updating the cache can leave the wrong value there permanently.
+  1. Writer A updates the price to `$10`. Milliseconds later, Writer B updates it to `$12`.
+  2. PostgreSQL serializes the commits as `A then B`, so the database holds `$12`.
+  3. Thread scheduling or network jitter lets Writer B's `SET` hit Redis *before* Writer A's `SET`.
+  4. Redis now permanently holds `$10` while the database holds `$12`!
+
+  Deleting the key (`DEL`) avoids this because it is idempotent across out-of-order writers. The next reader reloads the true `$12` state.
+- **Zero wasted work for write-heavy/cold records:** Updating a derived DTO on every DB write wastes DB read joins, JSON serialization, and cache memory. The record might never be read again before the next mutation.
 - **Derived projection safety:** Multiple database tables often roll up into one cached view; deleting the key forces clean recomputation from authoritative state.
 
 ### 3. The Classic Read-Write Interleaving Race Condition
@@ -69,6 +101,37 @@ Even **Write DB -> DEL cache** is not 100% immune to concurrency! Consider what 
 
 Redis is now **poisoned with stale `$10`** for the entire `3,600-second` TTL window!
 
+```pixel
+title: How an old value sneaks back in
+r = client 0,0 Reader
+w = client 0,1.7 Writer
+c = cache 1.9,0.2 Cache
+d = db 1.9,1.7 Database
+r -- c
+r -- d
+w -- d
+w -- c
+# Reader misses and reads old | The cache is empty, so the reader fetches the price from the database: $10.
+@c none "empty"
+@d none "$10"
+r > d: price?
+d > r: $10
+@r warn "holding $10"
+# Reader pauses | Before it saves the value, the reader is slowed down. Meanwhile the writer sets the price to $12.
+w > d: price = 12 !ok
+@d ok "$12"
+@w accent ""
+# Writer clears the cache | It deletes the cached price, which is correct. But the cache is already empty, so this does nothing.
+w > c: DEL price
+# Reader wakes up | It finally saves the old $10. The cache is now wrong and will stay wrong until it expires.
+r > c: SET price 10 !bad
+@c bad "$10 (stale)"
+# Defend against it | A TTL limits how long the mistake lives. Saving with a version, or a lease, lets the cache refuse the late write.
+r > c: SET v1 refused !warn
+@c ok "wants v2"
+@r none ""
+```
+
 ### 4. Practical Hardening Mechanisms
 
 Production systems neutralize this race through layered defenses:
@@ -77,7 +140,9 @@ Production systems neutralize this race through layered defenses:
 - **Delayed Double Delete:** Writer executes `Update DB -> DEL cache -> wait 300 ms asynchronously -> DEL cache again` to sweep any slow concurrent reader's late fill. (Reduces probability, though an arbitrary 500 ms GC pause can still beat it.)
 - **Monotonic Version Fencing (Lua Compare-And-Set):** Include a monotonic `version` (or DB transaction ID / `updated_at` counter) with every cached payload. A Redis Lua script accepts `SET` **only if** `incomingVersion > storedVersion` (and tombstones recent deletes briefly so stale fills are rejected!).
 - **Lease Tokens (Facebook Memcache pattern):** On a cache miss, the cache issues a unique 64-bit `lease_token`. A concurrent `DEL` revokes active leases; when Reader R1 returns late with stale `$10` and its revoked lease, the cache rejects the `SET`.
-- **Change Data Capture (CDC) Binlog Invalidation:** Instead of deleting cache keys inside the API request handler (risking dual-write loss if the pod crashes between DB commit and `DEL`), a CDC worker (like Debezium reading PostgreSQL WAL / MySQL binlog) emits invalidations strictly in commit order after the transaction succeeds.
+- **Change Data Capture (CDC) Binlog Invalidation:** Move the delete out of the API request handler and into a CDC worker.
+  - **The risk it removes:** if the pod crashes between the DB commit and `DEL`, the handler loses the second write (dual-write loss).
+  - **How it works:** a CDC worker (like Debezium reading PostgreSQL WAL / MySQL binlog) emits invalidations after the transaction succeeds, strictly in commit order.
 
 <Callout type="important" title="Always Commit to the Database First, Invalidate Second">
 Never execute `DEL cache` *before* updating the database and expect strong consistency. Deleting before the DB commit guarantees a massive race window where concurrent readers see the old uncommitted DB value and immediately re-populate the cache with stale data before the transaction commits!
@@ -119,11 +184,16 @@ Walk through the two critical Cache-Aside timelines side by side:
 1. **Steady-State Read & Write Lifecycle:**
    - **Read Hit:** Client calls `GET /products/42`. API reads `product:42` from Redis (`0.7 ms`), parses JSON, returns `200 OK`.
    - **Read Miss:** Client calls `GET /products/99`. Redis returns `null`. API executes `SELECT * FROM products WHERE id = 99` on PostgreSQL (`10 ms`), serializes with `version: 7`, runs `SET product:99 <json> EX 120`, returns `200 OK`.
-   - **Write Mutation:** Admin calls `PATCH /products/99`. API starts DB transaction, executes `UPDATE products SET price = 4900, version = version + 1 WHERE id = 99`, commits DB, and immediately executes `DEL product:99` (or publishes a versioned delete tombstone).
+   - **Write Mutation:** Admin calls `PATCH /products/99`. The API then:
+     1. Starts a DB transaction.
+     2. Executes `UPDATE products SET price = 4900, version = version + 1 WHERE id = 99`.
+     3. Commits the DB transaction.
+     4. Immediately executes `DEL product:99` (or publishes a versioned delete tombstone).
 
 2. **Preventing the Stale-Fill Race via Version Fencing:**
    - Instead of raw `DEL`, Writer W1 writes a brief **invalidation tombstone** `SET product:99 "__DELETED__:v8" EX 5` (or stores `minVersion = 8` for 5 seconds) in Redis.
-   - When lagging Reader R1 wakes up 50 ms later with old `version = 7` from PostgreSQL and calls our fenced Lua `SET`, Redis inspects `storedMinVersion (8) >= incomingVersion (7)` and **rejects the stale write**, returning safely without corrupting the cache.
+   - Lagging Reader R1 wakes up 50 ms later with old `version = 7` from PostgreSQL and calls our fenced Lua `SET`.
+   - Redis inspects `storedMinVersion (8) >= incomingVersion (7)` and **rejects the stale write**. The call returns safely without corrupting the cache.
 
 ## Architecture Diagram
 
@@ -154,6 +224,7 @@ sequenceDiagram
   R1->>Cache: SET product:42 (V1 = $10, EX 3600)
   Cache-->>R1: OK (Cache now poisoned with stale $10!)
 ```
+
 </ArchitectureDiagram>
 
 Now inspect the **hardened Cache-Aside architecture** pairing application lazy reads with **CDC/Outbox asynchronous invalidation** and version-fenced cache fills:
@@ -171,6 +242,7 @@ flowchart LR
   PrimaryDB -->|"4. Stream Committed Rows"| CDC["CDC Invalidation Worker (Debezium)"]
   CDC -->|"5. Ordered Tombstone / DEL"| Cache
 ```
+
 </ArchitectureDiagram>
 
 ### Architectural Breakdown
@@ -199,9 +271,14 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry pattern — Meta's Memcache Leases (NSDI 2013):** Meta engineers observed the exact `R1 miss -> W1 commit & DEL -> R1 stale SET` race at massive production scale. Their solution added **64-bit leases** inside `mcrouter`/Memcached: a miss issues a lease token, and any concurrent `delete` invalidates outstanding leases for that key so lagging readers' `set` operations silently fail instead of poisoning the cache.
-- **Verified industry pattern — Netflix / Pinterest / Uber CDC pipelines:** To eliminate dual-write inconsistencies where an API server crashes immediately after committing a database transaction and before deleting Redis keys, large engineering organizations stream PostgreSQL/MySQL transaction logs (`Debezium` / custom binlog tailers) to issue ordered `DEL` commands asynchronously.
-- **Teaching simplification note:** In small-to-medium systems without a CDC pipeline, `Update DB -> DEL cache` combined with a modest TTL (`60–300 s`) and single-flight/version checks covers 99% of needs without operating Kafka/Debezium infrastructure.
+- **Verified industry pattern — Meta's Memcache Leases (NSDI 2013):** Meta engineers observed the exact `R1 miss -> W1 commit & DEL -> R1 stale SET` race at massive production scale. Their solution added **64-bit leases** inside `mcrouter`/Memcached:
+  - A miss issues a lease token.
+  - Any concurrent `delete` invalidates outstanding leases for that key.
+  - Lagging readers' `set` operations then silently fail instead of poisoning the cache.
+- **Verified industry pattern — Netflix / Pinterest / Uber CDC pipelines:**
+  - **Problem:** an API server crashes immediately after committing a database transaction and before deleting the Redis keys. The two stores are now inconsistent (a dual-write inconsistency).
+  - **Solution:** large engineering organizations stream PostgreSQL/MySQL transaction logs (`Debezium` / custom binlog tailers) and issue ordered `DEL` commands asynchronously.
+- **Teaching simplification note:** Small-to-medium systems without a CDC pipeline can combine three things: `Update DB -> DEL cache`, a modest TTL (`60–300 s`), and single-flight/version checks. This covers 99% of needs without operating Kafka/Debezium infrastructure.
 
 ## Code / Pseudocode Example
 
@@ -299,16 +376,28 @@ export class FencedProductCacheService {
 ### How This Code Works and Its Limitations
 
 - **Inputs and outputs:** `getProduct(id)` returns the cached `ProductRecord` (ignoring active tombstones) or loads and version-checks the DB row before caching it for `120 s`. `updatePrice(id, newPriceCents)` commits the DB update (incrementing `version`) and places a `5-second` versioned tombstone into Redis.
-- **Design rationale:** Even if Reader R1 queried PostgreSQL before `updatePrice` committed (`version: 7`) and stalls for `2 seconds`, when R1 tries to `FENCED_SET_LUA`, Redis sees the `version: 8` tombstone and returns `0`, refusing to poison the cache.
-- **Limitations:** First, `FENCED_SET_LUA` uses `cjson.decode`, requiring JSON serialization and adding minor Lua CPU overhead. Second, if `updatePrice` crashes right after `db.updatePrice` and before `redis.eval`, the old cached `version: 7` persists until its `120 s` TTL expires (solvable via CDC binlog invalidation). Third, concurrent misses during a tombstone still query the DB unless paired with single-flight coalescing.
+- **Design rationale:** The version check protects the cache even from a very late reader.
+  1. Reader R1 queries PostgreSQL before `updatePrice` commits, so it holds `version: 7`. It then stalls for `2 seconds`.
+  2. R1 tries to `FENCED_SET_LUA`.
+  3. Redis sees the `version: 8` tombstone and returns `0`, refusing to poison the cache.
+- **Limitations:**
+  - **CPU overhead:** `FENCED_SET_LUA` uses `cjson.decode`, which requires JSON serialization and adds minor Lua CPU overhead.
+  - **Crash window:** if `updatePrice` crashes right after `db.updatePrice` and before `redis.eval`, the old cached `version: 7` persists until its `120 s` TTL expires. CDC binlog invalidation solves this.
+  - **Concurrent misses:** misses during a tombstone still query the DB unless paired with single-flight coalescing.
 
 ## Common Mistakes and Misconceptions
 
 <Warning title="Reading From an Asynchronous Read Replica to Populate Cache-Aside">
-A notorious production bug occurs when Writer W1 commits `V2` to Primary DB and deletes Redis, and Reader R1 immediately misses Redis and queries an asynchronous **Read Replica** that lags `150 ms` behind the primary. R1 reads `V1` from the replica and populates Redis with stale `V1`! Route cache-miss fills on strongly-sensitive entities to the primary (or enforce version checks/delayed double-delete).
+A notorious production bug comes from filling the cache with data from a lagging replica:
+
+1. Writer W1 commits `V2` to Primary DB and deletes the Redis key.
+2. Reader R1 immediately misses Redis and queries an asynchronous **Read Replica** that lags `150 ms` behind the primary.
+3. R1 reads `V1` from the replica and populates Redis with stale `V1`!
+
+For strongly-sensitive entities, route cache-miss fills to the primary (or enforce version checks/delayed double-delete).
 </Warning>
 
-- **Ignoring "read-your-own-writes" after mutation:** If your user profile edit commits to DB and relies purely on TTL expiry without `DEL`, users refresh the page and see their old name—prompting frantic repeated saves.
+- **Ignoring "read-your-own-writes" after mutation:** Suppose a user profile edit commits to DB and relies purely on TTL expiry without `DEL`. Users refresh the page, see their old name, and frantically save again and again.
 - **Deleting cache keys *inside* an uncommitted DB transaction:** If you delete the cache before `COMMIT`, another thread refills the cache with pre-commit values while your transaction is still running. Always invalidate **after `COMMIT`**!
 - **Failing open to the database without protection:** When Redis goes down, blindly falling back to PostgreSQL on every request turns a `500 QPS` database workload into `50,000 QPS` instantaneously.
 
@@ -316,7 +405,14 @@ A notorious production bug occurs when Writer W1 commits `V2` to Primary DB and 
 
 1. **Dual-Write Crash Between DB Commit and `DEL`:** An API pod crashes (`OOM` or `SIGKILL`) immediately after PostgreSQL commits `UPDATE accounts SET role = 'revoked'` and before `redis.del("user:42")` executes. Without CDC fallback or short TTLs, the revoked user keeps stale elevated permissions cached until TTL expires.
 2. **Read-Replica Lag Cache Poisoning:** Under peak traffic, async replica lag climbs to `800 ms`. Writes invalidate Redis properly, yet normal cache-miss readers query the lagging replica and stamp stale pre-update state back into Redis for hours.
-3. **Cache Penetration (Missing Keys Attack):** Attackers request millions of non-existent IDs (`GET /users/-999999`). Every request misses Redis (`cache.get == null`), misses PostgreSQL (`row == null`), and never populates Redis (`if (!row) return null`)—sending 100% of attack QPS straight through the cache into the database. Mitigation: cache short-lived negative sentinels (`"__NULL__"`, `EX 30`) or screen keys with a Bloom filter.
+3. **Cache Penetration (Missing Keys Attack):** Attackers request millions of non-existent IDs (`GET /users/-999999`). Every request falls straight through:
+   - It misses Redis (`cache.get == null`).
+   - It misses PostgreSQL (`row == null`).
+   - It never populates Redis (`if (!row) return null`).
+
+   The result is 100% of attack QPS going through the cache into the database.
+
+   **Mitigation:** cache short-lived negative sentinels (`"__NULL__"`, `EX 30`) or screen keys with a Bloom filter.
 
 ## Knowledge Checks
 
@@ -335,7 +431,8 @@ A notorious production bug occurs when Writer W1 commits `V2` to Primary DB and 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — Concurrent updates can arrive out of order at the cache, pinning stale data.</strong></p>
-    <p>Without distributed locking around both DB and cache together, two concurrent writers can commit <code>W1 -> W2</code> on PostgreSQL while thread scheduling delivers <code>W2</code> then <code>W1</code> to Redis, leaving Redis stuck with <code>W1</code>. Invalidating with <code>DEL</code> (and avoiding eager serialization for cold keys) lets the next read load the true latest database state cleanly.</p>
+    <p><strong>Why <code>SET</code> fails:</strong> without distributed locking around both DB and cache together, two concurrent writers can commit <code>W1 -> W2</code> on PostgreSQL. Thread scheduling may still deliver <code>W2</code> then <code>W1</code> to Redis, leaving Redis stuck with <code>W1</code>.</p>
+    <p><strong>Why <code>DEL</code> works:</strong> invalidating with <code>DEL</code> lets the next read load the true latest database state cleanly. It also avoids eager serialization for cold keys.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -348,7 +445,12 @@ A notorious production bug occurs when Writer W1 commits `V2` to Primary DB and 
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Root cause: Read-replica replication lag combined with Cache-Aside filling.</strong></p>
     <p>The writer commits <code>V2</code> to the Primary DB and executes <code>DEL user:42</code>. Milliseconds later—before the async replica receives <code>V2</code>—a concurrent reader misses Redis, queries the lagging Read Replica, receives stale <code>V1</code>, and writes <code>V1</code> back into Redis for the full 10-minute TTL.</p>
-    <p><strong>Fixes:</strong> (1) Route cache-miss queries for recently mutated entities to the Primary DB (or use causal LSN checks on the replica), (2) use monotonic version fencing/leases on cache writes, or (3) trigger invalidation from the replica's WAL/CDC stream after the replica itself applies the change (or execute delayed double-delete).</p>
+    <p><strong>Fixes:</strong></p>
+    <ul>
+      <li>Route cache-miss queries for recently mutated entities to the Primary DB (or use causal LSN checks on the replica).</li>
+      <li>Use monotonic version fencing/leases on cache writes.</li>
+      <li>Trigger invalidation from the replica's WAL/CDC stream after the replica itself applies the change (or execute delayed double-delete).</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -360,7 +462,7 @@ A notorious production bug occurs when Writer W1 commits `V2` to Primary DB and 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>When Reader R1 misses the cache, the cache server attaches a fresh unique 64-bit <strong>lease token</strong> to the miss response. Meanwhile, if Writer W1 commits to the DB and issues a <code>DEL</code> for that key, the cache server marks all previously issued lease tokens for that key as <strong>invalidated</strong>.</p>
-    <p>When lagging Reader R1 eventually tries to populate the cache using its stale DB read and old lease token, the cache checks the token, sees it was invalidated by <code>DEL</code>, and silently rejects the write—never stalling Writer W1 and never poisoning the cache.</p>
+    <p>Lagging Reader R1 eventually tries to populate the cache using its stale DB read and old lease token. The cache checks the token, sees it was invalidated by <code>DEL</code>, and silently rejects the write. Writer W1 never stalls, and the cache is never poisoned.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -374,7 +476,7 @@ A notorious production bug occurs when Writer W1 commits `V2` to Primary DB and 
     <ul>
       <li><strong>At 1,800-second TTL:</strong> <code>250 reads/sec × 1,800 s = 450,000</code> stale reads served before expiration.</li>
       <li><strong>At 60-second TTL:</strong> Stale exposure drops 30x to at most <code>250 × 60 = 15,000</code> stale reads.</li>
-      <li><strong>Extra steady-state DB QPS for that key:</strong> Going from 1 miss per <code>1,800 s</code> (<code>0.00056 QPS</code>) to 1 miss per <code>60 s</code> (<code>0.0167 QPS</code>) adds only <code>0.016 QPS</code>—negligible load even across thousands of hot keys!</li>
+      <li><strong>Extra steady-state DB QPS for that key:</strong> the rate goes from 1 miss per <code>1,800 s</code> (<code>0.00056 QPS</code>) to 1 miss per <code>60 s</code> (<code>0.0167 QPS</code>). That adds only <code>0.016 QPS</code>, a negligible load even across thousands of hot keys!</li>
     </ul>
   </ExpandableAnswer>
 </PracticeQuestion>

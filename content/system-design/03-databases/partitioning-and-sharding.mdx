@@ -32,7 +32,11 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Replication solves read scalability and single-machine failure, yet every full replica still carries 100% of the database and applies 100% of the writes. Once your dataset outgrows a single host's largest NVMe volume, exceeds the RAM needed to keep hot B-tree indexes resident, or drives more writes per second than one leader's WAL and locks can serialize, **replication alone cannot help you**.
+Replication solves read scalability and single-machine failure. Yet every full replica still carries 100% of the database and applies 100% of the writes. **replication alone cannot help you** once your dataset:
+
+- Outgrows a single host's largest NVMe volume.
+- Exceeds the RAM needed to keep hot B-tree indexes resident.
+- Drives more writes per second than one leader's WAL and locks can serialize.
 
 To scale storage capacity and write throughput horizontally, you must break the dataset into smaller pieces—**partitions (shards)**—and spread them across independent shared-nothing database nodes. Sharding unlocks virtually unlimited horizontal write and storage scale, at the cost of turning simple SQL joins, unique constraints, and range scans into distributed systems problems.
 
@@ -52,7 +56,7 @@ Before designing shard keys, clarify overloaded terminology used differently acr
 
 - **Vertical Partitioning:** Splitting *columns* across tables or stores (e.g., keeping narrow user auth metadata in PostgreSQL while moving multi-kilobyte bio payloads or user avatars to separate tables or blob storage).
 - **Horizontal Partitioning (Local):** Splitting *rows* of one table into smaller physical segments on the **same** database instance (e.g., PostgreSQL declarative partitioning by `created_at` month so old partitions drop cleanly). Reduces B-tree depth and vacuum time, **not** cross-machine write limits.
-- **Sharding (Distributed Horizontal Partitioning):** Splitting rows across **multiple independent database servers (or replica sets)** where each shard owns a disjoint subset of the data (`Shard 1` holds keys `K1`, `Shard 2` holds keys `K2`). In production, **every shard is itself replicated** (`Primary + Replicas`) so losing one shard machine never loses that slice of data.
+- **Sharding (Distributed Horizontal Partitioning):** Splitting rows across **multiple independent database servers (or replica sets)**. Each shard owns a disjoint subset of the data (`Shard 1` holds keys `K1`, `Shard 2` holds keys `K2`). In production, **every shard is itself replicated** (`Primary + Replicas`), so losing one shard machine never loses that slice of data.
 
 ### Three Core Sharding Strategies
 
@@ -63,11 +67,16 @@ Choosing how a **partition key** maps to a shard dictates read efficiency, write
 Rows are partitioned into contiguous sorted intervals of the shard key—for instance, `Shard A: [0000–2499]`, `Shard B: [2500–4999]`, or time windows `[Jan, Feb, Mar]`.
 
 - **Strength:** Preserves sort order within shards. Range queries (`WHERE user_id BETWEEN 1000 AND 1500` or `WHERE event_ts >= '2026-12-01'`) hit just one or two contiguous shards without querying the whole fleet.
-- **Weakness:** Severe **write hotspots** on monotonic keys. If you shard orders by `created_at` or monotonically increasing `order_id`, 100% of current writes hit the *last* active range shard while all historical shards sit idle at 0% write utilization! Even with alphabetical usernames, ranges around `'S'` or `'M'` grow much faster than `'X'` or `'Z'` unless a coordinator actively splits and merges ranges dynamically.
+- **Weakness:** Severe **write hotspots** on monotonic keys.
+  - **Time-ordered keys:** if you shard orders by `created_at` or monotonically increasing `order_id`, 100% of current writes hit the *last* active range shard. All historical shards sit idle at 0% write utilization!
+  - **Alphabetical usernames:** ranges around `'S'` or `'M'` still grow much faster than `'X'` or `'Z'` unless a coordinator actively splits and merges ranges dynamically.
 
 #### 2. Hash-Based Sharding
 
-Compute a deterministic uniform hash of the partition key (`hash(tenant_id)` or `murmur3(user_id)`) and map that hash space onto shards—either naively via modulo (`hash(key) % N`) or robustly via **logical virtual buckets** / **consistent hashing** (Lesson 10).
+Compute a deterministic uniform hash of the partition key (`hash(tenant_id)` or `murmur3(user_id)`). Then map that hash space onto shards in one of two ways:
+
+- **Naively**, via modulo (`hash(key) % N`).
+- **Robustly**, via **logical virtual buckets** / **consistent hashing** (Lesson 10).
 
 - **Strength:** Breaks sequential patterns. Consecutive IDs (`user_1001`, `user_1002`, `user_1003`) scatter evenly across shards, giving uniform write and storage balance.
 - **Weakness:** Destroys range locality across keys. Queries like `WHERE user_id BETWEEN 1000 AND 2000` must fan out (**scatter-gather**) to *every* shard. Furthermore, naive modulo `hash(key) % N` forces nearly all rows (`~N/(N+1)`) to migrate whenever you add or remove a shard!
@@ -76,7 +85,9 @@ Compute a deterministic uniform hash of the partition key (`hash(tenant_id)` or 
 
 Maintain an explicit routing table (`entity_id -> shard_id`) stored in a fast, cached metadata store (e.g., Redis + strongly consistent configuration DB).
 
-- **Strength:** Complete routing flexibility. You can pack 5,000 tiny tenants onto `Shard 1` while isolating one giant enterprise customer onto dedicated `Shard 9`, and migrate an individual tenant live by shifting data and flipping a single directory pointer.
+- **Strength:** Complete routing flexibility.
+  - Pack 5,000 tiny tenants onto `Shard 1` while isolating one giant enterprise customer onto dedicated `Shard 9`.
+  - Migrate an individual tenant live by shifting data and flipping a single directory pointer.
 - **Weakness:** The directory sits on the critical path of every query. It becomes a potential bottleneck or single point of failure unless aggressively cached and replicated, and stale client caches during a live shard move require explicit forwarding or version-rejected retries.
 
 <Callout type="tip" title="Composite Keys Give You Both Uniformity and Range Scans">
@@ -98,13 +109,52 @@ Every application eventually needs to query by a column that is *not* the shard 
 
 ### Mitigating Hot Shards (The Celebrity Problem)
 
-Even with perfect uniform hashing, skewed user behavior breaks balance: if `Shard 7` happens to own Justin Bieber's `user_id` or a flash-sale merchant's `store_id`, that single shard melts under millions of requests while Shards 1–6 sleep at 5% CPU.
+Even with perfect uniform hashing, skewed user behavior breaks balance. Suppose `Shard 7` happens to own Justin Bieber's `user_id` or a flash-sale merchant's `store_id`. That single shard melts under millions of requests while Shards 1–6 sleep at 5% CPU.
 
 Engineers mitigate hot keys using three layered defenses:
 
 - **Key Salting (Write Sharding):** Append a bounded random or deterministic suffix (`store_42#0 .. store_42#15`) so writes fan out across 16 shards. Reads for `store_42` aggregate all 16 salted sub-keys (ideal for high-throughput counters, view logs, or likes; awkward for range queries).
 - **In-Memory Caching Tier:** Absorb read spikes for hot keys in Redis/Memcached or CDN edge caches before queries ever reach database shards.
 - **Dedicated Shard Isolation:** Via directory routing or dynamic range splitting, place extreme outlier tenants on dedicated high-capacity shard hosts so noisy neighbors cannot starve ordinary tenants.
+
+```pixel
+title: When one shard gets all the attention
+r = router 0,1 Router
+a = db 1.8,0 Shard A
+b = db 1.8,1.2 Shard B
+c = db 1.8,2.4 Shard C
+fan = user 3.3,1.2 Star with 50M fans
+r -- a
+r -- b
+r -- c
+fan .. b
+# Split the data | Each user belongs to one shard, picked from their id. Load is spread evenly.
+r > a !ok
++ r > b !ok
++ r > c !ok
+@a ok "33%"
+@b ok "33%"
+@c ok "33%"
+# A star moves in | One famous user lives on shard B. Every fan's request goes there.
+@fan warn "very popular"
+r > b: 50x requests !bad
+@b bad "overloaded"
+@a none "idle"
+@c none "idle"
+# More shards do not help | The star's data is one key, and one key always sits on one shard.
+@b bad "still hot"
+# Split the key itself | Store it as star#1, star#2 and star#3 so the pieces land on different shards.
+r > a: star#1 !ok
++ r > b: star#2 !ok
++ r > c: star#3 !ok
+@a ok "star#1"
+@b ok "star#2"
+@c ok "star#3"
+# Reads must gather | To see everything you now ask all three and combine. Only do this for keys that are really hot.
+a > r !warn
++ b > r !warn
++ c > r !warn
+```
 
 ## Practical Worked Examples
 
@@ -141,7 +191,7 @@ How do production teams avoid the `90.9%` modulo migration trap *and* migrate sh
 
 1. **Decouple logical buckets from physical hosts:** Instead of mapping `hash(key) % 8_physical_hosts`, pre-allocate a large fixed power of two—say **`4,096` logical buckets** (`bucket = fnv1a(user_id) & 4095`). Each bucket can be a logical PostgreSQL schema or keyspace prefix.
 2. **Map buckets to physical shards via a tiny static map:** Initially, `Buckets 0–511 -> Physical Shard 0`, `512–1023 -> Shard 1`, ..., `3584–4095 -> Shard 7` (`512` buckets per host).
-3. **Reshard smoothly when capacity grows:** When Shard 0 heats up and you add **Physical Shard 8**, move only `256` discrete logical buckets (`256–511`) from Shard 0 to Shard 8—**only 1 bucket group moves, while Shards 1–7 don't transfer a single byte**.
+3. **Reshard smoothly when capacity grows:** When Shard 0 heats up and you add **Physical Shard 8**, move only `256` discrete logical buckets (`256–511`) from Shard 0 to Shard 8. **only 1 bucket group moves, while Shards 1–7 don't transfer a single byte**.
 4. **Execute zero-downtime live migration per bucket:**
    - Enable dual-writing or logical replication (`CDC`) streaming writes for buckets `256–511` from Shard 0 to Shard 8.
    - Backfill historical rows for buckets `256–511` in throttled batches.
@@ -174,7 +224,10 @@ flowchart LR
 
 ### Component Responsibilities and Behavior
 
-- **Stateless Shard Router:** Evaluates the routing rule (hash bucket lookup, range binary search, or directory cache), opens connections to the owning shard's primary (for writes) or replicas (for reads), and coordinates scatter-gather merges when unavoidable.
+- **Stateless Shard Router:**
+  - Evaluates the routing rule (hash bucket lookup, range binary search, or directory cache).
+  - Opens connections to the owning shard's primary (for writes) or replicas (for reads).
+  - Coordinates scatter-gather merges when unavoidable.
 - **Physical Shards (`0, 1, 2`):** Completely independent database clusters—each running its own replication topology (1 primary + 2 replicas) and holding an isolated subset of logical buckets.
 - **Global Secondary Index Shard:** Partitioned by the secondary column (`email` hash); answers lookup queries in `1 hop` and receives updates asynchronously via CDC streams from data shards.
 
@@ -202,10 +255,12 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry pattern — Instagram's Logical Shards:** When Instagram scaled PostgreSQL early on, engineers created **thousands of logical shards** (implemented as Postgres schemas) spread across far fewer physical database servers (`100s` of schemas per host), packing the shard ID right into custom 64-bit snowflake primary keys (`41-bit timestamp | 13-bit logical shard ID | 10-bit sequence`). Moving a logical shard between hosts required zero ID changes.
+- **Verified industry pattern — Instagram's Logical Shards:** When Instagram scaled PostgreSQL early on, engineers created **thousands of logical shards** (implemented as Postgres schemas). These were spread across far fewer physical database servers (`100s` of schemas per host).
+  - The shard ID was packed right into custom 64-bit snowflake primary keys (`41-bit timestamp | 13-bit logical shard ID | 10-bit sequence`).
+  - Moving a logical shard between hosts required zero ID changes.
 - **Verified industry pattern — Vitess & PlanetScale:** YouTube built **Vitess** to shard massive MySQL deployments cleanly. Vitess sits as a stateless proxy (`vtgate`) in front of `vttablet` MySQL shards using keyspace IDs and **VReplication** to split shards (`-80`, `80-`) live with minimal write downtime.
-- **Verified industry pattern — CockroachDB & TiKV:** Modern NewSQL databases automate **dynamic range splitting** (`64 MB` ranges in CockroachDB), backing each individual range with its own Raft consensus group—combining range scan efficiency with automated rebalancing whenever a range grows too large or hot!
-- **Teaching simplification note:** Text diagrams often depict "one server per shard." In real production systems, each shard is an entire **HA replication group** (primary + 2 standbys across separate availability zones), and database routers employ connection pooling (`PgBouncer` / `vtgate`) to prevent connection explosion across `S` shards.
+- **Verified industry pattern — CockroachDB & TiKV:** Modern NewSQL databases automate **dynamic range splitting** (`64 MB` ranges in CockroachDB). Each individual range is backed by its own Raft consensus group. This combines range scan efficiency with automated rebalancing whenever a range grows too large or hot!
+- **Teaching simplification note:** Text diagrams often depict "one server per shard." In real production systems, each shard is an entire **HA replication group** (primary + 2 standbys across separate availability zones). Database routers also employ connection pooling (`PgBouncer` / `vtgate`) to prevent connection explosion across `S` shards.
 
 ## Code / Pseudocode Example
 
@@ -324,8 +379,10 @@ export class ShardRouter {
 ### How This Code Works and Its Limitations
 
 - **Inputs and outputs:** `resolveShard(partitionKey)` maps any string partition key via `FNV-1a` + bitmask into `[0..1023]` (or checks `tenantOverrides`) and returns the owning `ShardClient` in `O(1)` time. `scatterGather()` fans out a query across every shard concurrently, collecting rows alongside a `failedShards` report rather than crashing completely on one slow node.
-- **Why structured this way:** Separating `bucketCount` (1,024 fixed logical units) from physical shards prevents key rehashing during scale-out, while `tenantOverrides` cleanly solves the celebrity-tenant exception without abandoning uniform hashing for normal customers.
-- **Limitations:** In a distributed fleet of stateless API/router instances, `bucketToShard` and `tenantOverrides` must be synchronized atomically via a shared control plane (e.g., etcd/ZooKeeper watch) with **fencing/epoch checks** on storage shards so a router holding a stale bucket map never writes to the old shard after migration cutover!
+- **Why structured this way:**
+  - Separating `bucketCount` (1,024 fixed logical units) from physical shards prevents key rehashing during scale-out.
+  - `tenantOverrides` cleanly solves the celebrity-tenant exception without abandoning uniform hashing for normal customers.
+- **Limitations:** In a distributed fleet of stateless API/router instances, `bucketToShard` and `tenantOverrides` must be synchronized atomically via a shared control plane (e.g., etcd/ZooKeeper watch). Storage shards also need **fencing/epoch checks**, so a router holding a stale bucket map never writes to the old shard after migration cutover!
 
 ## Common Mistakes and Misconceptions
 
@@ -333,14 +390,24 @@ export class ShardRouter {
 Sharding an orders or logs table directly by range on auto-incrementing <code>id</code> or <code>created_at</code> sends 100% of active writes to a single rightmost shard. You end up paying the operational complexity of 20 shards while getting the write throughput of 1!
 </Warning>
 
-- **Ignoring Cross-Shard Unique Constraints and Joins:** Once a `users` table is sharded by `user_id`, PostgreSQL can no longer enforce `UNIQUE(email)` natively inside the database, and joining `orders` (sharded by `order_id`) with `users` (sharded by `user_id`) triggers costly application-level scatter-gather joins. Always colocate tightly coupled child rows (`orders` sharded by `user_id`) whenever possible.
+- **Ignoring Cross-Shard Unique Constraints and Joins:** Once a `users` table is sharded by `user_id`:
+  - PostgreSQL can no longer enforce `UNIQUE(email)` natively inside the database.
+  - Joining `orders` (sharded by `order_id`) with `users` (sharded by `user_id`) triggers costly application-level scatter-gather joins.
+
+  Always colocate tightly coupled child rows (`orders` sharded by `user_id`) whenever possible.
 - **Sharding Too Early:** A well-indexed single PostgreSQL primary with read replicas and caching routinely handles `10,000+ QPS` and multi-terabyte datasets. Premature sharding sacrifices multi-table ACID transactions, foreign keys, and simple SQL ergonomics long before hardware limits actually require it.
 - **Forgetting Cross-Shard Pagination Limits:** Running `ORDER BY created_at DESC LIMIT 20 OFFSET 10000` across `16` shards forces every shard to fetch and return `10,020` rows (`160,320` rows total!) to the router just to discard `160,300` of them. Use **keyset (cursor) pagination** (`WHERE created_at < last_ts LIMIT 20`) instead.
 
 ## Failure Scenarios
 
-1. **Stale Routing Map Split-Write During Cutover:** During migration of Bucket `400` from Shard 1 to Shard 2, Router A caches the old map and keeps writing new rows to Shard 1 after Router B has already flipped traffic to Shard 2. *Mitigation:* put Shard 1's Bucket `400` into read-only / reject mode (incrementing a shard epoch) *before* flipping routers to Shard 2, forcing stale routers to refresh their map and retry cleanly.
-2. **Scatter-Gather Connection Exhaustion:** A single heavy API endpoint issues un-indexed queries hitting all 64 shards simultaneously. Under a traffic spike, each API worker ties up 64 DB connections simultaneously, exhausting DB pools across the entire cluster in seconds. *Mitigation:* disallow scatter-gather on user-facing OLTP paths (require partition keys in query validators) and isolate analytical scans onto dedicated OLAP replicas or search engines.
+1. **Stale Routing Map Split-Write During Cutover:**
+   - **Cause:** during migration of Bucket `400` from Shard 1 to Shard 2, Router A caches the old map.
+   - **Effect:** Router A keeps writing new rows to Shard 1 after Router B has already flipped traffic to Shard 2.
+   - **Mitigation:** put Shard 1's Bucket `400` into read-only / reject mode (incrementing a shard epoch) *before* flipping routers to Shard 2. This forces stale routers to refresh their map and retry cleanly.
+2. **Scatter-Gather Connection Exhaustion:**
+   - **Cause:** a single heavy API endpoint issues un-indexed queries hitting all 64 shards simultaneously.
+   - **Effect:** under a traffic spike, each API worker ties up 64 DB connections simultaneously, exhausting DB pools across the entire cluster in seconds.
+   - **Mitigation:** disallow scatter-gather on user-facing OLTP paths (require partition keys in query validators). Isolate analytical scans onto dedicated OLAP replicas or search engines.
 3. **Resharding Backfill I/O Starvation:** An aggressive backfill script copying 500 GB from Shard 0 saturates disk IOPS and network bandwidth, spiking live customer write latencies from `4 ms` to `400 ms`. *Mitigation:* run backfills against a **read replica** or throttle copy workers dynamically based on primary disk queue depth and replication lag.
 
 ## Knowledge Checks
@@ -360,7 +427,8 @@ Sharding an orders or logs table directly by range on auto-incrementing <code>id
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: C — Hash shard by <code>user_id</code> (and cluster/index locally by <code>created_at</code>), paired with a global secondary index on <code>order_id</code>.</strong></p>
-    <p>Hashing <code>user_id</code> spreads customer writes uniformly across all shards, and colocating all of a user's orders on one shard means customer order-history queries hit a <strong>single shard</strong> using its local <code>(user_id, created_at)</code> B-tree index. Meanwhile, infrequent admin lookups by exact <code>order_id</code> use a targeted global secondary index (or embed the shard/bucket ID inside the generated <code>order_id</code> itself!) without turning every customer page load into a scatter-gather query.</p>
+    <p><strong>Customer queries:</strong> hashing <code>user_id</code> spreads customer writes uniformly across all shards. Colocating all of a user's orders on one shard means customer order-history queries hit a <strong>single shard</strong> using its local <code>(user_id, created_at)</code> B-tree index.</p>
+    <p><strong>Admin lookups:</strong> infrequent lookups by exact <code>order_id</code> use a targeted global secondary index (or embed the shard/bucket ID inside the generated <code>order_id</code> itself!). Customer page loads never turn into scatter-gather queries.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -371,8 +439,16 @@ Sharding an orders or logs table directly by range on auto-incrementing <code>id
   prompt="Explain the fundamental latency and consistency trade-off between Local Secondary Indexes and Global Secondary Indexes in a 32-shard database."
   >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Local Secondary Indexes</strong> live on each data shard alongside the rows they index. Writes are fast and strongly consistent (touching only 1 shard), but reading by the secondary attribute requires a <strong>scatter-gather query across all 32 shards</strong>—consuming 32x query work and amplifying <code>p99</code> tail latency to the slowest shard in the cluster.</p>
-    <p><strong>Global Secondary Indexes</strong> partition the index itself by the secondary attribute across separate index shards. Secondary lookups execute in a single targeted index hop (no scatter-gather!), but writes must update both the data shard and remote index shards. To avoid slow cross-shard 2PC locks on every write, systems usually update global indexes <strong>asynchronously</strong>, introducing brief eventual consistency on secondary reads.</p>
+    <p><strong>Local Secondary Indexes</strong> live on each data shard alongside the rows they index.</p>
+    <ul>
+      <li><strong>Writes</strong> are fast and strongly consistent (touching only 1 shard).</li>
+      <li><strong>Reads</strong> by the secondary attribute require a <strong>scatter-gather query across all 32 shards</strong>. This consumes 32x query work and amplifies <code>p99</code> tail latency to the slowest shard in the cluster.</li>
+    </ul>
+    <p><strong>Global Secondary Indexes</strong> partition the index itself by the secondary attribute across separate index shards.</p>
+    <ul>
+      <li><strong>Reads:</strong> secondary lookups execute in a single targeted index hop (no scatter-gather!).</li>
+      <li><strong>Writes</strong> must update both the data shard and remote index shards. To avoid slow cross-shard 2PC locks on every write, systems usually update global indexes <strong>asynchronously</strong>, introducing brief eventual consistency on secondary reads.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -386,7 +462,7 @@ Sharding an orders or logs table directly by range on auto-incrementing <code>id
     <p>No uniform hash or virtual-bucket scheme can spread a <em>single</em> <code>post_id</code> across shards if all rows share the identical partition key. Effective fixes include:</p>
     <ul>
       <li><strong>Write Salting (Sub-sharding):</strong> Shard hot counters using <code>post_id + "#" + (rand % 16)</code> (or by <code>user_id</code>/writer hash bucket), scattering the 90,000 writes/sec into <code>~5,625 writes/sec</code> across all 16 shards! When reading total likes, sum the 16 sub-counters (and cache the aggregated count in Redis for 1–5 seconds).</li>
-      <li><strong>Write Buffering / Batch Aggregation:</strong> Ingest like events into Kafka or a Redis counter buffer and flush aggregated deltas (e.g., <code>+500 likes</code> every second) into the owning database shard, turning 90,000 row-lock acquisitions/sec into 1 row update/sec.</li>
+      <li><strong>Write Buffering / Batch Aggregation:</strong> Ingest like events into Kafka or a Redis counter buffer. Flush aggregated deltas (e.g., <code>+500 likes</code> every second) into the owning database shard. This turns 90,000 row-lock acquisitions/sec into 1 row update/sec.</li>
     </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
@@ -408,7 +484,7 @@ Sharding an orders or logs table directly by range on auto-incrementing <code>id
 
 <KeyTakeaways title="Core Engineering Takeaways">
 - Sharding splits rows across independent replicated database clusters once write IOPS, working-set RAM, or total disk capacity outgrows one host.
-- Range sharding preserves ordered scans but invites monotonic write hotspots; hash sharding spreads writes evenly at the cost of scatter-gather ranges; directory and virtual-bucket sharding decouple keys from physical nodes for smooth zero-downtime rebalancing.
+- Range sharding preserves ordered scans but invites monotonic write hotspots. Hash sharding spreads writes evenly at the cost of scatter-gather ranges. Directory and virtual-bucket sharding decouple keys from physical nodes for smooth zero-downtime rebalancing.
 - Composite keys (`hash(tenant_id)` + `sort(timestamp)`) give uniform cluster distribution alongside fast per-tenant range scans.
 - Scatter-gather queries suffer severe tail latency amplification (`1 - p^S`), and hot single keys require explicit salting, caching, or buffered write aggregation beyond standard hashing.
 </KeyTakeaways>

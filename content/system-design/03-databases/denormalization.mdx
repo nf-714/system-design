@@ -32,7 +32,7 @@ Suppose you run a developer community platform storing **50 million posts**, **2
 
 - Rendering a user's home feed (25 posts per page) requires joining `posts`, `users` (author name & avatar), `communities` (community badge), plus counting `post_likes` and `comments` across each post:
   - `25` lookups into `users` + `25` lookups into `communities` + `25` index range counts on `post_likes` + `25` index range counts on `comments`.
-- At `30,000` feed requests per second (`30k QPS`), those runtime joins and live `COUNT(*)` aggregations unleash **millions of index lookups per second**, saturating CPU and buffer pool IOPS—even though `post_likes` and `author_name` rarely change between page views!
+- At `30,000` feed requests per second (`30k QPS`), those runtime joins and live `COUNT(*)` aggregations unleash **millions of index lookups per second**. They saturate CPU and buffer pool IOPS, even though `post_likes` and `author_name` rarely change between page views!
 
 Denormalization collapses that multi-way join + runtime `COUNT(*)` into a single contiguous range read on `posts` (or a dedicated read table) containing `author_name`, `author_avatar_url`, `like_count`, and `comment_count`.
 
@@ -45,20 +45,59 @@ Every denormalization decision trades **Read Latency / Compute Cost** against **
 1. **Duplicate / Embedded Read Attributes:** Copy frequently displayed parent columns (`author_handle`, `author_avatar_url`) directly onto child records (`posts`, `comments`) so list screens avoid joining `users`.
 2. **Precomputed Summary Counters & Aggregates:** Store `like_count`, `comment_count`, `unread_count`, or `lifetime_spend_cents` directly on the parent entity (`posts`, `user_stats`) rather than running `SELECT COUNT(*)` or `SUM()` across millions of rows on every read.
 3. **Materialized Views / Rollup Tables:** Periodically or incrementally materialize expensive `GROUP BY` analytics (such as `daily_merchant_revenue(merchant_id, day, gross_cents, order_count)`) into physical indexed tables queried in milliseconds.
-4. **Wide Pre-Joined Read Projections (CQRS-lite):** Keep normalized tables (`users`, `orders`, `items`) as the transactional write source of truth, and maintain a separate denormalized read table (`order_search_views`) tailored specifically for fast UI dashboards and filter screens.
+4. **Wide Pre-Joined Read Projections (CQRS-lite):**
+   - **Writes:** keep normalized tables (`users`, `orders`, `items`) as the transactional write source of truth.
+   - **Reads:** maintain a separate denormalized read table (`order_search_views`) tailored specifically for fast UI dashboards and filter screens.
+
+```pixel
+title: Trading a join for a copy
+r = client 0,0.6 Reader
+p = db 1.6,0 Posts
+u = db 3.1,0 Users
+c = doc 1.6,1.6 Post + author
+w = server 3.1,1.7 Sync job
+r -- p
+p -- u
+r -- c
+u -- w
+w -- c
+# The normal way | Showing a post means joining posts with users, on every single view.
+r > p: post 9
+p > u: author? !warn
+@p warn "join each read"
+# Keep a copy | Store the author's name inside the post. The page becomes one simple read.
+r > c: post 9
+c > r: all in one !ok
+@c ok "name: Ana"
+@p none ""
+# The author renames | Now the copy is wrong. This is the cost you agreed to.
+@u accent "name: Anna"
+@c bad "name: Ana"
+# Something must update it | A background job spreads the change. For a short time, readers may see the old name.
+u > w: changed
+w > c: update copies !ok
+@c ok "name: Anna"
+# When is it worth it? | When reads far outnumber changes. Never copy something that must always be exact, such as a balance.
+@w accent "must not fail"
+```
 
 ### Crucial Distinction: Immutable Snapshots vs. Mutable Copies
 
 Before denormalizing any field, classify its lifecycle:
 
-- **Immutable historical snapshot:** Copying `shipping_address_text` and `unit_price_cents` onto `orders` / `order_items` at checkout time requires **zero synchronization later**—even if the user moves houses or the product price changes tomorrow, the historical receipt MUST preserve the old values.
+- **Immutable historical snapshot:** Copying `shipping_address_text` and `unit_price_cents` onto `orders` / `order_items` at checkout time requires **zero synchronization later**. The user may move houses, or the product price may change tomorrow. The historical receipt MUST still preserve the old values.
 - **Mutable synchronized copy:** Copying `user.display_name` onto `500` historical posts authored by that user introduces **update fan-out**. When the user renames themselves, you must choose between:
   - *Synchronous transaction updates* (fast for 10 rows, catastrophic for 1,000,000 rows!),
   - *Asynchronous background fan-out* (accepting brief eventual consistency while workers patch copies), or
   - *Pulling from cache at read time* (keeping `author_id` normalized and hydrating `display_name` from a Redis user-profile batch `MGET` instead of duplicating it across 500M rows!).
 
 <Callout type="tip" title="Try Caching Before Heavy Write-Fan-Out Denormalization">
-If a hot attribute like `user.avatar_url` changes occasionally and is attached to millions of historical rows, batch-hydrating `users` from an in-memory Redis cache (`MGET user:1 user:2 ...`) often avoids write amplification completely while keeping read latency under 2 ms. Save physical column duplication for attributes needed directly inside SQL `WHERE` / `ORDER BY` predicates or cross-shard queries where joins are impossible.
+Suppose a hot attribute like `user.avatar_url` changes occasionally and is attached to millions of historical rows. Batch-hydrating `users` from an in-memory Redis cache (`MGET user:1 user:2 ...`) often avoids write amplification completely while keeping read latency under 2 ms.
+
+Save physical column duplication for:
+
+- Attributes needed directly inside SQL `WHERE` / `ORDER BY` predicates
+- Cross-shard queries where joins are impossible
 </Callout>
 
 ## Practical Worked Examples
@@ -114,6 +153,7 @@ flowchart LR
 
   ReadAPI["Feed Read API"] -->|"Single Index Range Scan (No Joins!)"| ReadProj
 ```
+
 </ArchitectureDiagram>
 
 ### Diagram Breakdown
@@ -141,9 +181,13 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry practice:** Large social and commerce feeds (such as **Twitter/X**, **Instagram**, and **Pinterest** timelines, as well as **Amazon/DynamoDB** single-table item models) heavily denormalize author IDs, preview snippets, and engagement counters onto timeline/read projections because joining normalized user and interaction tables across billions of daily feed loads would collapse read tiers.
-- **Sharded counters for viral entities:** When a single post on a social network receives 20,000 likes per second, updating `posts.like_count = like_count + 1` synchronously hits the exact hot-row lock ceiling calculated in Lesson 5! Real systems either **buffer deltas in Redis/Kafka** and flush `like_count = like_count + 482` every second, or split the counter across `N` sharded counter rows (`post_like_shards(post_id, shard_0..15)`) summed lazily.
-- **Teaching simplification vs. reality:** Tutorials often suggest SQL `AFTER UPDATE` triggers to keep denormalized tables synchronized automatically. In production, triggers run inside the caller's synchronous transaction—so updating 1 user row whose trigger updates 50,000 historical posts silently turns a 2 ms `UPDATE users` call into a 15-second lock-holding outage! Prefer explicit transactional updates for `1:1` counters and async queues for unbounded fan-out.
+- **Verified industry practice:** Large social and commerce feeds heavily denormalize author IDs, preview snippets, and engagement counters onto timeline/read projections. Examples are **Twitter/X**, **Instagram**, and **Pinterest** timelines, as well as **Amazon/DynamoDB** single-table item models. The reason: joining normalized user and interaction tables across billions of daily feed loads would collapse read tiers.
+- **Sharded counters for viral entities:** Suppose a single post on a social network receives 20,000 likes per second. Updating `posts.like_count = like_count + 1` synchronously hits the exact hot-row lock ceiling calculated in Lesson 5! Real systems do one of two things:
+  - **Buffer deltas in Redis/Kafka** and flush `like_count = like_count + 482` every second.
+  - Split the counter across `N` sharded counter rows (`post_like_shards(post_id, shard_0..15)`) summed lazily.
+- **Teaching simplification vs. reality:** Tutorials often suggest SQL `AFTER UPDATE` triggers to keep denormalized tables synchronized automatically. In production, triggers run inside the caller's synchronous transaction. Updating 1 user row whose trigger updates 50,000 historical posts silently turns a 2 ms `UPDATE users` call into a 15-second lock-holding outage! Prefer:
+  - Explicit transactional updates for `1:1` counters.
+  - Async queues for unbounded fan-out.
 
 ## Code / Pseudocode Example
 
@@ -209,7 +253,9 @@ export async function syncAuthorHandleChunked(
 ### How This Code Works and Its Limitations
 
 - **Inputs & outputs:** `syncAuthorHandleChunked` receives an `AuthorRenamedEvent` carrying a monotonic `authorVersion` and returns the total updated rows across bounded chunks of `1,000` rows.
-- **Why structured this way:** Updating in bounded `1,000`-row batches prevents long-lived row locks, replication lag bursts, and transaction log bloat if a prolific author owns 200,000 posts. Including `AND author_version < $2` guarantees **idempotency** and **out-of-order safety**: if version 4 finishes before a delayed retry of version 3 arrives, version 3 updates zero rows and stops immediately.
+- **Why structured this way:**
+  - **Bounded batches:** updating in `1,000`-row batches prevents long-lived row locks, replication lag bursts, and transaction log bloat if a prolific author owns 200,000 posts.
+  - **Version check:** including `AND author_version < $2` guarantees **idempotency** and **out-of-order safety**. If version 4 finishes before a delayed retry of version 3 arrives, version 3 updates zero rows and stops immediately.
 - **Limitations:** While chunking progresses over several seconds, a feed query might momentarily show the author's old handle on older posts and new handle on newer posts (transient intra-feed inconsistency). Additionally, `author_id` must have an index on `(author_id, author_version)` or `(author_id)` so each `WITH target` chunk finds rows without sequential scanning.
 
 ## Common Mistakes and Misconceptions
@@ -220,12 +266,18 @@ Duplicating columns across five tables on day one guarantees update bugs, stale 
 
 - **Using `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY`:** Standard refreshes acquire an `ACCESS EXCLUSIVE` lock on the materialized view, blocking every read query while recomputing for minutes! Always add a unique index and use `REFRESH MATERIALIZED VIEW CONCURRENTLY` (or incremental rollup tables).
 - **Forgetting version guards on async denormalization:** Without a monotonic `source_version` or Lamport timestamp check, out-of-order message delivery permanently reverts denormalized rows back to stale values.
-- **Counting likes/views directly on a hot row without buffering:** Incrementing `UPDATE posts SET views = views + 1` on a viral post receiving 10k views/sec serializes writes into a global lock storm.
+- **Counting likes/views directly on a hot row without buffering:** Suppose a viral post receives 10k views/sec. Incrementing `UPDATE posts SET views = views + 1` serializes writes into a global lock storm.
 
 ## Failure Scenarios
 
-1. **Silent Counter Drift After Partial Failure:** An async worker increments `like_count` on `posts`, crashes before marking its queue offset complete, and re-consumes the message—double-counting `+1` permanently (`like_count` says 105 when only 80 `post_likes` exist). Mitigation: deduplicate via idempotency keys (`event_id` processed log) or compute incremental deltas from an authoritative event/table watermark plus periodic nightly reconciliation.
-2. **Database Trigger Deadlock / Latency Explosion:** A synchronous trigger on `users` tries to update `50,000` rows in `comments` during peak hours, holding locks for 20 seconds and colliding with concurrent comment edits (`40P01` deadlocks). Mitigation: never perform unbounded fan-out inside synchronous database triggers; offload multi-row propagation to chunked async workers.
+1. **Silent Counter Drift After Partial Failure:**
+   - **Cause:** an async worker increments `like_count` on `posts`, crashes before marking its queue offset complete, and re-consumes the message.
+   - **Effect:** it double-counts `+1` permanently (`like_count` says 105 when only 80 `post_likes` exist).
+   - **Mitigation:** deduplicate via idempotency keys (`event_id` processed log), or compute incremental deltas from an authoritative event/table watermark plus periodic nightly reconciliation.
+2. **Database Trigger Deadlock / Latency Explosion:**
+   - **Cause:** a synchronous trigger on `users` tries to update `50,000` rows in `comments` during peak hours.
+   - **Effect:** it holds locks for 20 seconds and collides with concurrent comment edits (`40P01` deadlocks).
+   - **Mitigation:** never perform unbounded fan-out inside synchronous database triggers. Offload multi-row propagation to chunked async workers.
 3. **Unindexed Denormalized Backfill Scan:** Running `UPDATE post_feed_view SET author_handle = ... WHERE author_id = $1` without an index on `author_id` triggers a full 50M-row table scan on every single profile rename! Mitigation: verify query plans (`EXPLAIN`) for every background propagation query, not just user-facing read APIs.
 
 ## Knowledge Checks
@@ -268,8 +320,10 @@ Duplicating columns across five tables on day one guarantees update bugs, stale 
   prompt="A video service receives 15,000 view events per second on a single trending viral video. Directly running `UPDATE videos SET view_count = view_count + 1 WHERE id = $1` fails under lock contention. Propose two architectural fixes and compare their trade-offs."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Fix 1 — Write-Behind Aggregation (In-Memory / Stream Batching):</strong> Increment counters in Redis (<code>HINCRBY</code>) or buffer view events in Kafka/Flink, flushing a single combined batch update (e.g., <code>SET view_count = view_count + 15000</code>) to PostgreSQL once per second. <em>Trade-off:</em> Reduces DB locks by 15,000x, at the risk of losing up to 1 second of un-flushed Redis views on sudden node crash unless backed by a durable stream.</p>
-    <p><strong>Fix 2 — Sharded Counter Rows in SQL:</strong> Create 100 shard rows <code>video_view_shards(video_id, shard_id, views)</code> and increment a random <code>shard_id = rand(0..99)</code> per batch/view, summing across the 100 rows on read or periodically compacting into <code>videos.view_count</code>. <em>Trade-off:</em> Keeps full ACID durability in SQL while multiplying lock parallelism by 100x, at the cost of reading/summing 100 rows (or caching the sum).</p>
+    <p><strong>Fix 1 — Write-Behind Aggregation (In-Memory / Stream Batching):</strong> Increment counters in Redis (<code>HINCRBY</code>) or buffer view events in Kafka/Flink. Flush a single combined batch update (e.g., <code>SET view_count = view_count + 15000</code>) to PostgreSQL once per second.</p>
+    <p><em>Trade-off:</em> Reduces DB locks by 15,000x. The risk is losing up to 1 second of un-flushed Redis views on sudden node crash unless backed by a durable stream.</p>
+    <p><strong>Fix 2 — Sharded Counter Rows in SQL:</strong> Create 100 shard rows <code>video_view_shards(video_id, shard_id, views)</code> and increment a random <code>shard_id = rand(0..99)</code> per batch/view. Sum across the 100 rows on read, or periodically compact into <code>videos.view_count</code>.</p>
+    <p><em>Trade-off:</em> Keeps full ACID durability in SQL while multiplying lock parallelism by 100x. The cost is reading/summing 100 rows (or caching the sum).</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

@@ -23,21 +23,83 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Everything reliable in a distributed system eventually needs a shared answer to one deceptively simple question: *what is the truth, and who is allowed to decide it?* Which node is the current leader? What is the next entry in the replicated log? Does this lock exist right now? When a cluster must speak with one voice despite crashed nodes, delayed messages, and network partitions, it is solving **consensus**.
+Everything reliable in a distributed system eventually needs a shared answer to one deceptively simple question: *what is the truth, and who is allowed to decide it?*
 
-You already know from [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem) that a majority quorum is the mechanism a CP system uses to keep the majority side writable and fence off the minority. This lesson explains *how* protocols built on that quorum actually work, and why an alarming theoretical result—the **FLP impossibility theorem**—does not prevent every production consensus system from functioning. Consensus is also the foundation for later lessons: [Leader Election](/courses/system-design/05-distributed-systems/leader-election) and [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks) are consensus in disguise, and [Distributed Transactions](/courses/system-design/05-distributed-systems/distributed-transactions) borrows the coordinator patterns defined here.
+- Which node is the current leader?
+- What is the next entry in the replicated log?
+- Does this lock exist right now?
+
+When a cluster must speak with one voice despite crashed nodes, delayed messages, and network partitions, it is solving **consensus**.
+
+You already know from [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem) that a majority quorum is the mechanism a CP system uses to keep the majority side writable and fence off the minority. This lesson explains two things:
+
+- *How* protocols built on that quorum actually work.
+- Why an alarming theoretical result, the **FLP impossibility theorem**, does not prevent every production consensus system from functioning.
+
+Consensus is also the foundation for later lessons:
+
+- [Leader Election](/courses/system-design/05-distributed-systems/leader-election) and [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks) are consensus in disguise.
+- [Distributed Transactions](/courses/system-design/05-distributed-systems/distributed-transactions) borrows the coordinator patterns defined here.
 
 ## The Problem Before the Solution
 
 Imagine a team building a metadata service that tracks which pod runs which job in a cluster. The service is a 5-node replicated key-value store. The first design is tempting: any node accepts writes and forwards them to all peers, async replication keeps everyone in sync, and majority quorums are "for databases."
 
-At 03:07 UTC a top-of-rack switch partitions the cluster into `{N1, N2}` and `{N3, N4, N5}`. Both sides are alive and both keep accepting writes. When the partition heals, the cluster holds two conflicting histories: `pod-42 runs on node-a` on one side, `pod-42 runs on node-b` on the other. No merge rule can fix this—the conflict is a *decision*, not a data diff.
+At 03:07 UTC a top-of-rack switch partitions the cluster into `{N1, N2}` and `{N3, N4, N5}`. Both sides are alive and both keep accepting writes.
 
-The team's second attempt adds a designated coordinator node that serializes all writes. But that coordinator is now a single point of failure: when it crashes, the cluster stalls. When they add an automatic "coordinator takeover," a slow GC pause makes the old coordinator look dead; a backup takes over while the old one is still alive, and the same two-writer corruption returns through the back door.
+When the partition heals, the cluster holds two conflicting histories: `pod-42 runs on node-a` on one side, `pod-42 runs on node-b` on the other. No merge rule can fix this. The conflict is a *decision*, not a data diff.
 
-The underlying problem is **consensus**: the five nodes need to agree on a single, ordered history of decisions—even though any node may crash at any moment, and messages may be dropped or delayed arbitrarily. This is not a niche problem. Configuration management, group membership, leader election, distributed locks, and fault-tolerant replicated logs are all instances of it. Solving it once, correctly, is what `etcd`, ZooKeeper, and every Raft-backed database actually sell.
+The team's second attempt adds a designated coordinator node that serializes all writes. But that coordinator is now a single point of failure: when it crashes, the cluster stalls.
+
+So they add an automatic "coordinator takeover." Then a slow GC pause makes the old coordinator look dead. A backup takes over while the old one is still alive, and the same two-writer corruption returns through the back door.
+
+The underlying problem is **consensus**. The five nodes need to agree on a single, ordered history of decisions. They must do so even though any node may crash at any moment, and messages may be dropped or delayed arbitrarily.
+
+This is not a niche problem. Configuration management, group membership, leader election, distributed locks, and fault-tolerant replicated logs are all instances of it. Solving it once, correctly, is what `etcd`, ZooKeeper, and every Raft-backed database actually sell.
 
 ## First-Principles Explanation
+
+```pixel
+title: Three out of five is enough
+c = client 0,1 Client
+l = server 1.4,1 Leader
+a = server 2.8,0 Node 2
+b = server 3.8,0.7 Node 3
+d = server 3.8,1.7 Node 4
+e = server 2.8,2.3 Node 5
+c -- l
+l -- a
+l -- b
+l -- d
+l -- e
+# The leader proposes | A client sends a change. The leader writes it down but does not call it final yet.
+c > l: x = 7
+@l warn "x=7, not final"
+# It asks the others | Copies go to all four followers. Two of them happen to be down.
+@d off "down"
+@e off "down"
+l > a: x = 7
++ l > b: x = 7
+# Three have it | Two followers confirm. With the leader that makes three of five, which is a majority.
+a > l: stored !ok
++ b > l: stored !ok
+@a ok "x=7"
+@b ok "x=7"
+@l ok "x=7, final"
+l > c: done !ok
+# Why a majority? | Any two groups of three out of five share at least one node. So the next leader's group always includes someone who remembers x = 7.
+@l off "crashes"
+@a ok "remembers x=7"
+@b ok "remembers x=7"
+@d none "back up"
+@e none ""
+# Nothing is lost | Node 2 wins the next election because its record is complete. It then brings the others up to date.
+@a accent "new leader"
+a > d: x = 7 !ok
++ a > e: x = 7 !ok
+@d ok "x=7"
+@e ok "x=7"
+```
 
 ### Defining the Consensus Problem
 
@@ -51,34 +113,55 @@ The distinction between safety and liveness is the single most important idea in
 
 ### FLP: Why Perfect Consensus Is Impossible
 
-In 1985, Michael Fischer, Nancy Lynch, and Michael Paterson proved a result that stunned the field: **in a fully asynchronous system, no deterministic consensus algorithm can guarantee termination if even one node may crash** (the FLP impossibility theorem).
+In 1985, Michael Fischer, Nancy Lynch, and Michael Paterson proved a result that stunned the field, the FLP impossibility theorem: **in a fully asynchronous system, no deterministic consensus algorithm can guarantee termination if even one node may crash**.
 
-The intuition is worth internalizing. In an asynchronous network there is *no bound on message delay*. A message may arrive in 1 ms or in 1 hour, and both observations are consistent with the sender being alive or crashed. Consider a system in a **bivalent state**—one where either of two decisions could still legally be the outcome. FLP shows an adversarial scheduler can keep the system bivalent forever: whenever a message might tip the system toward deciding, the adversary delays exactly that message, leaving the rest of the system in a state where the delay is indistinguishable from a crash. Since any protocol must pass through bivalent states to make progress, an adversary with control of timing can starve it indefinitely.
+The intuition is worth internalizing. In an asynchronous network there is *no bound on message delay*. A message may arrive in 1 ms or in 1 hour, and both observations are consistent with the sender being alive or crashed.
+
+Consider a system in a **bivalent state**, one where either of two decisions could still legally be the outcome. FLP shows an adversarial scheduler can keep the system bivalent forever:
+
+1. Some message might tip the system toward deciding.
+2. The adversary delays exactly that message.
+3. The rest of the system is left in a state where the delay is indistinguishable from a crash.
+
+Any protocol must pass through bivalent states to make progress. So an adversary with control of timing can starve it indefinitely.
 
 The key word is *deterministic* and the key assumption is *unbounded asynchrony*. FLP does not say consensus is impossible in practice—it says a specific guarantee cannot be achieved under a specific (pessimistic) system model. Real systems escape FLP by relaxing exactly those assumptions:
 
 - **Partial synchrony:** Real networks are asynchronous most of the time, but mostly stable. Protocols (starting with Paxos) guarantee termination only when an *eventually stable period* occurs—bounds on message delay eventually hold long enough to finish a round. Safety holds always; liveness holds eventually.
 - **Randomization:** Randomized election timeouts (as in Raft) mean the adversary cannot deterministically force collisions; live-lock probabilities collapse toward zero without assuming any timing bound. Randomization formally sidesteps FLP because FLP covers deterministic algorithms.
-- **Unreliable failure detectors:** Rather than "knowing" a node crashed (impossible), nodes *suspect* peers based on timeouts—possibly wrongly—and the protocol is designed so that wrong suspicions cost a delay, never a safety violation.
+- **Unreliable failure detectors:** "Knowing" a node crashed is impossible. Instead, nodes *suspect* peers based on timeouts, possibly wrongly. The protocol is designed so that wrong suspicions cost a delay, never a safety violation.
 
 <Callout type="info" title="How FLP Shapes Every Protocol You Will Meet">
-FLP explains the recurring design pattern in consensus protocols: safety properties are enforced with logical arguments (terms, quorums, log matching) that require no timing at all, while liveness is achieved with timing assumptions (timeouts) that may occasionally fail and simply cause a retry. When you read "Raft guarantees safety unconditionally but liveness only under partial synchrony," that sentence is a direct descendant of FLP.
+FLP explains the recurring design pattern in consensus protocols:
+
+- **Safety properties** are enforced with logical arguments (terms, quorums, log matching) that require no timing at all.
+- **Liveness** is achieved with timing assumptions (timeouts) that may occasionally fail and simply cause a retry.
+
+When you read "Raft guarantees safety unconditionally but liveness only under partial synchrony," that sentence is a direct descendant of FLP.
 </Callout>
 
 ### Majority Quorums and the `2f + 1` Rule
 
 Consensus protocols tolerate `f` crash failures using a cluster of `N = 2f + 1` nodes, because decisions require a **majority quorum** of `Q = floor(N / 2) + 1` acknowledgments. Two mathematical facts make this work (developed in detail in the [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem) lesson):
 
-1. **Quorum intersection:** Any two majorities share at least one node (`Q + Q = 2 * (floor(N/2) + 1)` which always exceeds `N`), so a decision certified by one majority is always visible to the next.
+1. **Quorum intersection:** Any two majorities share at least one node, because `Q + Q = 2 * (floor(N/2) + 1)` always exceeds `N`. So a decision certified by one majority is always visible to the next.
 2. **Partition fencing:** Only the majority side of a partition can reach `Q`; the minority side cannot decide anything, which is exactly the CP behavior you expect—consistency is preserved by refusing minority writes.
 
-This is why production consensus clusters are sized **3, 5, or 7**: `N = 3` tolerates `f = 1` failure, `N = 5` tolerates `f = 2`, and `N = 7` tolerates `f = 3`. An even-sized cluster buys nothing (an `N = 4` cluster still tolerates only one failure) while creating 2-vs-2 partitions where *neither* side can make progress.
+This is why production consensus clusters are sized **3, 5, or 7**:
+
+- `N = 3` tolerates `f = 1` failure.
+- `N = 5` tolerates `f = 2`.
+- `N = 7` tolerates `f = 3`.
+
+An even-sized cluster buys nothing (an `N = 4` cluster still tolerates only one failure). It also creates 2-vs-2 partitions where *neither* side can make progress.
 
 ### Raft: Leader Election with Terms and Votes
 
 Raft (Ongaro and Ousterhout, 2014) is the consensus protocol you will most often meet in production: `etcd`, HashiCorp Consul, CockroachDB, TiDB, and Kafka's KRaft controller all use it. Raft was deliberately designed for *understandability*—its paper is worth reading end-to-end because the protocol is decomposable into three independent sub-problems.
 
-Raft's fundamental safety device is the **term**—a monotonically increasing logical clock, functioning as a logical epoch. Every term has at most one leader. Terms make stale leaders harmless: a leader that has been superseded (a higher term exists) discovers it on the next message exchange and immediately steps down. Note that terms are *logical*, not wall-clock based—no clock synchronization is required.
+Raft's fundamental safety device is the **term**, a monotonically increasing logical clock that functions as a logical epoch. Every term has at most one leader.
+
+Terms make stale leaders harmless. A leader that has been superseded (a higher term exists) discovers it on the next message exchange and immediately steps down. Note that terms are *logical*, not wall-clock based, so no clock synchronization is required.
 
 **State on every node:** `currentTerm`, `votedFor` (the candidate it voted for this term—persisted to disk), its log, and `commitIndex` (the index of the latest entry known to be committed on a majority).
 
@@ -86,7 +169,11 @@ Raft's fundamental safety device is the **term**—a monotonically increasing lo
 
 1. All nodes start as **followers**. Each follower keeps a randomized **election timeout** (typically 150–300 ms). If a follower receives a valid heartbeat (an empty `AppendEntries` message) from a leader before the timeout fires, it stays a follower.
 2. When the timeout fires, the follower becomes a **candidate**: it increments its term, votes for itself, persists `votedFor`, and sends `RequestVote` RPCs to all peers.
-3. A node grants a vote in a given term **only once** (first-come-first-served within that term) and only to a candidate whose log is **at least as up-to-date** as its own (the *election restriction*: compare the term of the last log entry first, then the length). This rule guarantees that a new leader always holds every entry ever committed—no elected leader can be missing decisions its peers already rely on.
+3. A node grants a vote in a given term under two conditions:
+   - It votes **only once** (first-come-first-served within that term).
+   - The candidate's log is **at least as up-to-date** as its own. This is the *election restriction*: compare the term of the last log entry first, then the length.
+
+   This rule guarantees that a new leader always holds every entry ever committed. No elected leader can be missing decisions its peers already rely on.
 4. A candidate receiving **votes from a majority** becomes the **leader** and immediately sends heartbeats to assert authority.
 5. If a candidate sees a term higher than its own, it reverts to follower. If the timeout fires again (a split vote—two candidates each got a minority), it starts a new term and tries again.
 
@@ -99,21 +186,39 @@ Raft models the state machine as a **replicated log**: the leader owns the singl
 1. A client command goes to the leader, which **appends the entry to its own log** (persisted to disk) and forwards `AppendEntries` to followers.
 2. Each follower checks **log matching**: the entry must attach to the follower's log exactly where the leader says (matching preceding index *and* term). If there is a conflict—leftover entries from an old leader—the follower **truncates** the conflicting tail and accepts the leader's entries. The leader's log is the only truth; followers never invent entries.
 3. When a **majority** (including the leader itself) has persisted the entry, the leader marks it **committed**: it advances `commitIndex` and applies the entry to its state machine. The client receives its acknowledgment only now—so an acknowledged write is durable on a quorum, even if the leader dies immediately afterward.
-4. Followers learn of the commit via subsequent `AppendEntries` messages and apply the entry too. Commit is *transitive*: any entry prior to a committed entry in the same leader's log is also committed, and only an entry from the *current* term may advance `commitIndex` directly (this subtlety preserves correctness across leader changes).
+4. Followers learn of the commit via subsequent `AppendEntries` messages and apply the entry too. Commit is *transitive*: any entry prior to a committed entry in the same leader's log is also committed. Only an entry from the *current* term may advance `commitIndex` directly. This subtlety preserves correctness across leader changes.
 
 Because any majority includes at least one node from the previous commit quorum, and the election restriction guarantees a new leader has all committed entries, a committed entry can never vanish. That single chain of reasoning—quorum intersection plus election restriction plus log matching—is Raft's entire safety story.
 
 <Callout type="info" title="Linearizable Reads Still Cost Something">
-Writes are straightforwardly safe, but naive leader reads are subtly wrong: a newly elected leader may not yet know all committed entries. Raft-based systems therefore either (a) have the leader confirm its leadership with a quorum round-trip before answering reads, or (b) serve reads under a short lease renewed by heartbeats. This is the exact mechanism the [Failover](/courses/system-design/05-distributed-systems/failover) lesson builds on for quorum-leased reads.
+Writes are straightforwardly safe, but naive leader reads are subtly wrong: a newly elected leader may not yet know all committed entries. Raft-based systems therefore do one of two things:
+
+- **(a)** The leader confirms its leadership with a quorum round-trip before answering reads.
+- **(b)** The leader serves reads under a short lease renewed by heartbeats.
+
+This is the exact mechanism the [Failover](/courses/system-design/05-distributed-systems/failover) lesson builds on for quorum-leased reads.
 </Callout>
 
 ### Paxos and Zab: The Same Problem, Different Shapes
 
-**Paxos** (Lamport, 1998) is the classic consensus algorithm and the intellectual ancestor of the field. A **proposer** picks a ballot number `n` and asks a majority of **acceptors** to promise not to accept lower-numbered ballots (`prepare`/`promise`); any acceptor that has already accepted a value reports it, and the proposer must re-propose the highest-numbered accepted value it saw (`accept`/`accepted`). Once a majority accepts, the value is **chosen** and **learners** are notified. The safety core is that quorum intersection forces any new proposer to discover and carry forward any value the previous majority might have chosen.
+**Paxos** (Lamport, 1998) is the classic consensus algorithm and the intellectual ancestor of the field. It works in these steps:
+
+1. A **proposer** picks a ballot number `n` and asks a majority of **acceptors** to promise not to accept lower-numbered ballots (`prepare`/`promise`).
+2. Any acceptor that has already accepted a value reports it.
+3. The proposer must re-propose the highest-numbered accepted value it saw (`accept`/`accepted`).
+4. Once a majority accepts, the value is **chosen** and **learners** are notified.
+
+The safety core is quorum intersection. It forces any new proposer to discover and carry forward any value the previous majority might have chosen.
 
 **Multi-Paxos** extends this to logs by electing a stable leader that skips repeated `prepare` rounds, amortizing the cost. Multi-Paxos is deliberately underspecified—implementers must add log reconciliation, member changes, and snapshotting themselves—which is exactly the gap Raft was designed to fill with an explicit, specified log and leader.
 
-**Zab** (ZooKeeper Atomic Broadcast) is the protocol inside Apache ZooKeeper. It uses a similar shape: an **epoch** number plays the role of Raft's term, a leader is elected, followers sync their transaction logs to the leader's history, and then all writes are broadcast in order (the two phases are *discovery/synchronization*, then *broadcast*). Functionally, Zab, Raft, and Multi-Paxos belong to the same family: quorum-certified, leader-driven, replicated-log protocols in which a monotonic epoch/term fences stale leaders.
+**Zab** (ZooKeeper Atomic Broadcast) is the protocol inside Apache ZooKeeper. It uses a similar shape:
+
+- An **epoch** number plays the role of Raft's term.
+- A leader is elected, and followers sync their transaction logs to the leader's history.
+- All writes are then broadcast in order. (The two phases are *discovery/synchronization*, then *broadcast*.)
+
+Functionally, Zab, Raft, and Multi-Paxos belong to the same family. They are quorum-certified, leader-driven, replicated-log protocols in which a monotonic epoch/term fences stale leaders.
 
 ## Practical Worked Examples
 
@@ -159,7 +264,11 @@ This is precisely why Raft commits on majority, not on all replicas.
 </Calculation>
 
 <WorkedExample title="Why the Election Restriction Prevents Committed-Data Loss">
-Suppose a 5-node cluster commits entry at index 7 in term 3 on nodes \{L, F1, F2\}, then the leader and F3 crash. The survivors are F1, F2, F4, F5; only F1 and F2 hold index 7. If F4 (whose log stops at index 5) could win the election, the cluster would be led by a node missing committed data—an acknowledged write would vanish. The election restriction blocks this: F4's last log entry is (term 2, index 5), and any candidate with a last entry of (term 3, index 7)—or even (term 3, index 6)—outranks it. Only F1 or F2 can collect a majority, so committed index 7 is guaranteed present on the new leader. F4 then receives the missing entries during catch-up.
+Suppose a 5-node cluster commits entry at index 7 in term 3 on nodes \{L, F1, F2\}, then the leader and F3 crash. The survivors are F1, F2, F4, F5. Only F1 and F2 hold index 7.
+
+**The danger:** if F4 (whose log stops at index 5) could win the election, the cluster would be led by a node missing committed data. An acknowledged write would vanish.
+
+**How the election restriction blocks this:** F4's last log entry is (term 2, index 5). Any candidate with a last entry of (term 3, index 7), or even (term 3, index 6), outranks it. Only F1 or F2 can collect a majority, so committed index 7 is guaranteed present on the new leader. F4 then receives the missing entries during catch-up.
 </WorkedExample>
 
 ## Step-by-Step Walkthrough
@@ -169,9 +278,12 @@ Walk through a full failure cycle in a 5-node Raft cluster (`N1..N5`) and reason
 1. **Steady state:** `N1` is leader in term 7, heartbeats every 50 ms; all followers reset their randomized election timers (150–300 ms) on each heartbeat.
 2. **Leader crash:** `N1` powers off at `t=0`. Heartbeats stop. Between roughly 150 ms and 300 ms, followers' timers fire; say `N3` fires first (its random timeout was 170 ms).
 3. **Election:** `N3` increments to term 8, persists `votedFor = N3`, and sends `RequestVote`. `N2`, `N4`, `N5` compare their logs against `N3`'s; if `N3`'s log is at least as up-to-date (and they have not yet voted in term 8), each grants one vote. With 3 of 5 votes, `N3` becomes leader for term 8.
-4. **Recovery of followers:** `N3` sends heartbeats carrying its `prevLogIndex`/`prevLogTerm`. `N4`, whose log diverged earlier (leftover uncommitted entries from term 6), fails log matching; `N3` detects the mismatch by decrementing `nextIndex` per follower and resends, and `N4` truncates its conflicting tail and resynchronizes.
+4. **Recovery of followers:** `N3` sends heartbeats carrying its `prevLogIndex`/`prevLogTerm`.
+   - `N4`'s log diverged earlier (leftover uncommitted entries from term 6), so it fails log matching.
+   - `N3` detects the mismatch, decrements `nextIndex` per follower, and resends.
+   - `N4` truncates its conflicting tail and resynchronizes.
 5. **Client impact window:** between the crash and the new leader's first commit, writes fail or block—typically well under one second. Reads that require linearizability also wait (or fall back to stale mode), an availability cost you already recognize from the CP behavior in [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem).
-6. **Zombie old leader:** if `N1` comes back mid-term-8 and briefly behaves as leader (term 7), the first message exchange reveals the higher term and `N1` immediately steps down to follower—terms make stale authority self-extinguishing.
+6. **Zombie old leader:** Suppose `N1` comes back mid-term-8 and briefly behaves as leader (term 7). The first message exchange reveals the higher term, and `N1` immediately steps down to follower. Terms make stale authority self-extinguishing.
 
 ## Architecture Diagram
 
@@ -209,6 +321,7 @@ sequenceDiagram
   Note over N3: "Majority durable -> commitIndex = 13"
   N3-->>C: "200 OK (committed)"
 ```
+
 </ArchitectureDiagram>
 
 ### Component Responsibilities and Behavior
@@ -216,7 +329,9 @@ sequenceDiagram
 - **Leader:** sole serializer of the log; appends, replicates, tracks `nextIndex`/`matchIndex` per follower, advances `commitIndex` on majority ack, and answers clients only after quorum durability.
 - **Followers:** grant at most one vote per term, enforce log matching, truncate conflicting tails, and apply entries as `commitIndex` advances. A follower that stops hearing from a leader times out and becomes a candidate.
 - **Candidates:** drive elections with randomized timers; must step down instantly upon seeing a higher term.
-- **Scaling and failure behavior:** adding 2 nodes raises the tolerable failure count by 1 (never add nodes one at a time—`N = 4` adds no fault tolerance over `N = 3`); a minority partition makes no progress by design, and heals with automatic log reconciliation on reconnection.
+- **Scaling and failure behavior:**
+  - Adding 2 nodes raises the tolerable failure count by 1. Never add nodes one at a time: `N = 4` adds no fault tolerance over `N = 3`.
+  - A minority partition makes no progress by design. It heals with automatic log reconciliation on reconnection.
 
 ## Engineering Trade-Offs
 
@@ -241,8 +356,10 @@ Notice the pattern across the first three rows: the differences are about *engin
 
 - **Verified: Kubernetes and `etcd`.** The Kubernetes control plane stores all cluster state in `etcd`, a Raft-backed key-value store. When you hear "Kubernetes is unavailable if etcd loses quorum," that is Raft refusing to elect a leader without a majority—CP behavior in production.
 - **Verified: Kafka's KRaft mode.** Since Kafka 3.3 (and with ZooKeeper removed in Kafka 4.0), the Kafka controller quorum runs Raft directly (the KRaft protocol) instead of relying on ZooKeeper, making the metadata log itself consensus-replicated.
-- **Verified: ZooKeeper's Zab.** Apache ZooKeeper coordinates Hadoop, Kafka (legacy), and Solr clusters with a Zab-replicated transaction log; its zxid encodes an epoch and a counter, the epoch playing the same fencing role as a Raft term.
-- **Verified: Google Spanner and Chubby.** Spanner stores each tablet's data in a Paxos group and commits cross-group transactions with two-phase commit over those groups (covered in [Distributed Transactions](/courses/system-design/05-distributed-systems/distributed-transactions)); Chubby, Google's lock service, is a Paxos-replicated store with sequencer tokens—the ancestor of the fencing tokens in [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks).
+- **Verified: ZooKeeper's Zab.** Apache ZooKeeper coordinates Hadoop, Kafka (legacy), and Solr clusters with a Zab-replicated transaction log. Its zxid encodes an epoch and a counter. The epoch plays the same fencing role as a Raft term.
+- **Verified: Google Spanner and Chubby.**
+  - Spanner stores each tablet's data in a Paxos group. It commits cross-group transactions with two-phase commit over those groups (covered in [Distributed Transactions](/courses/system-design/05-distributed-systems/distributed-transactions)).
+  - Chubby, Google's lock service, is a Paxos-replicated store with sequencer tokens. These are the ancestor of the fencing tokens in [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks).
 - **Verified: CockroachDB and TiDB.** Both scale by running *thousands of independent Raft groups*, one per table range; consensus operates at range granularity, not cluster-wide.
 
 ## Code / Pseudocode Example
@@ -292,14 +409,16 @@ class RaftNode {
 
 ### How This Code Works and Its Limitations
 
-- **Inputs and outputs:** `handleRequestVote` receives the candidate's term, id, and last log entry, and returns whether the vote was granted plus the receiver's current term (which the candidate uses to step down if it is stale).
+- **Inputs and outputs:** `handleRequestVote` receives the candidate's term, id, and last log entry. It returns whether the vote was granted plus the receiver's current term. The candidate uses that term to step down if it is stale.
 - **Design rationale:** the three checks—term demotion, log up-to-dateness, one-vote-per-term—are the entire safety core of Raft elections. A quorum of votes under these rules guarantees a unique leader per term whose log contains every committed entry.
 - **Limitations:** this sketch omits persistence of `currentTerm`/`votedFor` (a node that crashes and forgets its vote could double-vote and break safety), log truncation on conflicting AppendEntries, randomized election timers, and commit-index propagation. Real deployments use mature libraries rather than hand-rolled consensus.
 
 ## Common Mistakes and Misconceptions
 
 <Warning title="Believing FLP Makes Consensus Pointless or Impossible">
-FLP rules out one specific guarantee—deterministic termination under fully asynchronous timing with even one crash. It does not make consensus useless: every production protocol provides unconditional safety and practical liveness under partial synchrony. Misreading FLP as "consensus is impossible" leads teams to ship unsynchronized failover logic, which is exactly the unsafe behavior FLP-aware protocols were designed to prevent.
+FLP rules out one specific guarantee: deterministic termination under fully asynchronous timing with even one crash. It does not make consensus useless. Every production protocol provides unconditional safety and practical liveness under partial synchrony.
+
+Misreading FLP as "consensus is impossible" leads teams to ship unsynchronized failover logic. That is exactly the unsafe behavior FLP-aware protocols were designed to prevent.
 </Warning>
 
 <Warning title="Deploying Even-Sized or Split-AZ-Unaware Quorums">
@@ -314,8 +433,16 @@ A 4-node consensus cluster tolerates only one failure (same as 3 nodes) and dead
 
 1. **Split vote livelock (rare but real):** three followers' timers fire nearly simultaneously in a 5-node cluster, each collecting one vote plus its own—no majority. Randomized timeouts resolve it on the next round; if you disable randomization (hardcoded timeout), this can repeat indefinitely. **Detect** via election-count metrics; **remediate** by widening the timeout spread.
 2. **Quorum loss under a partition:** a 3-node cluster in `{A | B, C}` loses the single node A—now no side has quorum and the cluster halts writes (safety preserved, liveness sacrificed). **Detect** via leader-lease metrics; **remediate** by restoring connectivity or adding nodes to regain an odd majority across remaining failure domains.
-3. **Stale-leader writes during an asymmetric partition:** an old leader reachable by some clients (but not by any majority) accepts a write, replicates to zero followers, and cannot commit it. Its own entry is uncommitted garbage; when the partition heals, log matching truncates it. **Detect** via commit-latency divergence; **remediate** with client-facing errors on uncommitted writes and timeouts, never acknowledging before quorum durability.
-4. **Disk-full follower divergence:** a follower that cannot fsync starts rejecting entries while still participating in votes. Its log falls behind and the election restriction correctly disqualifies it from leadership, but the cluster's write availability now hangs on the remaining pair. **Detect** via `matchIndex` lag alerting; **remediate** by replacing the node (Raft supports this via joint-consensus membership changes).
+3. **Stale-leader writes during an asymmetric partition:**
+   - **Cause:** an old leader reachable by some clients (but not by any majority) accepts a write, replicates to zero followers, and cannot commit it.
+   - **Effect:** its own entry is uncommitted garbage. When the partition heals, log matching truncates it.
+   - **Detect** via commit-latency divergence.
+   - **remediate** with client-facing errors on uncommitted writes and timeouts, never acknowledging before quorum durability.
+4. **Disk-full follower divergence:**
+   - **Cause:** a follower that cannot fsync starts rejecting entries while still participating in votes.
+   - **Effect:** its log falls behind and the election restriction correctly disqualifies it from leadership. The cluster's write availability now hangs on the remaining pair.
+   - **Detect** via `matchIndex` lag alerting.
+   - **remediate** by replacing the node (Raft supports this via joint-consensus membership changes).
 
 ## Knowledge Checks
 
@@ -334,7 +461,9 @@ A 4-node consensus cluster tolerates only one failure (same as 3 nodes) and dead
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B.</strong></p>
-    <p>Index 9 was committed on <code>N1, N2, N3</code>, so every possible election majority (any 3 of the 5 nodes) must include at least one of <code>N2, N3</code> (since <code>N1</code> and <code>N4</code> crashed, any majority among survivors is drawn from <code>N2, N3, N5</code> and must include <code>N2</code> or <code>N3</code>). Whoever wins, the election restriction ensures the winner's log is at least as up-to-date as every voter's log—so a node missing index 9 cannot collect a majority. Quorum intersection (the same property analyzed in the CAP lesson) plus the election restriction jointly guarantee committed entries survive every crash set the cluster was sized to tolerate.</p>
+    <p><strong>Quorum intersection:</strong> index 9 was committed on <code>N1, N2, N3</code>. Every possible election majority is any 3 of the 5 nodes. Since <code>N1</code> and <code>N4</code> crashed, any majority among survivors is drawn from <code>N2, N3, N5</code>, so it must include <code>N2</code> or <code>N3</code>.</p>
+    <p><strong>Election restriction:</strong> whoever wins, the winner's log is at least as up-to-date as every voter's log. So a node missing index 9 cannot collect a majority.</p>
+    <p>Together, these two properties guarantee committed entries survive every crash set the cluster was sized to tolerate. (Quorum intersection is the same property analyzed in the CAP lesson.)</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -345,8 +474,14 @@ A 4-node consensus cluster tolerates only one failure (same as 3 nodes) and dead
   prompt="FLP proves deterministic consensus cannot guarantee termination in a fully asynchronous system with one crash. Name the three mechanisms real protocols use to 'dodge' FLP, and explain why none of them weakens safety."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>Real systems escape FLP by relaxing its assumptions: (1) <strong>partial synchrony</strong>—protocols require only that an eventually-stable period with bounded message delays occurs, which real networks provide almost always; (2) <strong>randomization</strong>—randomized election timeouts make candidate collisions probabilistically vanish, and FLP's proof covers only deterministic algorithms; (3) <strong>unreliable failure detectors</strong>—nodes act on timeout-based <em>suspicions</em> that may be wrong, and the protocol is built so a wrong suspicion merely delays progress.</p>
-    <p>None of these touches safety because quorum intersection and term/ballot fencing are <em>logical</em> arguments that hold under any message timing: a minority can never reach quorum, and a stale term can never win a vote. FLP is a statement about liveness only—so the dodges adjust exactly and only the liveness side of the guarantee.</p>
+    <p>Real systems escape FLP by relaxing its assumptions:</p>
+    <ol>
+      <li><strong>partial synchrony</strong>: protocols require only that an eventually-stable period with bounded message delays occurs. Real networks provide this almost always.</li>
+      <li><strong>randomization</strong>: randomized election timeouts make candidate collisions probabilistically vanish. FLP's proof covers only deterministic algorithms.</li>
+      <li><strong>unreliable failure detectors</strong>: nodes act on timeout-based <em>suspicions</em> that may be wrong. The protocol is built so a wrong suspicion merely delays progress.</li>
+    </ol>
+    <p>None of these touches safety, because quorum intersection and term/ballot fencing are <em>logical</em> arguments that hold under any message timing. A minority can never reach quorum, and a stale term can never win a vote.</p>
+    <p>FLP is a statement about liveness only. So the dodges adjust exactly and only the liveness side of the guarantee.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -358,7 +493,11 @@ A 4-node consensus cluster tolerates only one failure (same as 3 nodes) and dead
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>Surviving two simultaneous failures needs <code>f = 2</code>, so <code>N = 2f + 1 = 5</code> nodes with quorum <code>Q = 3</code>. Place them <code>2 + 2 + 1</code> across the three AZs.</p>
-    <p>If the single-node AZ fails, the remaining 4 nodes (2+2) still form quorum <code>3 ≤ 4</code>, so the cluster continues committing writes while you replace the lost node. The placement also survives any one of the two-node AZs failing (2 survivors + 1 = 3 = quorum). Had you placed 3+1+1, losing the 3-node AZ would leave only 2 nodes—below quorum—and the cluster would halt writes (safe, but unavailable) exactly when you needed it most.</p>
+    <ul>
+      <li><strong>The single-node AZ fails:</strong> the remaining 4 nodes (2+2) still form quorum <code>3 ≤ 4</code>. The cluster continues committing writes while you replace the lost node.</li>
+      <li><strong>Any one of the two-node AZs fails:</strong> 2 survivors + 1 = 3 = quorum, so the placement survives this too.</li>
+      <li><strong>Had you placed 3+1+1:</strong> losing the 3-node AZ would leave only 2 nodes, below quorum. The cluster would halt writes (safe, but unavailable) exactly when you needed it most.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -369,7 +508,8 @@ A 4-node consensus cluster tolerates only one failure (same as 3 nodes) and dead
   prompt="A 7-node Raft cluster has a 2 ms same-region RTT and 1 ms fsync latency. Compute the happy-path commit latency for one client write, and then compute how many nodes may crash before the cluster can no longer commit new writes."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Commit latency:</strong> leader fsync (1 ms) + one round-trip to the fastest majority (2 ms) + follower fsync overlaps the reply (1 ms) = roughly <code>1 + 2 + 1 = 4 ms</code> until the leader observes majority durability. For <code>N = 7</code>, quorum is <code>Q = floor(7/2) + 1 = 4</code>, so the leader waits for only the 3 fastest of 6 followers—stragglers stay off the critical path.</p>
+    <p><strong>Commit latency:</strong> leader fsync (1 ms) + one round-trip to the fastest majority (2 ms) + follower fsync overlaps the reply (1 ms) = roughly <code>1 + 2 + 1 = 4 ms</code> until the leader observes majority durability.</p>
+    <p>For <code>N = 7</code>, quorum is <code>Q = floor(7/2) + 1 = 4</code>. The leader waits for only the 3 fastest of 6 followers, so stragglers stay off the critical path.</p>
     <p><strong>Fault tolerance:</strong> <code>f = N - Q = 7 - 4 = 3</code> simultaneous crashes. On the 4th crashed node, only 3 remain, which is below quorum, and the cluster stops committing (it remains safe and read-available only in stale/lease modes depending on implementation).</p>
   </ExpandableAnswer>
 </PracticeQuestion>

@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useId, useState } from "react";
+import { createPortal } from "react-dom";
 import { Maximize2, Minimize2, AlertTriangle } from "lucide-react";
 import { useTheme } from "@/components/providers/theme-provider";
 import { usePresence } from "@/components/motion/use-presence";
+import { colorizeDiagram } from "@/lib/mermaid-colors";
 import { cn } from "@/lib/utils";
 
 /** Mermaid needs concrete colours, so these mirror the tokens in globals.css. */
@@ -42,6 +44,9 @@ const DIAGRAM_COLORS = {
   },
 };
 
+/** Accent and amber, for bars and lines in charts. */
+const CHART_COLORS = { dark: "#6aabff, #f0b04f", light: "#1d63d8, #a35200" };
+
 /** Wide diagrams scroll instead of shrinking below this share of natural size. */
 const MIN_SCALE = 0.75;
 
@@ -77,6 +82,7 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
           themeVariables: {
             darkMode: theme === "dark",
             ...DIAGRAM_COLORS[theme],
+            xyChart: { plotColorPalette: CHART_COLORS[theme] },
           },
           fontFamily:
             'var(--font-sans), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
@@ -92,7 +98,7 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
         const cleanChart = chart.trim();
         const result = await mermaid.render(`${safeId}-${theme}`, cleanChart);
         if (!cancelled) {
-          setSvg(result.svg);
+          setSvg(colorizeDiagram(result.svg));
           setError(null);
         }
       } catch (err) {
@@ -186,7 +192,8 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
   return (
     <>
       {diagramCanvas}
-      {dialog.mounted ? (
+      {/* On the body, so the content panel cannot clip it behind the sidebar. */}
+      {dialog.mounted ? createPortal(
         <div
           role="dialog"
           data-open={expanded}
@@ -217,7 +224,8 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
               dangerouslySetInnerHTML={{ __html: svg }}
             />
           </div>
-        </div>
+        </div>,
+        document.body,
       ) : null}
     </>
   );

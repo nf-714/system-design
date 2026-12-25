@@ -24,7 +24,7 @@ After completing this lesson, you will be able to:
 
 Network packets drop, TLS handshakes reset, container pods roll during deployments, and cloud load balancers occasionally return `503 Service Unavailable` for a few hundred milliseconds. Because individual requests in distributed systems encounter transient glitches constantly, automatic **client retries** are one of the highest-leverage ways to turn a `99.9%` unreliable hop into `99.999%` perceived reliability.
 
-Yet poorly implemented retries are equally famous for causing total production meltdowns. When a downstream database slows down under heavy load, naive immediate retries keep hammering an already-drowning service with `3×`, `10×`, or `64×` traffic—locking the entire system into a **metastable retry storm** that persists even after the original traffic spike ends.
+Yet poorly implemented retries are equally famous for causing total production meltdowns. When a downstream database slows down under heavy load, naive immediate retries keep hammering an already-drowning service with `3×`, `10×`, or `64×` traffic. This locks the entire system into a **metastable retry storm** that persists even after the original traffic spike ends.
 
 ## The Problem Before the Solution
 
@@ -33,7 +33,7 @@ Imagine an online storefront serving `2,000 QPS` through a four-service call cha
 At `19:00:00`, `Ledger DB` pauses for 1.5 seconds due to a storage checkpoint, causing 50% of its responses to time out:
 
 1. **Multiplicative retry explosion:** When `Ledger DB` fails a call, `Inventory` retries 3 times (`4` attempts). After `Inventory` times out, `Checkout` retries `Inventory` 3 times (`4 × 4 = 16` Ledger calls). Finally, `API Gateway` retries `Checkout` 3 times (`4 × 4 × 4 = 64` Ledger attempts for *one* customer click!).
-2. **Synchronized wave collisions:** Even when an engineer swaps `0 ms` delay for fixed exponential delays (`100 ms, 200 ms, 400 ms`), all `1,000` requests that timed out at `t = 0` wake up together at `t = 100 ms`, slam the DB simultaneously, fail again, and collide again at `t = 300 ms`.
+2. **Synchronized wave collisions:** Suppose an engineer swaps `0 ms` delay for fixed exponential delays (`100 ms, 200 ms, 400 ms`). All `1,000` requests that timed out at `t = 0` still wake up together at `t = 100 ms`. They slam the DB simultaneously, fail again, and collide again at `t = 300 ms`.
 3. **Metastable self-inflicted DDoS:** Even when user traffic drops back down to `1,000 QPS`, the amplified backlog keeps `Ledger DB` pinned at 100% CPU indefinitely until engineers kill traffic manually.
 4. **Silent double-charges:** Because `POST /payments/charge` lacked an idempotency key on two legacy endpoints, retrying timed-out requests charges unlucky customers twice.
 
@@ -70,15 +70,52 @@ However, deterministic `ceiling_i` keeps every client in the same cohort locked 
    `sleep = min(capMs, random(baseMs, prevSleep * 3))`
    Avoids deterministic powers of 2 completely, performing comparably to Full Jitter.
 
+```pixel
+title: Retrying without a stampede
+a = client 0,0 Client 1
+b = client 0,1.1 Client 2
+c = client 0,2.2 Client 3
+s = server 2.2,1.1 Server
+a -- s
+b -- s
+c -- s
+# The server stumbles | All three clients fail at the same moment.
+a > s !bad
++ b > s !bad
++ c > s !bad
+@s bad "overloaded"
+# Retrying at once makes it worse | The server is trying to recover, and gets hit again by everybody.
+a > s: again !bad
++ b > s: again !bad
++ c > s: again !bad
+# Waiting longer helps a little | With backoff they wait 1, 2, then 4 seconds. But they still wait the same time, so they return together.
+@a warn "wait 2 s"
+@b warn "wait 2 s"
+@c warn "wait 2 s"
+a > s !warn
++ b > s !warn
++ c > s !warn
+# Add randomness | Each client waits a random time. The crowd becomes a trickle and the server can breathe.
+@a ok "wait 0.4 s"
+@b ok "wait 1.1 s"
+@c ok "wait 1.7 s"
+@s ok "recovering"
+a > s !ok
+b > s !ok
+c > s !ok
+# Know when to stop | Limit how many retries are allowed in total. If the server is truly down, more attempts only slow its return.
+@s accent "retry budget"
+```
+
 ### 3. Retry Budgets and Single-Layer Retries
 
 Jitter spreads retries over *time*, but if a dependency is completely down for 60 seconds, retries still add extra total requests! Production architectures apply two defenses:
 
 - **Retry at a Single Layer (Usually the Edge / Immediate Caller):** Avoid retrying at every intermediate hop (`A -> B -> C -> D`). If `D` fails, let `C` report failure fast (or retry once locally on transient socket reset) and govern end-to-end retries at one outer orchestrator.
-- **Retry Budgets (Adaptive Token Bucket / Ratio Cap):** Cap fleet-wide retries at, say, **`10–20%`** of normal request volume (for example, Envoy / Linkerd retry budgets or Google SRE's client-side retry token bucket where each success deposits `+0.1` tokens and each retry withdraws `-1.0` token). Once the downstream fails broadly and the token bucket drains, retries **stop immediately**—preventing metastable collapse!
+- **Retry Budgets (Adaptive Token Bucket / Ratio Cap):** Cap fleet-wide retries at, say, **`10–20%`** of normal request volume. Examples are Envoy / Linkerd retry budgets, or Google SRE's client-side retry token bucket where each success deposits `+0.1` tokens and each retry withdraws `-1.0` token. Once the downstream fails broadly and the token bucket drains, retries **stop immediately**, preventing metastable collapse!
 
 <Callout type="important" title="Honor Retry-After and Incoming Deadlines">
-If an upstream API returns HTTP <code>429</code> or <code>503</code> with a <code>Retry-After: 4</code> header, never override it with a <code>100 ms</code> exponential sleep—respect the server's explicit backpressure signal (clamped against your caller deadline). Similarly, if remaining request deadline is <code>120 ms</code>, never schedule a <code>400 ms</code> backoff sleep!
+Suppose an upstream API returns HTTP <code>429</code> or <code>503</code> with a <code>Retry-After: 4</code> header. Never override it with a <code>100 ms</code> exponential sleep. Respect the server's explicit backpressure signal (clamped against your caller deadline). Similarly, if remaining request deadline is <code>120 ms</code>, never schedule a <code>400 ms</code> backoff sleep!
 </Callout>
 
 ## Practical Worked Examples
@@ -163,6 +200,7 @@ flowchart LR
     S4 -->|"1 attempt"| DB2["Ledger DB (Recovers Smoothly)"]
   end
 ```
+
 </ArchitectureDiagram>
 
 Next, trace the exact **Per-Attempt Decision Gate** executed before any retry sleep:
@@ -190,7 +228,9 @@ flowchart TD
 
 ### Component Responsibilities, Scaling, and Failure Behavior
 
-- **Retry Budget (`RetryBudget`):** Tracks recent success-to-retry ratios locally per upstream client pool. Under normal `99.9%` success, the budget stays full so occasional blips always retry smoothly; under a `50%` brownout, the budget empties in seconds and caps total retry amplification at `1 + depositRate` (e.g., `1.1×`).
+- **Retry Budget (`RetryBudget`):** Tracks recent success-to-retry ratios locally per upstream client pool.
+  - **Normal `99.9%` success:** the budget stays full so occasional blips always retry smoothly.
+  - **`50%` brownout:** the budget empties in seconds and caps total retry amplification at `1 + depositRate` (e.g., `1.1×`).
 - **Backoff & Jitter Calculator:** Uses `Full Jitter` (or honors explicit server `Retry-After`) to break temporal synchronization across thousands of independent clients.
 - **Deadline Guard:** Aborts futile retries cleanly once remaining caller budget drops below `sleepMs + minExecutionEstimate`.
 
@@ -214,9 +254,11 @@ flowchart TD
 
 ## Real-World Engineering Context
 
-- **Verified architecture benchmark — AWS Architecture Blog (*Exponential Backoff and Jitter*, Marc Brooker):** AWS empirically tested No Jitter, Full Jitter, Equal Jitter, and Decorrelated Jitter under heavy contention, proving that **Full Jitter** cuts total server work dramatically while delivering the fastest client completion times—leading AWS SDKs (`aws-sdk-js`, `boto3`, `aws-sdk-go-v2`) to adopt Full Jitter / Adaptive Retry Modes by default.
-- **Verified production mechanisms — Envoy Proxy & Google SRE:** Envoy's service mesh enforces **per-cluster `retry_budget`** (default `20%` of active requests plus minimum concurrency allowance) and propagates `x-envoy-upstream-rq-timeout-ms` deadlines so intermediate microservices stop retrying when caller budgets expire. Google's SRE book recommends token-based **client-side throttling / retry budgets** (allowing e.g. 10% retry ratio) and **hedged requests** only for idempotent read calls hitting tail latency.
-- **Teaching simplification:** In our worked example, `RetryBudget` lives inside a single client process. In horizontally scaled fleets (`100` pods), per-pod local token buckets work extremely well *without* needing a centralized Redis counter—because every pod independently caps its own outbound amplification at `10%`, keeping aggregate cluster amplification capped at `10%` too!
+- **Verified architecture benchmark — AWS Architecture Blog (*Exponential Backoff and Jitter*, Marc Brooker):** AWS empirically tested No Jitter, Full Jitter, Equal Jitter, and Decorrelated Jitter under heavy contention. It proved that **Full Jitter** cuts total server work dramatically while delivering the fastest client completion times. This led AWS SDKs (`aws-sdk-js`, `boto3`, `aws-sdk-go-v2`) to adopt Full Jitter / Adaptive Retry Modes by default.
+- **Verified production mechanisms — Envoy Proxy & Google SRE:**
+  - Envoy's service mesh enforces **per-cluster `retry_budget`** (default `20%` of active requests plus minimum concurrency allowance). It propagates `x-envoy-upstream-rq-timeout-ms` deadlines so intermediate microservices stop retrying when caller budgets expire.
+  - Google's SRE book recommends token-based **client-side throttling / retry budgets** (allowing e.g. 10% retry ratio). It recommends **hedged requests** only for idempotent read calls hitting tail latency.
+- **Teaching simplification:** In our worked example, `RetryBudget` lives inside a single client process. In horizontally scaled fleets (`100` pods), per-pod local token buckets work extremely well *without* needing a centralized Redis counter. Every pod independently caps its own outbound amplification at `10%`, which keeps aggregate cluster amplification capped at `10%` too!
 
 ## Code / Pseudocode Example
 
@@ -343,7 +385,9 @@ export async function retryWithFullJitter<T>(params: {
 
 - **Inputs & outputs:** `retryWithFullJitter` accepts an abortable `operation`, an explicit `isIdempotent` boolean flag, an absolute `deadlineEpochMs`, and a shared `RetryBudget`. It returns the successful `T` or rethrows the terminal error if eligibility, budget, or deadline fails.
 - **Design rationale:** Requiring `isIdempotent: boolean` explicitly forces callers to prove safety (for example, attaching an `Idempotency-Key` before enabling retries on `POST` mutations). Using `depositPerSuccess = 0.1` caps sustained retry amplification cleanly at `~10%` regardless of fleet size.
-- **Limitations:** If an endpoint has very low traffic (e.g., 1 call per minute), draining `tokens` after a short burst could delay recovery unless a small minimum allowance (such as allowing 1–2 retries/sec regardless of budget, as Envoy's `min_retry_concurrency` does) is added. Also, `retryWithFullJitter` should be paired with a **circuit breaker** (Lesson 11) so completely dead downstreams fail fast without burning even the initial attempt's socket timeout.
+- **Limitations:**
+  - **Low traffic:** if an endpoint has very low traffic (e.g., 1 call per minute), draining `tokens` after a short burst could delay recovery. Add a small minimum allowance, such as allowing 1–2 retries/sec regardless of budget, as Envoy's `min_retry_concurrency` does.
+  - **Dead downstreams:** pair `retryWithFullJitter` with a **circuit breaker** (Lesson 11). Completely dead downstreams then fail fast without burning even the initial attempt's socket timeout.
 
 ## Common Mistakes and Misconceptions
 
@@ -352,14 +396,23 @@ Configuring <code>maxRetries = 3</code> inside the API Gateway, Order Service, I
 </Warning>
 
 - **Retrying `400`, `401`, `403`, or `422` errors:** Client validation errors are deterministic—retrying them 3 times simply quadruples CPU load on auth/validation endpoints.
-- **Using Pure Exponential Backoff without Jitter:** If a cache node restarts at `12:00:00`, pure exponential backoff keeps thousands of disconnected clients clustered on exact powers of 2 (`+100 ms`, `+300 ms`, `+700 ms`), turning one spike into five periodic spikes.
+- **Using Pure Exponential Backoff without Jitter:** Suppose a cache node restarts at `12:00:00`. Pure exponential backoff keeps thousands of disconnected clients clustered on exact powers of 2 (`+100 ms`, `+300 ms`, `+700 ms`). One spike turns into five periodic spikes.
 - **Retrying `POST` timeouts without an Idempotency Key:** A client timeout does *not* mean the server failed to commit! The server may have processed the payment 5 ms before the response packet dropped; retrying blindly double-charges the customer.
 
 ## Failure Scenarios
 
-1. **Metastable Retry Storm After Transient DB Stall:** A 3-second replication lag spike triggers timeouts across 200 API pods configured with `maxRetries = 4` and zero retry budgets. Even after the spike clears, `5×` retry backlog keeps DB CPU at 100% for 45 minutes. **Mitigation:** Enforce `10%` `RetryBudget` caps + Full Jitter + circuit breakers (Lesson 11).
-2. **Zombie Retries Outliving Mobile Client Timeouts:** An API gateway allows up to `8 seconds` of total retry + backoff sleeps even though mobile clients cancel after `2 seconds` and submit a fresh request—doubling wasted backend execution. **Mitigation:** Propagate `deadlineEpochMs` and abort retries immediately when remaining budget hits zero.
-3. **Unintended Retry Amplification Across Queues + HTTP:** A background worker retries an HTTP call `3` times inside its handler, then throws so the Kafka/SQS consumer retries the entire job `5` more times (`4 × 6 = 24` HTTP attempts!). **Mitigation:** Budget total retries across both synchronous HTTP clients and asynchronous queue redelivery policies.
+1. **Metastable Retry Storm After Transient DB Stall:**
+   - **Cause:** a 3-second replication lag spike triggers timeouts across 200 API pods configured with `maxRetries = 4` and zero retry budgets.
+   - **Effect:** even after the spike clears, `5×` retry backlog keeps DB CPU at 100% for 45 minutes.
+   - **Mitigation:** Enforce `10%` `RetryBudget` caps + Full Jitter + circuit breakers (Lesson 11).
+2. **Zombie Retries Outliving Mobile Client Timeouts:**
+   - **Cause:** an API gateway allows up to `8 seconds` of total retry + backoff sleeps, even though mobile clients cancel after `2 seconds` and submit a fresh request.
+   - **Effect:** this doubles wasted backend execution.
+   - **Mitigation:** Propagate `deadlineEpochMs` and abort retries immediately when remaining budget hits zero.
+3. **Unintended Retry Amplification Across Queues + HTTP:**
+   - **Cause:** a background worker retries an HTTP call `3` times inside its handler, then throws so the Kafka/SQS consumer retries the entire job `5` more times.
+   - **Effect:** `4 × 6 = 24` HTTP attempts!
+   - **Mitigation:** Budget total retries across both synchronous HTTP clients and asynchronous queue redelivery policies.
 
 ## Knowledge Checks
 
@@ -378,7 +431,13 @@ Configuring <code>maxRetries = 3</code> inside the API Gateway, Order Service, I
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: C — 27x (3^3).</strong></p>
-    <p>With <code>maxRetries = 2</code>, each hop sends <code>1 initial + 2 retries = 3 total attempts</code>. Across <code>H = 3</code> synchronous hops, each Gateway attempt triggers 3 Orders attempts, each Orders attempt triggers 3 Payments attempts, and each Payments attempt triggers 3 BankAdapter attempts: <code>3 × 3 × 3 = 27</code> calls reaching BankAdapter.</p>
+    <p>With <code>maxRetries = 2</code>, each hop sends <code>1 initial + 2 retries = 3 total attempts</code>. Across <code>H = 3</code> synchronous hops:</p>
+    <ul>
+      <li>Each Gateway attempt triggers 3 Orders attempts.</li>
+      <li>Each Orders attempt triggers 3 Payments attempts.</li>
+      <li>Each Payments attempt triggers 3 BankAdapter attempts.</li>
+    </ul>
+    <p>That is <code>3 × 3 × 3 = 27</code> calls reaching BankAdapter.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -396,7 +455,7 @@ Configuring <code>maxRetries = 3</code> inside the API Gateway, Order Service, I
       <li><strong>i = 3 (Retry 4):</strong> ceiling = <code>min(2000, 50 × 8) = 400 ms</code>; range <code>[0, 400 ms]</code>; <code>E[sleep] = 200 ms</code>.</li>
       <li><strong>i = 4 (Retry 5):</strong> ceiling = <code>min(2000, 50 × 16) = 800 ms</code>; range <code>[0, 800 ms]</code>; <code>E[sleep] = 400 ms</code>.</li>
     </ul>
-    <p><strong>Arrival density at Retry 4 (i = 3):</strong> All 800 clients spread uniformly across the <code>400 ms</code> window, yielding an arrival density of <code>800 / 400 = 2 requests/ms</code> instead of an 800-request instantaneous spike.</p>
+    <p><strong>Arrival density at Retry 4 (i = 3):</strong> All 800 clients spread uniformly across the <code>400 ms</code> window. This yields an arrival density of <code>800 / 400 = 2 requests/ms</code> instead of an 800-request instantaneous spike.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -408,7 +467,11 @@ Configuring <code>maxRetries = 3</code> inside the API Gateway, Order Service, I
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>A <code>504 Gateway Timeout</code> means the client did not receive a response within 3 seconds—it does <strong>not</strong> guarantee the order service aborted! The backend may have already persisted the order and charged the card, with the response lost in transit or delayed by 3.1s. Retrying <code>POST /v1/orders</code> creates duplicate orders and double charges.</p>
-    <p><strong>Fix:</strong> Generate a stable UUID <code>Idempotency-Key</code> on the client before attempt 0, send it on every retry, and persist the idempotency record atomically alongside the order/charge on the server so retries replay the original response instead of creating a second order.</p>
+    <p><strong>Fix:</strong></p>
+    <ol>
+      <li>Generate a stable UUID <code>Idempotency-Key</code> on the client before attempt 0, and send it on every retry.</li>
+      <li>Persist the idempotency record atomically alongside the order/charge on the server. Retries then replay the original response instead of creating a second order.</li>
+    </ol>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -419,7 +482,8 @@ Configuring <code>maxRetries = 3</code> inside the API Gateway, Order Service, I
   prompt="If Full Jitter already spreads retry bursts evenly over time, why do production service meshes like Envoy still enforce a Retry Budget?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>Jitter only shifts <em>when</em> retries arrive—it does not reduce the <em>total volume</em> of extra requests generated during a sustained outage! If a downstream service hits 90% capacity and starts failing 50% of calls for several minutes, even perfectly jittered retries (`3x` retries) still increase total incoming requests by `+150%`, keeping the overloaded service pinned above 100% saturation.</p>
+    <p>Jitter only shifts <em>when</em> retries arrive. It does not reduce the <em>total volume</em> of extra requests generated during a sustained outage!</p>
+    <p>Suppose a downstream service hits 90% capacity and starts failing 50% of calls for several minutes. Even perfectly jittered retries (`3x` retries) still increase total incoming requests by `+150%`, keeping the overloaded service pinned above 100% saturation.</p>
     <p>A <strong>Retry Budget</strong> (for example, capping retries at 10–20% of ongoing traffic) dynamically halts retries when broad failure occurs, preserving remaining capacity for healthy requests and enabling rapid recovery.</p>
   </ExpandableAnswer>
 </PracticeQuestion>

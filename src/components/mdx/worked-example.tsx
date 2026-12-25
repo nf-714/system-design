@@ -43,7 +43,7 @@ export function Calculation({
           </span>
         ) : null}
       </div>
-      <div className="font-mono text-[13px] leading-relaxed tabular-nums text-fg [&>p]:mb-2 [&>p:last-child]:mb-0 [&>ul]:space-y-1.5">
+      <div className="calc">
         {children}
       </div>
     </section>

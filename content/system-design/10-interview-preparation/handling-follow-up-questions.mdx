@@ -44,7 +44,7 @@ An unprepared candidate reacts poorly in one of two ways:
 1. **Hand-waving:** *"Kafka buffers everything, so other merchants are totally fine—we can just autoscale more workers!"* (False: autoscaling takes minutes, and slow threads in a shared consumer pool stall partition progress and exhaust shared connections immediately.)
 2. **Panic redesign:** Erasing the whole diagram to introduce per-customer Kubernetes clusters and serverless lambdas without diagnosing the actual queueing bottleneck.
 
-A prepared engineer immediately runs **Little's Law** (`L = λ × W`), diagnoses **head-of-line thread starvation**, introduces **per-tenant concurrency caps + circuit breakers + quarantine retry queues**, and stays completely calm when the interviewer escalates to Round 2 (*retry storms*) and Round 3 (*strict per-order event sequencing*).
+A prepared engineer immediately runs **Little's Law** (`L = λ × W`), diagnoses **head-of-line thread starvation**, and introduces **per-tenant concurrency caps + circuit breakers + quarantine retry queues**. They stay completely calm when the interviewer escalates to Round 2 (*retry storms*) and Round 3 (*strict per-order event sequencing*).
 
 ## First-Principles Explanation
 
@@ -52,10 +52,38 @@ A prepared engineer immediately runs **Little's Law** (`L = λ × W`), diagnoses
 
 Nearly every interviewer curveball belongs to one of four predictable categories:
 
-1. **Scale and Skew Probes (`10×` Load & Hot Keys):** Traffic surges, payload sizes grow, or a Zipfian hotspot slams a single shard, lock, or Redis slot (`1%` of keys driving `50%+` of QPS).
-2. **Failure and Chaos Probes (AZ Outage, Cache Wipe, Slow Dependencies):** A primary DB fails over, a cache cluster flushes cold, a downstream API hangs for `10 s`, or a network partition isolates one zone.
+1. **Scale and Skew Probes (`10×` Load & Hot Keys):** traffic surges, payload sizes grow, or a Zipfian hotspot slams a single shard, lock, or Redis slot (`1%` of keys driving `50%+` of QPS).
+2. **Failure and Chaos Probes (AZ Outage, Cache Wipe, Slow Dependencies):** a primary DB fails over, a cache cluster flushes cold, a downstream API hangs for `10 s`, or a network partition isolates one zone.
 3. **Correctness and Concurrency Probes (Races, Duplicates, Ordering):** Concurrent double-clicks, network retries mid-commit, clock skew, or out-of-order consumer delivery threaten financial or state invariants.
 4. **Constraint and Product Pivot Probes (Multi-Region, Cost Cut, Freshness Shift):** New regulatory residency rules, cutting cloud spend by 40%, dropping `p99` from `200 ms` to `30 ms`, or adding real-time unique analytics.
+
+```pixel
+title: "What if traffic grows 10 times?"
+i = user 0,0.9 Interviewer
+y = user 1.4,0.9 You
+a = server 2.8,0 App servers
+d = db 2.8,1.9 One database
+s = db 4,0.9 Shards
+i -- y
+y -- a
+y -- d
+d .. s
+# Do not start over | Your design is not wrong. The question asks which part gives way first.
+i > y: 10x traffic?
+@y accent "walk the path"
+# Check each part | App servers keep no state, so you add more. They are fine.
+y > a: add more !ok
+@a ok "fine"
+# Find what breaks | One database takes all writes. At ten times the load it will not keep up.
+y > d: 10x writes !bad
+@d bad "breaks first"
+# Change only that | Split the data over several shards and explain which key you would use.
+d > s: split by user !ok
+@s ok "spreads writes"
+@d none ""
+# Mention the new cost | "Questions across all users now touch every shard." Then stop and let them respond.
+@s warn "cross-shard queries"
+```
 
 ### The L.E.A.D. Live Pivot Protocol
 
@@ -79,17 +107,20 @@ Below are three **complete multi-round follow-up drills** with exact numbers. Pr
 
 - **Round 1 — Skew Spike (`200k req/s` on ONE tenant):** *"An enterprise tenant triggers a flash event, sending 200,000 req/s alone—40% of total 500k req/s traffic. Every request hits `ratelimit:tenant_42`."*
   - **Diagnosis:** A single Redis shard executes single-threaded command evaluation around `80k–100k` Lua ops/sec. `200k ops/sec` on one slot drives shard CPU to `100%` and queues every co-located tenant on that shard!
-  - **Pivot:** Introduce **gateway-local token batching** (each gateway pod leases blocks of `100` tokens every `~100 ms` from Redis, reducing Redis ops `100×` to `2,000 ops/sec`) OR shard the hot key across `10` virtual buckets (`tenant_42#0..9`) splitting load to `20k ops/sec` per shard.
+  - **Pivot:** introduce **gateway-local token batching** — each gateway pod leases blocks of `100` tokens every `~100 ms` from Redis, reducing Redis ops `100×` to `2,000 ops/sec`.
+    - OR shard the hot key across `10` virtual buckets (`tenant_42#0..9`), splitting load to `20k ops/sec` per shard.
   - **Trade-Off:** Local batching allows small temporary burst overshoot (`<= N_pods × batch_size`) in exchange for `100×` lower Redis CPU and tail latency.
 
 - **Round 2 — Multi-Region Active-Active (`75 ms` WAN RTT):** *"Now `tenant_42` hits both US-East and EU-West gateways concurrently against a global 60,000 req/min quota."*
   - **Diagnosis:** Routing EU gateway checks synchronously to US-East Redis adds `+75 ms` to every API request—violating a `20 ms` gateway overhead budget.
-  - **Pivot:** Check and decrement in **local regional Redis (`< 1 ms`)**, and synchronize consumed counter deltas asynchronously across regions every `250–500 ms` (or assign dynamic regional token allocations updated every second based on demand).
+  - **Pivot:** check and decrement in **local regional Redis (`< 1 ms`)**, and synchronize consumed counter deltas asynchronously across regions every `250–500 ms`. Alternatively, assign dynamic regional token allocations updated every second based on demand.
   - **Trade-Off:** Accepts up to `~250–500 ms` of global over-admission drift during sudden simultaneous cross-region spikes in exchange for keeping regional `p99` fast and surviving WAN brownouts.
 
 - **Round 3 — Total Regional Redis Outage:** *"US-East Redis goes completely unreachable for 90 seconds. Fail open or fail closed?"*
   - **Diagnosis:** A blind fail-closed policy causes a 100% company-wide API outage whenever the rate limiter blinks. A blind fail-open policy lets scrapers DDoS the primary database.
-  - **Pivot:** **Tiered degradation**—non-sensitive read endpoints fail **open** into an in-memory per-gateway emergency token cap (protecting downstream DBs), while security-critical endpoints (login, OTP, password reset, payment charge) fail **closed** or drop to strict conservative local caps.
+  - **Pivot — tiered degradation:**
+    - Non-sensitive read endpoints fail **open** into an in-memory per-gateway emergency token cap (protecting downstream DBs).
+    - Security-critical endpoints (login, OTP, password reset, payment charge) fail **closed**, or drop to strict conservative local caps.
 </WorkedExample>
 
 <Calculation title="Quantifying Multi-Round Drill Mechanics (Little's Law, Memory, and Amplification)" summary="200 workers collapse at 50 req/s × 10s · HLL cuts 640 MB down to 12 KB">
@@ -113,20 +144,25 @@ Below are three **complete multi-round follow-up drills** with exact numbers. Pr
 
 <WorkedExample title="Drill B (3 Rounds): Webhook Delivery Platform Under Slow Tenants, Retry Storms, and Ordering">
 **Round 1 — Slow Downstream Receiver:** One merchant's endpoint slows from `30 ms` to `10 s`. As Little's Law just showed (`50 req/s × 10 s = 500` slots needed), a shared 200-worker pool freezes completely.
-- **Fix:** Enforce strict per-request HTTP timeouts (`3 s`), cap concurrent in-flight deliveries per `merchant_id` (**bulkhead isolation**), and open a per-merchant **circuit breaker** that shunts failing traffic onto a dedicated **slow-lane quarantine topic** so healthy merchants keep delivering in `30 ms`.
+- **Fix:**
+  - Enforce strict per-request HTTP timeouts (`3 s`).
+  - Cap concurrent in-flight deliveries per `merchant_id` (**bulkhead isolation**).
+  - Open a per-merchant **circuit breaker** that shunts failing traffic onto a dedicated **slow-lane quarantine topic**, so healthy merchants keep delivering in `30 ms`.
 
 **Round 2 — Retry Amplification Storm:** A major cloud provider blinks for 2 minutes; 5,000 merchants return `503` simultaneously, and immediate retries multiply traffic `5×` right as the provider recovers.
-- **Fix:** Exponential backoff with **full jitter** (`delay = random(0, min(cap, base × 2^attempt))`), a global **retry concurrency budget** (e.g., retries may consume at most `20%` of worker capacity), and dead-letter routing after `8` attempts.
+- **Fix:** exponential backoff with **full jitter** (`delay = random(0, min(cap, base × 2^attempt))`), a global **retry concurrency budget** (e.g., retries may consume at most `20%` of worker capacity), and dead-letter routing after `8` attempts.
 
 **Round 3 — Out-of-Order Events (`invoice.paid` arrives before `invoice.created`):** Retrying a failed first event allows a later event to overtake it.
-- **Fix:** Include a monotonic `sequence_id` per `entity_id` in every webhook payload so receivers can ignore stale versions, AND offer an opt-in strict-order mode keyed by `(merchant_id, entity_id)` where a failed message pauses only that single `entity_id`'s chain rather than blocking the merchant's entire stream.
+- **Fix:**
+  - Include a monotonic `sequence_id` per `entity_id` in every webhook payload, so receivers can ignore stale versions.
+  - AND offer an opt-in strict-order mode keyed by `(merchant_id, entity_id)`, where a failed message pauses only that single `entity_id`'s chain rather than blocking the merchant's entire stream.
 </WorkedExample>
 
 ## Step-by-Step Walkthrough
 
 When facing a live follow-up question in an interview, execute these five steps visibly at the board:
 
-1. **Step 1 — Name the Failure Mode First (`10 seconds`):** Say aloud *why* the baseline design breaks under the new prompt (*"Because our worker pool is shared without per-tenant concurrency caps, Little's Law shows 50 req/s × 10 s consumes 500 slots and starves healthy tenants"*).
+1. **Step 1 — Name the Failure Mode First (`10 seconds`):** say aloud *why* the baseline design breaks under the new prompt: *"Because our worker pool is shared without per-tenant concurrency caps, Little's Law shows 50 req/s × 10 s consumes 500 slots and starves healthy tenants"*.
 2. **Step 2 — Point to the Exact Seam on the Diagram (`10 seconds`):** Circle the overwhelmed edge or node—do not redraw unrelated tiers.
 3. **Step 3 — Introduce the Targeted Primitive (`25 seconds`):** Add the cleanest architectural barrier (local token batching, bulkhead concurrency cap, circuit breaker + quarantine lane, HyperLogLog, or regional read-local async sync).
 4. **Step 4 — Check for Secondary Fallout (`15 seconds`):** Ask yourself, *"Did my fix create a new problem?"* (For example, moving slow webhooks to a quarantine queue protects healthy tenants, *but* can break per-entity event ordering—mentioning that proactively preempts Round 3!).
@@ -134,7 +170,7 @@ When facing a live follow-up question in an interview, execute these five steps 
 
 ## Architecture Diagram
 
-The diagram below captures the **Drill B architectural evolution**: showing how a naive shared consumer pool breaks under one slow downstream tenant and how **bulkhead concurrency limits, circuit breakers, and quarantine queues** isolate blast radius without halting healthy traffic.
+The diagram below captures the **Drill B architectural evolution**: how a naive shared consumer pool breaks under one slow downstream tenant, and how **bulkhead concurrency limits, circuit breakers, and quarantine queues** isolate blast radius without halting healthy traffic.
 
 <ArchitectureDiagram
   title="Webhook Delivery Pivot: Shared Pool Starvation vs. Bulkhead & Quarantine Isolation"
@@ -150,6 +186,7 @@ flowchart LR
   RetryPool -- "Probe Succeeds" --> FastHTTP
   RetryPool -- "Exceeds 8 Attempts" --> DLQ["Dead-Letter Queue + Merchant Alert"]
 ```
+
 </ArchitectureDiagram>
 
 ### Component Responsibilities and Data Flow
@@ -157,7 +194,7 @@ flowchart LR
 - **Main Webhook Topic:** Receives new outbound webhook events partitioned across workers.
 - **Fast-Lane Workers (Bulkhead Cap):** Refuse to hold more than `K` concurrent HTTP sockets (e.g., `10`) for any single `merchant_id`, guaranteeing one tenant cannot starve shared sockets or threads.
 - **Per-Tenant Circuit Breaker:** Tracks sliding failure/timeout rate (`> 50%` timeouts in `30 s`). When tripped, fast-lane workers skip slow HTTP waits immediately (`0 ms` block) and route events for that tenant to the quarantine topic.
-- **Slow-Lane Quarantine & Retry Workers:** Process degraded endpoints asynchronously under a strict global retry budget (`20%` worker cap) with jittered exponential backoff (`10 s`, `20 s`, `40 s`...), feeding permanent failures into a **Dead-Letter Queue (DLQ)**.
+- **Slow-Lane Quarantine & Retry Workers:** process degraded endpoints asynchronously under a strict global retry budget (`20%` worker cap), with jittered exponential backoff (`10 s`, `20 s`, `40 s`...). Permanent failures feed into a **Dead-Letter Queue (DLQ)**.
 
 ### Scaling and Failure Behavior
 
@@ -184,7 +221,7 @@ flowchart LR
 
 Production incidents routinely match the exact multi-round follow-ups covered here:
 
-- **Verified industry pattern — Stripe Webhook Isolation & Delivery Lanes:** Large webhook platforms isolate slow or failing customer endpoints into separate retry queues and apply per-endpoint concurrency limits + circuit-breaking/auto-disabling after sustained failures so one unresponsive consumer never stalls global webhook throughput.
+- **Verified industry pattern — Stripe Webhook Isolation & Delivery Lanes:** large webhook platforms isolate slow or failing customer endpoints into separate retry queues. They apply per-endpoint concurrency limits + circuit-breaking/auto-disabling after sustained failures, so one unresponsive consumer never stalls global webhook throughput.
 - **Verified industry pattern — Redis / Envoy Rate-Limit Architectures:** High-throughput edge gateways frequently combine local in-memory rate-limit caches (or token batching) with central Redis/rate-limit services and explicit **fail-open vs. fail-closed** route policies so a telemetry outage does not blackhole benign customer traffic.
 - **Teaching simplification vs. production reality:** In interviews, choosing a fixed `10` concurrent requests per tenant or `250 ms` async sync interval cleanly proves you understand isolation and staleness math. Production systems often replace static constants with adaptive concurrency limits (such as AIMD / Vegas-style latency-driven limits) and per-tier SLA overrides.
 
@@ -280,8 +317,9 @@ export class IsolatedWebhookDispatcher {
 ### How This Code Works and Its Limitations
 
 - **Inputs & outputs:** `dispatchFastLane` accepts a `WebhookEvent` (including `merchantId`, `sequence`, and `attempt`) plus `nowMs`, returning a `DispatchOutcome` while bounding each HTTP attempt to `3,000 ms`.
-- **Design rationale:** `inFlightByTenant` caps concurrency per tenant so one slow endpoint cannot exceed `10` worker sockets, while `circuitOpenUntilMs` stops wasted HTTP timeouts for `30 s` and shunts degraded events into quarantine with full-jitter backoff (`random(0, min(300s, 1s × 2^(attempt-1)))`) to eliminate synchronized retry storms.
-- **Limitations:** In-memory `inFlightByTenant` and `circuitOpenUntilMs` maps are local to a single worker process—if `50` worker pods run independently, aggregate per-tenant concurrency reaches `50 × 10 = 500` unless backed by shared counters or tenant-pinned partitions. Furthermore, moving failed events into a separate quarantine topic can deliver later fast-lane events ahead of earlier failed ones unless strict-ordering tenants also route subsequent events through the quarantine lane while the circuit is open.
+- **Design rationale:** `inFlightByTenant` caps concurrency per tenant, so one slow endpoint cannot exceed `10` worker sockets. `circuitOpenUntilMs` stops wasted HTTP timeouts for `30 s` and shunts degraded events into quarantine with full-jitter backoff (`random(0, min(300s, 1s × 2^(attempt-1)))`) to eliminate synchronized retry storms.
+- **Limitations:** in-memory `inFlightByTenant` and `circuitOpenUntilMs` maps are local to a single worker process. If `50` worker pods run independently, aggregate per-tenant concurrency reaches `50 × 10 = 500` unless backed by shared counters or tenant-pinned partitions.
+  - **Ordering caveat:** moving failed events into a separate quarantine topic can deliver later fast-lane events ahead of earlier failed ones, unless strict-ordering tenants also route subsequent events through the quarantine lane while the circuit is open.
 
 ## Common Mistakes and Misconceptions
 
@@ -289,15 +327,16 @@ export class IsolatedWebhookDispatcher {
 When downstream latency jumps from 30 ms to 10 seconds (333x slower), autoscaling compute pods takes 60–180 seconds and multiplies downstream lock contention or retry pressure. Always fix queueing, timeouts, and isolation before proposing autoscaling.
 </Warning>
 
-- **Treating follow-up changes as permanent failures of your earlier design:** Do not apologize profusely when the interviewer adds a 10x traffic spike or multi-region constraint—those are new inputs, not bugs in your Round 0 baseline.
+- **Treating follow-up changes as permanent failures of your earlier design:** do not apologize profusely when the interviewer adds a 10x traffic spike or multi-region constraint. Those are new inputs, not bugs in your Round 0 baseline.
 - **Ignoring second-order side effects of your fix:** Adding write-sharding fixes single-shard saturation, *but* breaks global range scans and atomic single-key lookups unless you update the reader path too.
-- **Forgetting retry amplification math:** Allowing `3` automatic retries per layer across `3` microservices (`client -> gateway -> order -> payment`) causes `4 × 4 × 4 = 64×` traffic amplification during partial degradation unless retries are strictly capped at edge boundaries or retry-budgeted.
+- **Forgetting retry amplification math:** allowing `3` automatic retries per layer across `3` microservices (`client -> gateway -> order -> payment`) causes `4 × 4 × 4 = 64×` traffic amplification during partial degradation — unless retries are strictly capped at edge boundaries or retry-budgeted.
 - **Always choosing fail-open or fail-closed universally:** Production systems choose fail-open vs. fail-closed **per route sensitivity**—protecting core UX availability on read endpoints while enforcing strict fail-closed security on auth/payment gates.
 
 ## Failure Scenarios
 
 1. **Cascading Head-of-Line Blocking in Shared Queues:** Putting fast tenants and broken tenants on shared Kafka partitions without tenant isolation allows one blocked consumer partition to stall commits for thousands of healthy customers. Mitigation: bulkhead concurrency limits, circuit breakers, and quarantine topics.
-2. **Synchronized Retry Thundering Herd:** Deterministic backoff (`2s, 4s, 8s`) causes thousands of workers that failed during the same 1-second outage to wake up at the exact same millisecond, knocking the recovering dependency offline again. Mitigation: full-jitter backoff + global retry concurrency budget (`<= 20%`).
+2. **Synchronized Retry Thundering Herd:** deterministic backoff (`2s, 4s, 8s`) causes thousands of workers that failed during the same 1-second outage to wake up at the exact same millisecond, knocking the recovering dependency offline again.
+   - **Mitigation:** full-jitter backoff + global retry concurrency budget (`<= 20%`).
 3. **Cold Cache Stampede During Failover:** When a regional cache fails over or restarts cold, 100k concurrent cache misses slam the primary database simultaneously. Mitigation: request coalescing (`singleflight`), probabilistic early refresh, and stale-while-revalidate fallback.
 
 ## Knowledge Checks
@@ -330,7 +369,8 @@ When downstream latency jumps from 30 ms to 10 seconds (333x slower), autoscalin
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Diagnosis:</strong> Storing 25M exact 16-byte user/device IDs in a Redis Set with hash-table overhead (~64 bytes/entry) consumes <code>25M × 64 B ≈ 1.6 GB</code> for a single viral link! Across 2,000 trending links, memory blows past <code>3.2 TB</code> of expensive RAM.</p>
-    <p><strong>Pivot & Trade-Off:</strong> Replace exact Redis Sets with <strong>Redis HyperLogLog (HLL)</strong> on the hot path. Each HLL takes a fixed <code>12 KB</code> regardless of cardinality—cutting 2,000 viral links from <code>3.2 TB</code> down to <code>24 MB</code> total! State the accepted trade-off: HLL reports approximate counts with a standard error of <code>~0.81%</code>. If exact billing counts are later required, run an asynchronous streaming compaction job writing raw click logs to columnar/object storage for hourly exact deduplication.</p>
+    <p><strong>Pivot & Trade-Off:</strong> replace exact Redis Sets with <strong>Redis HyperLogLog (HLL)</strong> on the hot path. Each HLL takes a fixed <code>12 KB</code> regardless of cardinality — cutting 2,000 viral links from <code>3.2 TB</code> down to <code>24 MB</code> total!</p>
+    <p><strong>Accepted trade-off:</strong> HLL reports approximate counts with a standard error of <code>~0.81%</code>. If exact billing counts are later required, run an asynchronous streaming compaction job writing raw click logs to columnar/object storage for hourly exact deduplication.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -342,7 +382,7 @@ When downstream latency jumps from 30 ms to 10 seconds (333x slower), autoscalin
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>Deterministic backoff (<code>1s, 2s, 4s, 8s</code>) keeps all workers that failed during the same 500 ms outage synchronized in lockstep. Every exponential wave slams the recovering database simultaneously in synchronized spikes, causing repeated crash loops.</p>
-    <p><strong>Full-jitter backoff</strong> picks a random delay uniformly between <code>0</code> and the exponential cap (<code>[0, min(cap, base × 2^attempt)]</code>), spreading retry attempts smoothly across time so the recovering service ramps back cleanly alongside a global retry concurrency budget.</p>
+    <p><strong>Full-jitter backoff</strong> picks a random delay uniformly between <code>0</code> and the exponential cap (<code>[0, min(cap, base × 2^attempt)]</code>). Retry attempts spread smoothly across time, so the recovering service ramps back cleanly alongside a global retry concurrency budget.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -353,8 +393,12 @@ When downstream latency jumps from 30 ms to 10 seconds (333x slower), autoscalin
   prompt="Your global rate limiter uses local regional Redis counters synced asynchronously every 300 ms across US, EU, and APAC. How would you respond if the interviewer asks: 'Wait—couldn't an attacker exploit that 300 ms window to bypass the quota 3x by hitting all three regions simultaneously?'"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Acknowledge the exact invariant gap:</strong> Yes—during a single 300 ms async sync interval, simultaneous parallel bursts across 3 regions can exceed a global limit by up to <code>3×</code> for one sync cycle (~300 ms).</p>
-    <p><strong>Targeted mitigation:</strong> Distinguish normal UX throttling from strict security/billing quotas. For ordinary traffic shaping, 300 ms of bounded burst overshoot is acceptable because the next sync cycle zeroes remaining global tokens immediately. For strict security/anti-fraud limits (e.g., 5 failed OTP guesses), route or partition that specific user's auth token checks to a single home-region quorum (or enforce <code>floor(limit / active_regions)</code> locally until cross-region gossip confirms usage), trading minor cross-region RTT or stricter per-region burst allowance for airtight security invariants.</p>
+    <p><strong>Acknowledge the exact invariant gap:</strong> yes — during a single 300 ms async sync interval, simultaneous parallel bursts across 3 regions can exceed a global limit by up to <code>3×</code> for one sync cycle (~300 ms).</p>
+    <p><strong>Targeted mitigation:</strong> distinguish normal UX throttling from strict security/billing quotas.</p>
+    <ul>
+      <li><strong>Ordinary traffic shaping:</strong> 300 ms of bounded burst overshoot is acceptable, because the next sync cycle zeroes remaining global tokens immediately.</li>
+      <li><strong>Strict security/anti-fraud limits</strong> (e.g., 5 failed OTP guesses): route or partition that specific user's auth token checks to a single home-region quorum — or enforce <code>floor(limit / active_regions)</code> locally until cross-region gossip confirms usage. This trades minor cross-region RTT or stricter per-region burst allowance for airtight security invariants.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 

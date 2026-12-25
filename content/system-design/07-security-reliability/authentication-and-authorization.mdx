@@ -24,7 +24,11 @@ After completing this lesson, you will be able to:
 
 Every protected request in a distributed system asks two fundamentally different questions before executing business logic: **Who are you?** (**Authentication**, or **AuthN**) and **Are you allowed to perform this action on this specific resource?** (**Authorization**, or **AuthZ**).
 
-At small scale, both checks live in one middleware function querying a `users` table and checking `if (user.role === "admin")`. At distributed scale—spanning dozens of microservices, shared collaborative workspaces, mobile clients, and machine-to-machine workloads—naive identity architectures quickly fracture into three production failures: CPU exhaustion on login endpoints, duplicated authorization logic that leaks tenant data, and stale permission caches that let fired employees keep reading documents for hours.
+At small scale, both checks live in one middleware function querying a `users` table and checking `if (user.role === "admin")`. Distributed scale spans dozens of microservices, shared collaborative workspaces, mobile clients, and machine-to-machine workloads. There, naive identity architectures quickly fracture into three production failures:
+
+- CPU exhaustion on login endpoints.
+- Duplicated authorization logic that leaks tenant data.
+- Stale permission caches that let fired employees keep reading documents for hours.
 
 ## The Problem Before the Solution
 
@@ -32,7 +36,7 @@ Imagine scaling a B2B collaborative workspace platform from `5,000` users on a s
 
 1. **AuthN CPU self-DoS:** Password logins run `Argon2id` inside the main API deployment. When a morning login surge or credential-stuffing burst arrives, expensive memory-hard hashing saturates every pod's CPU and memory—stalling completely unrelated `GET /documents` calls.
 2. **Coarse-grained role collapse:** Early **Role-Based Access Control (RBAC)** (`admin`, `editor`, `viewer`) breaks down the moment customers demand *"Alice is an editor on Folder A, a viewer on Document B inside Folder A, and blocked from external shares unless MFA is active."* Encoding per-resource roles into JWT claims blows up token sizes or goes stale immediately.
-3. **N+1 permission graph queries:** Splitting authorization out of the monolith forces every microservice to run recursive SQL `WITH RECURSIVE` folder-hierarchy queries (`doc -> parent_folder -> workspace -> org`) on every read request—turning a `2 ms` Redis-backed document fetch into a `25 ms` database bottleneck.
+3. **N+1 permission graph queries:** Splitting authorization out of the monolith forces every microservice to run recursive SQL `WITH RECURSIVE` folder-hierarchy queries (`doc -> parent_folder -> workspace -> org`) on every read request. This turns a `2 ms` Redis-backed document fetch into a `25 ms` database bottleneck.
 4. **Revocation lag vs. cache hit rate:** Developers slap a `15-minute` TTL cache in front of permissions to save the database. When an administrator removes a contractor from a sensitive deal room, that contractor can still read documents for 14 minutes and 59 seconds until the cache expires.
 
 Solving these problems requires treating AuthN and AuthZ as distinct, architected subsystems with explicit latency, CPU, and consistency guarantees.
@@ -56,13 +60,46 @@ A user authenticates once every hours, days, or weeks when obtaining a session o
 
 Clean distributed security separates **where** enforcement occurs from **how** decisions are computed:
 
-- **Policy Enforcement Point (PEP):** The API gateway, BFF, or service handler that intercepts a request, extracts `{ principal, action, resource, context }`, queries a policy engine, and either forwards the call or rejects it with `403 Forbidden`. (Returning `404` instead of `403` is common when resource existence itself is sensitive.)
+- **Policy Enforcement Point (PEP):** The API gateway, BFF, or service handler that:
+  - Intercepts a request and extracts `{ principal, action, resource, context }`.
+  - Queries a policy engine.
+  - Either forwards the call or rejects it with `403 Forbidden`. (Returning `404` instead of `403` is common when resource existence itself is sensitive.)
 - **Policy Decision Point (PDP):** The engine that evaluates access rules against identity claims, attributes, and relationship data, returning `ALLOW` or `DENY`.
 
 You can deploy the PDP in three physical topologies:
 1. **Embedded Library / Sidecar PDP (e.g., OPA, Cedar):** Policy rules compile into memory alongside the service (`0.05–0.3 ms` evaluation, zero network hop), updated asynchronously by a control plane.
 2. **Centralized Authorization Service (e.g., Zanzibar / SpiceDB):** A dedicated distributed graph engine stores fine-grained resource relationships globally and serves `Check(user, relation, object)` RPCs.
 3. **Hybrid Edge + Centralized:** Coarse API scope/tenant validation runs at the API Gateway PEP (`0.1 ms`), while fine-grained object ownership checks run inside the domain service or sidecar/Zanzibar PDP.
+
+```pixel
+title: Who are you, and are you allowed?
+u = user 0,0.8 Maya
+g = gate 1.3,0.8 Checkpoint
+i = lock 1.3,2.1 Identity
+p = doc 2.8,2 Rules
+s = db 3.1,0.4 Invoice 77
+u -- g
+g .. i
+g .. p
+g -- s
+# Authentication: who are you? | Maya proves her identity with a password or passkey. Now the system knows it is Maya.
+u > g: I am Maya
+g > i: check proof
+i > g: it is Maya !ok
+@u ok "known: Maya"
+# Knowing her is not enough | She asks for invoice 77. Being logged in does not mean she may see it.
+u > g: open invoice 77
+@g accent "is she allowed?"
+# Authorization: are you allowed? | The checkpoint asks the rules: may Maya read invoice 77?
+g > p: Maya, read, 77?
+p > g: no, not hers !bad
+@p warn "owner: Ben"
+# The checkpoint enforces it | One part decides and another part enforces. Maya gets 403: we know who you are, but no.
+g > u: 403 !bad
+@g bad "blocked"
+# 401 or 403 | 401 means "I do not know who you are". 403 means "I know you, and the answer is no".
+@u accent "403, not 401"
+```
 
 ### 3. Access Control Models: RBAC, ABAC, and ReBAC
 
@@ -79,9 +116,9 @@ You can deploy the PDP in three physical topologies:
 
 How do you cache expensive ReBAC graph walks without allowing a newly removed user to read a document? Google Zanzibar solved this with **Zookies** (opaque consistency timestamps/tokens):
 
-1. Whenever a resource or permission tuple changes (`Remove user:bob from doc:secret`), the authorization service records the transaction timestamp `T_write` and stores `latest_zookie = T_write` alongside the document metadata (or returns it to the writer).
+1. Suppose a resource or permission tuple changes (`Remove user:bob from doc:secret`). The authorization service records the transaction timestamp `T_write` and stores `latest_zookie = T_write` alongside the document metadata (or returns it to the writer).
 2. When `GET /docs/secret` executes, the caller or document service passes `zookie = T_write` to `Check(user:bob, viewer, doc:secret, at_least=T_write)`.
-3. Any cached decision whose snapshot timestamp `T_cache` is older than `T_write` (`T_cache < T_write`) is bypassed immediately for a fresh graph read (`>= T_write`), while unchanged documents (`99.9%` of reads) happily serve from fast cache snapshots!
+3. Any cached decision whose snapshot timestamp `T_cache` is older than `T_write` (`T_cache < T_write`) is bypassed immediately for a fresh graph read (`>= T_write`). Unchanged documents (`99.9%` of reads) happily serve from fast cache snapshots!
 
 ## Practical Worked Examples
 
@@ -133,12 +170,15 @@ Scenario:
 
 Trace a user login followed by a collaborative document read end to end:
 
-1. **Isolated Login (AuthN):** A user submits credentials to `POST /auth/login`. After passing edge bot checks, the request routes to the **isolated AuthN Service**, fetches the user's salt + Argon2id hash, verifies it (`~120 ms` CPU), checks WebAuthn/TOTP if enabled, and issues a short-lived signed session token or JWT (`sub=user:alice`, `tenant=org:acme`, `auth_time`).
+1. **Isolated Login (AuthN):** A user submits credentials to `POST /auth/login`. After passing edge bot checks, the request routes to the **isolated AuthN Service**, which:
+   - Fetches the user's salt + Argon2id hash and verifies it (`~120 ms` CPU).
+   - Checks WebAuthn/TOTP if enabled.
+   - Issues a short-lived signed session token or JWT (`sub=user:alice`, `tenant=org:acme`, `auth_time`).
 2. **Ingress PEP (Edge Coarse Check):** Alice later calls `GET /v1/docs/doc_991`. The **API Gateway (PEP)** verifies her token signature locally (`0.1 ms`), confirms `org:acme` matches the tenant route, and injects trusted identity headers (`X-Principal: user:alice`) after stripping any client-forged `X-Principal` headers.
 3. **Service Metadata + Zookie Lookup:** The `Documents` service loads `doc_991`'s header metadata (`parent_folder=fld_42`, `acl_zookie=173504200041`).
 4. **PDP Policy Evaluation (Fine-Grained AuthZ):** `Documents` calls its **Authorization PDP** (`Check(user:alice, viewer, doc:doc_991, min_zookie=173504200041)`):
    - If the PDP cache holds a decision computed at snapshot `>= 173504200041`, it returns `ALLOW` or `DENY` in `0.15 ms`.
-   - If permissions were just modified (`acl_zookie > cached_snapshot`), the PDP bypasses the stale entry, walks the fresh tuple graph (expanding nested groups via precomputed set indexes), caches the new decision tagged with the new snapshot timestamp, and returns the fresh result.
+   - If permissions were just modified (`acl_zookie > cached_snapshot`), the PDP bypasses the stale entry. It walks the fresh tuple graph (expanding nested groups via precomputed set indexes), caches the new decision tagged with the new snapshot timestamp, and returns the fresh result.
 5. **Fail-Closed Enforcement:** If the PDP times out or errors, the PEP **fails closed** (`403` / `503`), never defaulting to `ALLOW`.
 
 ## Architecture Diagram
@@ -170,7 +210,9 @@ flowchart LR
 - **Isolated AuthN Pool:** Runs memory-hard password verification (`Argon2id`) and WebAuthn ceremonies in a dedicated autoscaling group capped with per-IP/per-account quotas. If login traffic spikes `10x`, `DocSvc` reads continue uninterrupted.
 - **Sidecar / Client PDP:** Evaluates RBAC/ABAC policy bundles (OPA/Cedar) or caches ReBAC Check results tagged with snapshot timestamps. Scales linearly alongside each microservice pod.
 - **Central ReBAC Tuple Store:** Stores `object#relation@subject` tuples in a strongly consistent partitioned store (backed by Raft/Spanner-style timestamps or CockroachDB/PostgreSQL MVCC) and maintains inverted Leopard-style group indexes for deep nested groups.
-- **Failure Behavior:** If `AuthZStore` becomes unreachable, cached decisions with valid `acl_zookie` still serve reads if configured for bounded availability—or, for strict security domains (banking, healthcare), uncached checks **fail closed (`503`)** rather than risking unauthorized access.
+- **Failure Behavior:** If `AuthZStore` becomes unreachable, there are two possible policies:
+  - **Bounded availability:** if configured for it, cached decisions with valid `acl_zookie` still serve reads.
+  - **Strict security domains (banking, healthcare):** uncached checks **fail closed (`503`)** rather than risking unauthorized access.
 
 ## Engineering Trade-Offs
 
@@ -192,8 +234,10 @@ Selecting the right authorization model depends on hierarchy depth, query volume
 
 ## Real-World Engineering Context
 
-- **Verified architecture — Google Zanzibar:** Published in USENIX ATC 2019, Google's global authorization system backs Drive, YouTube, Cloud IAM, and Calendar, handling over `10 million` client queries per second at sub-10 ms `p95` latency using globally distributed Spanner timestamps (**Zookies**) to prevent the **"new enemy" stale-cache privilege bug** alongside **Leopard** transitive group-indexing trees.
-- **Verified architecture — AWS Cedar and OPA:** Open Policy Agent (OPA, Cloud Native Computing Foundation) and AWS Cedar (used in Amazon Verified Permissions) run compiled policy bundles locally as sidecars or embedded libraries so services evaluate complex ABAC/RBAC expressions in sub-millisecond memory without network round trips.
+- **Verified architecture — Google Zanzibar:** Published in USENIX ATC 2019, Google's global authorization system backs Drive, YouTube, Cloud IAM, and Calendar. It handles over `10 million` client queries per second at sub-10 ms `p95` latency, using:
+  - Globally distributed Spanner timestamps (**Zookies**) to prevent the **"new enemy" stale-cache privilege bug**.
+  - **Leopard** transitive group-indexing trees.
+- **Verified architecture — AWS Cedar and OPA:** Open Policy Agent (OPA, Cloud Native Computing Foundation) and AWS Cedar (used in Amazon Verified Permissions) run compiled policy bundles locally as sidecars or embedded libraries. Services evaluate complex ABAC/RBAC expressions in sub-millisecond memory without network round trips.
 - **Teaching simplification vs. production reality:** Introductory tutorials often recommend encoding all user permissions inside a JWT or relying on a single `10-minute` Redis cache. In production multi-tenant apps, encoding per-resource ACLs in JWTs hits HTTP header size limits within dozens of objects, and naive TTL caches create security CVEs whenever permissions are revoked.
 
 ## Code / Pseudocode Example
@@ -251,7 +295,10 @@ export class AuthorizationClient {
 
 - **Inputs & outputs:** `isAuthorized` takes `{ principalId, action, resourceId, minZookie }` and returns a boolean authorization verdict.
 - **Design rationale:** Comparing `cached.snapshotVersion >= req.minZookie` guarantees zero stale `ALLOW` verdicts immediately after a permission revocation, while still letting `98%+` of reads hit local RAM when `minZookie` hasn't advanced. Catching errors and returning `false` enforces **fail-closed** defense.
-- **Limitations:** A single in-memory `Map` lacks bounded LRU eviction (production caches must cap memory with LRU/W-TinyLFU) and does not show **singleflight coalescing** when many concurrent requests miss the same freshly bumped `minZookie` at once. Also, `queryGraph` needs a bounded timeout (`e.g., 50 ms`) so slow graph calls don't block worker threads indefinitely.
+- **Limitations:**
+  - A single in-memory `Map` lacks bounded LRU eviction (production caches must cap memory with LRU/W-TinyLFU).
+  - It does not show **singleflight coalescing** when many concurrent requests miss the same freshly bumped `minZookie` at once.
+  - `queryGraph` needs a bounded timeout (`e.g., 50 ms`) so slow graph calls don't block worker threads indefinitely.
 
 ## Common Mistakes and Misconceptions
 
@@ -265,9 +312,15 @@ Configuring a PEP middleware to catch a PDP timeout and fall back to "allow requ
 
 ## Failure Scenarios
 
-1. **The "New Enemy" Stale Permission Bug:** An engineer deletes Bob from `doc:budget`, then Alice pastes sensitive numbers into `doc:budget`. Because Bob's cached permission decision from 5 minutes ago didn't track the ACL write version (`minZookie`), Bob reads the new sensitive edit. **Mitigation:** Persist and pass resource `acl_zookie` on reads and bypass any cached verdict older than `acl_zookie`.
+1. **The "New Enemy" Stale Permission Bug:**
+   - **Cause:** an engineer deletes Bob from `doc:budget`, then Alice pastes sensitive numbers into `doc:budget`. Bob's cached permission decision from 5 minutes ago didn't track the ACL write version (`minZookie`).
+   - **Effect:** Bob reads the new sensitive edit.
+   - **Mitigation:** Persist and pass resource `acl_zookie` on reads and bypass any cached verdict older than `acl_zookie`.
 2. **AuthN Hashing Spike Starving Core Reads:** A password-reset campaign or bot burst doubles login traffic, pegging shared API CPUs at 100% due to Argon2id. **Mitigation:** Isolate `/login` and `/register` onto dedicated worker pools with strict concurrency limits and pre-hash bot filtering.
-3. **Dual-Write ACL Drift:** The Documents service writes a new folder parent to `DocDB` (`UPDATE docs SET parent_id = ...`), then crashes before publishing the tuple update to `AuthZStore`, leaving permissions permanently orphaned. **Mitigation:** Use a transactional outbox worker to reliably synchronize tuple mutations, or treat `AuthZStore` as the single source of truth for parent links.
+3. **Dual-Write ACL Drift:**
+   - **Cause:** the Documents service writes a new folder parent to `DocDB` (`UPDATE docs SET parent_id = ...`), then crashes before publishing the tuple update to `AuthZStore`.
+   - **Effect:** permissions are left permanently orphaned.
+   - **Mitigation:** Use a transactional outbox worker to reliably synchronize tuple mutations, or treat `AuthZStore` as the single source of truth for parent links.
 
 ## Knowledge Checks
 
@@ -286,7 +339,11 @@ Configuring a PEP middleware to catch a PDP timeout and fall back to "allow requ
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — 150 cores and 9.38 GiB of RAM.</strong></p>
-    <p>By Little's Law, <code>1,500 checks/s × 0.100 s = 150</code> concurrent verification operations in flight at every instant. Each active operation consumes 1 core and 64 MiB of working memory, yielding <code>150 cores</code> (before 30% safety headroom) and <code>150 × 64 MiB = 9,600 MiB ≈ 9.38 GiB</code> of concurrent hashing memory.</p>
+    <p>By Little's Law, <code>1,500 checks/s × 0.100 s = 150</code> concurrent verification operations are in flight at every instant. Each active operation consumes 1 core and 64 MiB of working memory. That yields:</p>
+    <ul>
+      <li><code>150 cores</code> (before 30% safety headroom).</li>
+      <li><code>150 × 64 MiB = 9,600 MiB ≈ 9.38 GiB</code> of concurrent hashing memory.</li>
+    </ul>
     <p>This illustrates why Argon2id verification is strictly CPU- and memory-bound—never I/O-bound—and must be isolated from general read APIs.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
@@ -298,7 +355,7 @@ Configuring a PEP middleware to catch a PDP timeout and fall back to "allow requ
   prompt="Explain the architectural difference between a Policy Enforcement Point (PEP) and a Policy Decision Point (PDP), and why separating them matters in a microservice architecture."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>The <strong>Policy Enforcement Point (PEP)</strong> sits directly on the request path (e.g., an API gateway or service handler); it extracts caller claims, action, and target resource, invokes the decision engine, and enforces the result by allowing traffic or returning <code>403 Forbidden</code>.</p>
+    <p>The <strong>Policy Enforcement Point (PEP)</strong> sits directly on the request path (e.g., an API gateway or service handler). It extracts caller claims, action, and target resource, then invokes the decision engine. It enforces the result by allowing traffic or returning <code>403 Forbidden</code>.</p>
     <p>The <strong>Policy Decision Point (PDP)</strong> evaluates the actual policy rules or relationship tuples (such as OPA, Cedar, or a Zanzibar graph engine) and outputs <code>ALLOW</code> or <code>DENY</code>. Separating them avoids duplicating authorization rule logic across Go, Java, and TypeScript microservices while keeping policy updates, audit logging, and caching centralized and consistent.</p>
   </ExpandableAnswer>
 </PracticeQuestion>

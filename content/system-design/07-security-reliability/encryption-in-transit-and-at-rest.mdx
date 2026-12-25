@@ -24,7 +24,12 @@ After completing this lesson, you will be able to:
 
 Confidentiality and integrity fail in two different places in distributed systems: while packets cross untrusted networks (**data in transit**), and while records sit on SSDs, backups, S3 buckets, or database replicas (**data at rest**).
 
-Many teams check a box labeled "HTTPS enabled + EBS disk encryption turned on" and assume cryptography is solved. Yet inside production architectures, subtle flaws regularly undo those protections: unencrypted east-west pod traffic inside shared cloud VPCs allows lateral sniffing; enabling TLS `0-RTT` lets attackers replay payment calls; calling cloud KMS synchronously on every database write bankrupts the team and hits regional rate limits; and reusing a random 96-bit AES-GCM nonce too many times leaks the secret encryption key mathematically.
+Many teams check a box labeled "HTTPS enabled + EBS disk encryption turned on" and assume cryptography is solved. Yet inside production architectures, subtle flaws regularly undo those protections:
+
+- Unencrypted east-west pod traffic inside shared cloud VPCs allows lateral sniffing.
+- Enabling TLS `0-RTT` lets attackers replay payment calls.
+- Calling cloud KMS synchronously on every database write bankrupts the team and hits regional rate limits.
+- Reusing a random 96-bit AES-GCM nonce too many times leaks the secret encryption key mathematically.
 
 ## The Problem Before the Solution
 
@@ -49,7 +54,7 @@ Inside the data center, **Zero-Trust Networking** requires **Mutual TLS (mTLS)**
 - In standard TLS, only the server presents an X.509 certificate. In **mTLS**, both the calling microservice and receiving microservice present short-lived cryptographic workload certificates (for example, SPIFFE X.509 SVIDs rotated automatically every `1–4 hours` by Envoy/Istio sidecars).
 - At the edge load balancer, choose intentionally among:
   - **TLS Termination:** Decrypt at LB/Gateway so it can inspect L7 routes, enforce WAF rules, and pool internal HTTP/2—then re-encrypt over internal **mTLS** (**TLS Re-Encryption** / Bridging).
-  - **TLS Passthrough:** Forward raw TCP/TLS frames untouched to backend pods; required only for strict end-to-end compliance where even the edge proxy must never hold plaintext keys, sacrificing L7 routing and WAF inspection.
+  - **TLS Passthrough:** Forward raw TCP/TLS frames untouched to backend pods. This is required only for strict end-to-end compliance where even the edge proxy must never hold plaintext keys. It sacrifices L7 routing and WAF inspection.
 
 ### 2. Encryption at Rest: Defense in Depth Layers
 
@@ -69,18 +74,62 @@ Why not send a `50 MB` file straight to a Hardware Security Module (HSM) or KMS 
 To encrypt data:
 1. Application asks KMS once: `GenerateDataKey(KEK_ID)`.
 2. KMS returns two items: `{ plaintextDEK, encryptedDEK = Encrypt(KEK, plaintextDEK) }`.
-3. Application encrypts records locally in memory using `plaintextDEK`, binds context with **AAD (Associated Authenticated Data)**, discards `plaintextDEK` from disk, and stores `{ encryptedDEK, nonce, ciphertext, authTag, keyVersion }` together as one self-contained **envelope**!
+3. The application then:
+   - Encrypts records locally in memory using `plaintextDEK`.
+   - Binds context with **AAD (Associated Authenticated Data)**.
+   - Discards `plaintextDEK` from disk.
+   - Stores `{ encryptedDEK, nonce, ciphertext, authTag, keyVersion }` together as one self-contained **envelope**!
 4. To decrypt, the application passes `encryptedDEK` to `KMS.Decrypt` (or hits a short-lived local DEK cache), retrieves `plaintextDEK`, and verifies/decrypts locally.
+
+```pixel
+title: A key that locks another key
+a = server 0,0.8 App
+k = lock 1.7,0 Key service
+d = db 3.3,0.8 Storage
+e = doc 1.7,2 Your file
+a -- k
+a -- d
+a -- e
+# Get a fresh data key | The key service returns the same new key in two forms: one readable, one locked by a master key.
+a > k: new data key
+k > a: key + locked key !ok
+@k accent "master key stays"
+@a accent "holding key"
+# Lock the file yourself | The app encrypts the file locally. Large files never travel to the key service.
+a > e: encrypt
+@e ok "encrypted"
+# Store the file with its locked key | Then forget the readable key.
+a > d: file + locked key !ok
+@d ok "both locked"
+@a none "key forgotten"
+# A thief takes the storage | They have the file and a locked key. Without the key service, neither can be opened.
+@d warn "stolen, useless"
+# Reading it back | The app sends only the small locked key, gets it opened, and decrypts the file.
+d > a: file + locked key
+a > k: open this key
+k > a: key !ok
+@a ok "file readable"
+```
 
 ### 4. KMS Data Key Caching and the AES-GCM Nonce Hazard
 
-Calling `KMS.GenerateDataKey` per record collapses at scale. Instead, **KMS Data Key Caching** holds a `plaintextDEK + encryptedDEK` pair in application RAM and reuses it across many records—bounded strictly by **both** time (`MaxAge`, e.g., `5 minutes`) and volume (`MaxMessagesEncrypted`, e.g., `10,000 messages`), using a **brand-new cryptographically random 96-bit nonce (IV)** for every record!
+Calling `KMS.GenerateDataKey` per record collapses at scale. Instead, **KMS Data Key Caching** holds a `plaintextDEK + encryptedDEK` pair in application RAM and reuses it across many records. Reuse is bounded strictly by **both**:
+
+- Time (`MaxAge`, e.g., `5 minutes`).
+- Volume (`MaxMessagesEncrypted`, e.g., `10,000 messages`).
+
+Every record still uses a **brand-new cryptographically random 96-bit nonce (IV)**!
 
 <Warning title="Never Reuse a Nonce With the Same AES-GCM Key">
-In AES-GCM, encrypting two different messages with the same `(DEK, 96-bit nonce)` completely breaks confidentiality (plaintext XOR recovery) AND leaks the GHASH authentication key—letting an attacker forge arbitrary valid ciphertexts! With random 96-bit nonces, birthday collision risk approaches `2^-32` after roughly `2^32` (~4.29 billion) messages. Capping each cached DEK to `10,000`–`1,000,000` messages (or deriving per-message subkeys via HKDF) keeps nonce collision probability negligible (`under 10^-20`) while limiting blast radius if pod RAM is dumped.
+In AES-GCM, encrypting two different messages with the same `(DEK, 96-bit nonce)` causes two failures:
+
+- It completely breaks confidentiality (plaintext XOR recovery).
+- It leaks the GHASH authentication key, letting an attacker forge arbitrary valid ciphertexts!
+
+With random 96-bit nonces, birthday collision risk approaches `2^-32` after roughly `2^32` (~4.29 billion) messages. The defense is capping each cached DEK to `10,000`–`1,000,000` messages (or deriving per-message subkeys via HKDF). This keeps nonce collision probability negligible (`under 10^-20`) while limiting blast radius if pod RAM is dumped.
 </Warning>
 
-Also always pass **AAD (Associated Authenticated Data)**—such as `tenantId + ":" + recordId + ":" + columnName`—into AES-GCM. Even though AAD is stored unencrypted, AES-GCM cryptographically binds the authentication tag to it, stopping an attacker with DB write access from copying Alice's encrypted `iban` blob into Bob's row (**ciphertext transplant attack**)!
+Also always pass **AAD (Associated Authenticated Data)** into AES-GCM, such as `tenantId + ":" + recordId + ":" + columnName`. AAD is stored unencrypted, but AES-GCM cryptographically binds the authentication tag to it. This stops an attacker with DB write access from copying Alice's encrypted `iban` blob into Bob's row (**ciphertext transplant attack**)!
 
 ## Practical Worked Examples
 
@@ -119,8 +168,8 @@ Scenario:
 
 Trace a sensitive customer payment record from browser submission to encrypted storage and retrieval:
 
-1. **External TLS 1.3 Connection:** The browser negotiates TLS 1.3 (`ECDHE + AES-256-GCM`) with the Edge Load Balancer using a public X.509 certificate stapled with fresh OCSP status (proving the cert hasn't been revoked without forcing the browser to contact a third-party CA synchronously).
-2. **Edge Termination & Internal mTLS Bridging:** The Edge API Gateway terminates external TLS to inspect L7 paths/JWTs, then opens an **mTLS** connection (`TLS 1.3` with mutually verified SPIFFE workload certs) to the `Payments` service inside the mesh.
+1. **External TLS 1.3 Connection:** The browser negotiates TLS 1.3 (`ECDHE + AES-256-GCM`) with the Edge Load Balancer using a public X.509 certificate stapled with fresh OCSP status. Stapling proves the cert hasn't been revoked without forcing the browser to contact a third-party CA synchronously.
+2. **Edge Termination & Internal mTLS Bridging:** The Edge API Gateway terminates external TLS to inspect L7 paths/JWTs. It then opens an **mTLS** connection (`TLS 1.3` with mutually verified SPIFFE workload certs) to the `Payments` service inside the mesh.
 3. **DEK Cache Check:** `Payments` needs to encrypt `bankAccountNumber` for `tenant=t_77, record=rec_991`. It checks its local `DekCache`:
    - If the active cached DEK is under `300 s` old and under `10,000` encryptions, it increments the atomic message counter and reuses `plaintextDEK`.
    - Otherwise, a singleflight promise fetches a fresh `{ plaintextDEK, encryptedDEK }` from KMS (`GenerateDataKey`), updating the cache.
@@ -152,9 +201,14 @@ flowchart LR
 
 - **Edge Gateway:** Terminates public TLS 1.3 (supporting session tickets rotated hourly for forward secrecy and OCSP stapling), enforces HTTP/2 security headers (`HSTS`), and re-encrypts over internal mTLS.
 - **Envoy / Service Mesh Sidecar:** Automatically rotates short-lived workload certificates (`1–4 h` lifetime) via SPIFFE/Workload API and enforces mutual certificate verification before any application packet enters the pod.
-- **Bounded DEK Cache:** Holds recent `plaintextDEK` + `encryptedDEK` pairs strictly in volatile RAM (never swapped to disk) with both age and encryption-count limits so KMS scales smoothly to hundreds of thousands of writes/sec.
-- **Cloud KMS / HSM:** Protects root KEKs inside FIPS 140-3 HSMs, logs every `GenerateDataKey`/`Decrypt` call to immutable security audit streams, and supports non-disruptive KEK rotation (old KEK versions remain available to unwrap older `encryptedDEK` blobs until lazily re-wrapped).
-- **Failure Behavior:** If KMS experiences a transient 30-second outage, active writes using valid cached DEKs continue uninterrupted; decrypting cold `encryptedDEK`s misses if the decryption cache is empty, requiring bounded retries and a graceful `503` circuit break rather than falling back to plaintext writes!
+- **Bounded DEK Cache:** Holds recent `plaintextDEK` + `encryptedDEK` pairs strictly in volatile RAM (never swapped to disk). Both age and encryption-count limits apply, so KMS scales smoothly to hundreds of thousands of writes/sec.
+- **Cloud KMS / HSM:**
+  - Protects root KEKs inside FIPS 140-3 HSMs.
+  - Logs every `GenerateDataKey`/`Decrypt` call to immutable security audit streams.
+  - Supports non-disruptive KEK rotation. Old KEK versions remain available to unwrap older `encryptedDEK` blobs until lazily re-wrapped.
+- **Failure Behavior:** If KMS experiences a transient 30-second outage:
+  - Active writes using valid cached DEKs continue uninterrupted.
+  - Decrypting cold `encryptedDEK`s misses if the decryption cache is empty. That requires bounded retries and a graceful `503` circuit break rather than falling back to plaintext writes!
 
 ## Engineering Trade-Offs
 
@@ -176,9 +230,9 @@ Compare four strategies for protecting data at rest across security boundaries, 
 
 ## Real-World Engineering Context
 
-- **Verified architecture — AWS Encryption SDK & KMS Data Key Caching:** AWS explicitly provides a `CachingCryptoMaterialsManager` with three mandatory bounds (`MaxAge`, `MaxMessagesEncrypted`, `MaxBytesEncrypted`) specifically to eliminate per-record KMS throttling and guard against AES-GCM nonce exhaustion.
-- **Verified architecture — Google Cloud & Tink / Envelope Encryption:** Google Cloud encrypts every storage chunk with its own DEK wrapped by a KMS KEK; Google's **Tink** cryptography library intentionally omits raw AES-GCM functions without explicit nonces/AAD guidance so developers cannot accidentally drop authentication tags or reuse IVs.
-- **Verified architecture — Cloudflare & Internal Zero-Trust mTLS:** Large cloud-native deployments (Google **ALTS**, Uber/Lyft **Envoy/SPIFFE**) assume the data center network itself is hostile and enforce automatic mTLS across every east-west microservice hop, rotating workload certificates every few hours without downtime.
+- **Verified architecture — AWS Encryption SDK & KMS Data Key Caching:** AWS explicitly provides a `CachingCryptoMaterialsManager` with three mandatory bounds (`MaxAge`, `MaxMessagesEncrypted`, `MaxBytesEncrypted`). Its specific purpose is to eliminate per-record KMS throttling and guard against AES-GCM nonce exhaustion.
+- **Verified architecture — Google Cloud & Tink / Envelope Encryption:** Google Cloud encrypts every storage chunk with its own DEK wrapped by a KMS KEK. Google's **Tink** cryptography library intentionally omits raw AES-GCM functions without explicit nonces/AAD guidance, so developers cannot accidentally drop authentication tags or reuse IVs.
+- **Verified architecture — Cloudflare & Internal Zero-Trust mTLS:** Large cloud-native deployments (Google **ALTS**, Uber/Lyft **Envoy/SPIFFE**) assume the data center network itself is hostile. They enforce automatic mTLS across every east-west microservice hop, rotating workload certificates every few hours without downtime.
 - **Teaching simplification vs. production reality:** Introductory tutorials often show `"encrypted = AES.encrypt(secretKeyFromEnv, plaintext)"` using one static application-wide key. In reality, rotating a static key requires re-encrypting an entire multi-terabyte database offline, whereas envelope encryption rotates the **KEK** in milliseconds and lazily re-wraps tiny 64-byte `encryptedDEK` headers without touching bulk ciphertexts!
 
 ## Code / Pseudocode Example
@@ -295,7 +349,10 @@ Unauthenticated encryption modes like AES-CBC or AES-CTR only hide bytes—they 
 ## Failure Scenarios
 
 1. **KMS Quota Exhaustion & Write Blackout:** Deploying a new microservice without DEK caching pushes `GenerateDataKey` QPS past the regional KMS limit, triggering cascading `ThrottlingException` errors across checkout flows. **Mitigation:** Enforce bounded local DEK caching (`MaxAge` + `MaxMessages`) and alert if KMS QPS rises proportionally with write QPS.
-2. **AES-GCM Random Nonce Exhaustion or Static Counter Reset:** A worker process hardcodes a deterministic counter nonce starting at `0` alongside a cached/shared DEK, then restarts—immediately repeating nonces `(0, 1, 2...)` under the same DEK and leaking plaintext XORs. **Mitigation:** Always rotate DEKs per boot/cache window and generate fresh `96-bit` CSPRNG nonces (or use `AES-GCM-SIV` / `XChaCha20-Poly1305` with 192-bit nonces for nonce-misuse resistance).
+2. **AES-GCM Random Nonce Exhaustion or Static Counter Reset:**
+   - **Cause:** a worker process hardcodes a deterministic counter nonce starting at `0` alongside a cached/shared DEK, then restarts.
+   - **Effect:** it immediately repeats nonces `(0, 1, 2...)` under the same DEK and leaks plaintext XORs.
+   - **Mitigation:** Always rotate DEKs per boot/cache window and generate fresh `96-bit` CSPRNG nonces. Or use `AES-GCM-SIV` / `XChaCha20-Poly1305` with 192-bit nonces for nonce-misuse resistance.
 3. **mTLS Root CA Expiry Cascading Collapse:** An internal service mesh CA certificate expires silently after 3 years because nobody tested automated rotation. At `00:00 UTC`, every sidecar rejects every neighbor pod simultaneously. **Mitigation:** Continuously rotate short-lived leaf certificates (`1–24 h`) and automate overlapping multi-root CA trust bundles monitored by expiry SLO alerts.
 
 ## Knowledge Checks
@@ -315,7 +372,12 @@ Unauthenticated encryption modes like AES-CBC or AES-CTR only hide bytes—they 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — 1.25 calls/second.</strong></p>
-    <p>Each pod processes <code>1,000 events/s</code>, so it hits the <code>20,000</code> message limit in <code>20,000 ÷ 1,000 = 20 seconds</code> (well before the 300-second age limit). Therefore, each pod makes <code>1 ÷ 20 = 0.05</code> KMS calls/second. Across <code>25 pods</code>, total fleet KMS QPS equals <code>25 × 0.05 = 1.25 calls/second</code>—a <strong>99.995% reduction</strong> compared to 25,000 uncached calls/second.</p>
+    <ol>
+      <li>Each pod processes <code>1,000 events/s</code>, so it hits the <code>20,000</code> message limit in <code>20,000 ÷ 1,000 = 20 seconds</code> (well before the 300-second age limit).</li>
+      <li>Therefore, each pod makes <code>1 ÷ 20 = 0.05</code> KMS calls/second.</li>
+      <li>Across <code>25 pods</code>, total fleet KMS QPS equals <code>25 × 0.05 = 1.25 calls/second</code>.</li>
+    </ol>
+    <p>That is a <strong>99.995% reduction</strong> compared to 25,000 uncached calls/second.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -341,7 +403,8 @@ Unauthenticated encryption modes like AES-CBC or AES-CTR only hide bytes—they 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>Without <strong>AAD binding</strong> (such as <code>AAD = tenantId + ":" + vendorId</code>), the AES-GCM ciphertext and authentication tag depend only on the DEK, nonce, and plaintext bytes—not on which row owns them.</p>
-    <p>The attacker could execute a <strong>ciphertext transplant (cut-and-paste) attack</strong>: copy the encrypted <code>encryptedDek / nonce / ciphertext / authTag</code> envelope blob from <code>vendor_victim</code> into their own <code>vendor_attacker</code> row! When the application renders the attacker's settings page (or sends a small verification payout), the server decrypts the victim's ciphertext cleanly under the attacker's session because the auth tag still validates.</p>
+    <p>The attacker could execute a <strong>ciphertext transplant (cut-and-paste) attack</strong>. They copy the encrypted <code>encryptedDek / nonce / ciphertext / authTag</code> envelope blob from <code>vendor_victim</code> into their own <code>vendor_attacker</code> row!</p>
+    <p>When the application renders the attacker's settings page (or sends a small verification payout), the server decrypts the victim's ciphertext cleanly under the attacker's session, because the auth tag still validates.</p>
     <p>Binding <code>vendorId</code> and column name inside <code>AAD</code> makes the authentication tag fail immediately if the blob moves rows.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
@@ -354,7 +417,7 @@ Unauthenticated encryption modes like AES-CBC or AES-CTR only hide bytes—they 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>Relying purely on a perimeter VPC firewall implements a fragile <strong>castle-and-moat</strong> model:</p>
-    <p>1. <strong>Lateral movement containment:</strong> If a single low-privilege image-thumbnail pod is compromised via an RCE or SSRF bug, plaintext internal VPC traffic lets the attacker sniff internal tokens, impersonate trusted callers via spoofed HTTP headers, and attack core billing/auth services.</p>
+    <p>1. <strong>Lateral movement containment:</strong> Suppose a single low-privilege image-thumbnail pod is compromised via an RCE or SSRF bug. Plaintext internal VPC traffic lets the attacker sniff internal tokens, impersonate trusted callers via spoofed HTTP headers, and attack core billing/auth services.</p>
     <p>2. <strong>Cryptographic service identity:</strong> mTLS binds every network packet to a verifiable SPIFFE workload identity, letting services enforce strict service-to-service allowlists (e.g., only <code>Checkout</code> may call <code>Ledger</code>).</p>
     <p>3. <strong>Negligible cost with session resumption & AES-NI:</strong> Persistent HTTP/2 mTLS pools amortize TLS handshakes across millions of RPCs, keeping steady-state symmetric encryption overhead under <code>1–3%</code> CPU on modern hardware.</p>
   </ExpandableAnswer>

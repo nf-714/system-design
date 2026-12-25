@@ -15,7 +15,11 @@ origin: "newly-authored"
 
 Modern search interfaces—from Google Search and YouTube to Amazon and developer documentation portals—predict what a user intends to type after only two or three keystrokes. Without autocomplete, mobile typing slows down, typos multiply, and users abandon queries before reaching results.
 
-The core engineering goal is to design a **distributed search autocomplete (typeahead) system** that accepts a partial query prefix and returns the **top 5 most relevant and popular completions in under 50 ms end-to-end (`p99`)**, while continuously adapting to breaking trends from millions of daily completed searches—without ever scanning a transactional database at query time.
+The core engineering goal is a **distributed search autocomplete (typeahead) system** with three hard requirements:
+
+- Accept a partial query prefix and return the **top 5 most relevant and popular completions in under 50 ms end-to-end (`p99`)**.
+- Continuously adapt to breaking trends from millions of daily completed searches.
+- Never scan a transactional database at query time.
 
 ## 2. Clarifying Assumptions
 
@@ -110,7 +114,7 @@ CREATE TABLE trie_snapshots (
 CREATE INDEX idx_snapshots_latest ON trie_snapshots (lang, shard_id, built_at DESC);
 ```
 
-For high-throughput query frequency checkpoints (`10,416 peak writes/s`), we store aggregated time-bucketed counts in **Cassandra / DynamoDB** (or Parquet + Spark/ClickHouse tables) keyed by `(lang, shard_bucket, normalized_query)` rather than hammering a single PostgreSQL primary:
+For high-throughput query frequency checkpoints (`10,416 peak writes/s`), do not hammer a single PostgreSQL primary. Store aggregated time-bucketed counts in **Cassandra / DynamoDB** (or Parquet + Spark/ClickHouse tables) keyed by `(lang, shard_bucket, normalized_query)`.
 
 ```sql
 -- Cassandra / ScyllaDB: Time-Decayed Query Frequency Store
@@ -208,14 +212,20 @@ In the naive design:
 1. A user types `"sys"` in the browser search bar, triggering `GET /v1/autocomplete?q=sys`.
 2. The Load Balancer forwards the call to the API Server.
 3. The API Server normalizes `"sys"` and executes `SELECT query, count FROM search_queries WHERE query LIKE 'sys%' ORDER BY count DESC LIMIT 5` against PostgreSQL.
-4. Even with a B-tree index on `query`, PostgreSQL finds the range `['sys', 'syt')` (potentially 400,000 matching rows), reads all matching index/heap entries, sorts them by `count` in memory or temp disk, and returns the top 5.
+4. Even with a B-tree index on `query`, PostgreSQL pays for every read:
+   - Finds the range `['sys', 'syt')` — potentially 400,000 matching rows.
+   - Reads all matching index/heap entries.
+   - Sorts them by `count` in memory or temp disk.
+   - Returns the top 5.
 5. When the user finally submits `"system design"`, the API synchronously runs an `UPSERT` (`INSERT ... ON CONFLICT DO UPDATE SET count = count + 1`) on the same primary database.
 
 ## 11. Bottlenecks in the Initial Design
 
 Testing the naive design against our **62,500 peak QPS** and **under 50 ms `p99`** targets immediately exposes four catastrophic failures:
 
-1. **Prefix Range-Scan + Sort Explosion (`O(M log M)`):** A B-tree index efficiently locates where `'sy%'` starts, *not* the highest-scoring rows inside that range. At 2–3 characters (`'s'`, `'st'`, `'sy'`), millions of candidate rows match the prefix, forcing database CPU to sort huge candidate sets 60,000 times per second. Latency jumps from `8 ms` to `800+ ms`.
+1. **Prefix Range-Scan + Sort Explosion (`O(M log M)`):** a B-tree index efficiently locates where `'sy%'` starts, *not* the highest-scoring rows inside that range. At 2–3 characters (`'s'`, `'st'`, `'sy'`), millions of candidate rows match the prefix.
+   - **Cost:** database CPU sorts huge candidate sets 60,000 times per second.
+   - **Result:** latency jumps from `8 ms` to `800+ ms`.
 2. **Write-Lock Contention on Hot Queries:** Synchronously incrementing `"weather"` or `"youtube"` thousands of times per second creates row-level lock contention in PostgreSQL, stalling both read queries and telemetry writes.
 3. **No Time Decay:** A simple cumulative counter means queries popular three years ago permanently overshadow breaking news happening right now.
 4. **Global Cross-Continent Latency:** Routing keystrokes from Tokyo or London to a single US-East database already burns `120–180 ms` of speed-of-light RTT before the database even begins scanning.
@@ -226,11 +236,17 @@ We eliminate each bottleneck step by step without introducing unnecessary comple
 
 ### Stage 1: Decouple Writes via Kafka + Streaming Time-Decay Aggregation
 
-First, stop writing synchronously to a query-serving table. Completed searches emit events into **Kafka**, where a **Flink (or Spark Micro-Batch) Aggregator** computes **exponentially time-decayed scores** in 1-minute or 15-minute windows (`score = prev_score * exp(-lambda * delta_t) + new_count`) and writes aggregated totals to the frequency store.
+First, stop writing synchronously to a query-serving table:
+- Completed searches emit events into **Kafka**.
+- A **Flink (or Spark Micro-Batch) Aggregator** computes **exponentially time-decayed scores** in 1-minute or 15-minute windows (`score = prev_score * exp(-lambda * delta_t) + new_count`).
+- It writes aggregated totals to the frequency store.
 
 ### Stage 2: Precomputed Top-K Radix Trie in RAM
 
-Second, eliminate runtime sorting completely. A **Trie Builder Worker** reads the aggregated query scores, filters blocklisted terms, and compiles a compressed **Precomputed Top-K Radix Trie**. Every Trie node stores its pre-sorted array of Top-5 `(queryId, score)` pairs directly on the node! Looking up `"sys"` performs exactly 3 pointer hops (`'s' -> 'y' -> 's'`, or 1 compressed edge hop) and returns the precomputed slice in **`O(prefix.length)` microseconds**—zero subtree traversal, zero sorting.
+Second, eliminate runtime sorting completely. A **Trie Builder Worker** reads the aggregated query scores, filters blocklisted terms, and compiles a compressed **Precomputed Top-K Radix Trie**. Every Trie node stores its pre-sorted array of Top-5 `(queryId, score)` pairs directly on the node!
+
+- **Lookup `"sys"`:** exactly 3 pointer hops (`'s' -> 'y' -> 's'`, or 1 compressed edge hop).
+- **Result:** the precomputed slice in **`O(prefix.length)` microseconds** — zero subtree traversal, zero sorting.
 
 <ArchitectureDiagram
   title="Intermediate Evolution: Decoupled Aggregation + Precomputed Top-K Trie"
@@ -250,11 +266,45 @@ flowchart LR
 ```
 </ArchitectureDiagram>
 
+```pixel
+title: The answer is already on the shelf
+u = phone 0,1 You type
+r = box 1.3,1 s
+n1 = box 2.5,0.2 sy
+n2 = box 2.5,1.9 sh
+t = doc 3.8,0.2 Top 5 for "sy"
+t2 = doc 3.8,1.9 Top 5 for "sh"
+u -- r
+r -- n1
+r -- n2
+n1 -- t
+n2 -- t2
+# A tree of letters | Each step down adds one letter. You type "s", then "y".
+u > r: s
+r > n1: y
+@r accent ""
+@n1 accent "2 steps"
+# The slow way | Looking through every search that starts with "sy" and sorting them would take far too long for each key press.
+@n1 bad "millions below"
+# Prepare the answers | A background job stores the best five results right at each point in the tree.
+@t ok "stored earlier"
+@t2 ok "stored earlier"
+@n1 ok ""
+# So reading is just walking | Two letters, two steps, and the list is there.
+t > n1 !ok
+n1 > u: system design... !ok
+# How it stays fresh | A new tree is built every few minutes and swapped in at once. Slightly old suggestions are fine.
+@t accent "rebuilt often"
+@t2 accent "rebuilt often"
+```
+
 ### Stage 3: Adaptive Prefix Sharding + Edge/CDN Caching + Client Optimizations
 
 At 100M+ queries across multiple languages, a single unsharded Trie eventually hits memory limits and hot-prefix network congestion. We add:
 1. **Frequency-Balanced Prefix Sharding:** Never shard naively by first letter (`'a'`..`'z'`) because `'s'` and `'c'` receive 20× more queries than `'x'` and `'z'`. Instead, assign dynamic variable-length prefix ranges (`"a"–"ap"`, `"aq"–"az"`, `"sa"–"si"`, `"sj"–"sz"`) using historical query density so each shard holds ~equal RAM (`~300 MB`) and balanced QPS.
-2. **CDN Edge Caching for Short Prefixes:** Cache 2- and 3-character prefixes (`"sy"`, `"sys"`) at CDN edge PoPs (`max-age=300`)! Because 2–3 character prefixes cover only `26^2 + 26^3 = 18,252` combinations in English, edge PoPs serve **70%+ of total autocomplete QPS** in under `15 ms` globally without ever hitting origin Trie servers.
+2. **CDN Edge Caching for Short Prefixes:** cache 2- and 3-character prefixes (`"sy"`, `"sys"`) at CDN edge PoPs (`max-age=300`).
+   - **Why it works:** 2–3 character prefixes cover only `26^2 + 26^3 = 18,252` combinations in English.
+   - **Effect:** edge PoPs serve **70%+ of total autocomplete QPS** in under `15 ms` globally, without ever hitting origin Trie servers.
 3. **Browser Local Cache + `100 ms` Debounce:** Clients cache prior keystroke responses in session RAM (so backspacing from `"syst"` to `"sys"` costs zero network calls).
 
 ### Code Example: Precomputed Top-K Trie with Atomic Snapshot Swap
@@ -380,8 +430,10 @@ export class AtomicAutocompleteEngine {
 #### How This Code Works and Its Limitations
 
 - **Inputs & outputs:** `AtomicAutocompleteEngine.query(prefix)` normalizes UTF-8 text and walks character edges in `O(prefix.length)` steps to return pre-sorted Top-5 `{ text, score }` objects. `reloadSnapshot` constructs an entire `TopKTrie` offline in staging memory before flipping `this.activeTrie`.
-- **Design rationale:** Precomputing `topK` on every node shifts all sorting work to the periodic build pipeline (`buildTrie`), guaranteeing predictable sub-millisecond in-memory lookup latency regardless of how many million completions share prefix `"sy"`.
-- **Limitations:** First, character-per-node `Map<string, TrieNode>` objects carry per-object V8/JVM heap overhead—production C++/Rust/Go Trie servers compress single-child chains into **Radix/Patricia Trie** nodes and reference strings by integer IDs in a flat arena buffer to cut RAM by 4–6×. Second, exact prefix matching rejects single-character typos (`"systme"`), which requires a companion edit-distance/n-gram fallback tier when `suggestions.length === 0`.
+- **Design rationale:** precomputing `topK` on every node shifts all sorting work to the periodic build pipeline (`buildTrie`). The payoff: predictable sub-millisecond in-memory lookup latency, regardless of how many million completions share prefix `"sy"`.
+- **Limitations:**
+  - Character-per-node `Map<string, TrieNode>` objects carry per-object V8/JVM heap overhead. Production C++/Rust/Go Trie servers compress single-child chains into **Radix/Patricia Trie** nodes and reference strings by integer IDs in a flat arena buffer, cutting RAM by 4–6×.
+  - Exact prefix matching rejects single-character typos (`"systme"`), which requires a companion edit-distance/n-gram fallback tier when `suggestions.length === 0`.
 
 ## 13. Caching Strategy
 
@@ -389,7 +441,9 @@ Autocomplete relies on a **four-layer caching hierarchy** designed around Zipfia
 
 1. **Client Memory Cache (L0):** Browser/mobile app caches the last 50 prefix responses in memory for 5 minutes. Backspacing `"syste" -> "syst"` hits L0 in `0 ms`.
 2. **CDN Edge PoP Cache (L1):** Global edge nodes cache `GET /v1/autocomplete?q=...&lang=...` for `max-age=300` (`5 min`) with `stale-while-revalidate=60`. Since 2–3 character prefixes represent under 20,000 hot combinations per language, L1 absorbs **70%+ of all traffic** before reaching origin clusters.
-3. **Redis L2 Cluster (Optional Warm Cache for Long-Tail Prefixes):** Only useful if Trie servers are disk-backed (e.g., RocksDB). Because our sharded Top-K Radix Trie lives natively in RAM inside stateless Trie Serving nodes, adding a separate Redis network hop for every lookup is actually *slower* than serving directly from local Trie process RAM (`<0.2 ms` vs `1–2 ms` Redis RTT). Thus, **the in-memory Trie itself acts as the primary ultra-fast read cache**, while Redis is reserved only for emergency blocklist overrides or tiny per-user recent search history (`user:recent:{userId}`, capped at 10 items).
+3. **Redis L2 Cluster (Optional Warm Cache for Long-Tail Prefixes):** only useful if Trie servers are disk-backed (e.g., RocksDB).
+   - **Why not add it here:** the sharded Top-K Radix Trie lives natively in RAM inside stateless Trie Serving nodes, so a separate Redis network hop per lookup is actually *slower* than serving directly from local Trie process RAM (`<0.2 ms` vs `1–2 ms` Redis RTT).
+   - **Result:** **the in-memory Trie itself acts as the primary ultra-fast read cache**. Redis is reserved only for emergency blocklist overrides or tiny per-user recent search history (`user:recent:{userId}`, capped at 10 items).
 
 ## 14. Asynchronous Processing & Queues
 
@@ -397,33 +451,48 @@ Three asynchronous pipelines keep user-facing paths completely non-blocking:
 
 1. **Telemetry Ingestion (Kafka `search.completed`):** Partitioned by `hash(normalized_query)` so identical queries route to the same stream aggregator task, improving micro-batch coalescing before hitting storage.
 2. **Stream Aggregation (Flink / Kafka Streams):** Buffers `10–60 seconds` of identical query events in memory (turning 10,000 clicks on `"world cup score"` into **one** counter increment) before writing to Cassandra's hourly buckets.
-3. **Snapshot Compilation Pipeline (Airflow / Scheduled Workers):** Every 15–60 minutes (plus an ad-hoc fast-track trigger for breaking trends), workers dump top-weighted queries per language shard, strip blocklist violations, serialize the binary Radix Trie artifact to Object Storage (S3), verify SHA-256 checksums, and notify Trie Serving pods via pub/sub or long-poll config (`etcd`/ZooKeeper) to pull and atomically swap.
+3. **Snapshot Compilation Pipeline (Airflow / Scheduled Workers):** every 15–60 minutes (plus an ad-hoc fast-track trigger for breaking trends):
+   1. Workers dump top-weighted queries per language shard.
+   2. Strip blocklist violations.
+   3. Serialize the binary Radix Trie artifact to Object Storage (S3).
+   4. Verify SHA-256 checksums.
+   5. Notify Trie Serving pods via pub/sub or long-poll config (`etcd`/ZooKeeper) to pull and atomically swap.
 
 ## 15. Partitioning, Replication, and Storage Decisions
 
-- **Prefix Range Sharding vs Consistent Hashing on Full Prefix:** If we hashed full prefixes (`"sys"` -> Shard 2, `"syst"` -> Shard 7), every shard would still need the full dataset or miss parent/child compression. Instead, **Prefix-Range Sharding** assigns contiguous ranges (e.g., `"aa"–"az"` -> Shard 0, `"ba"–"co"` -> Shard 1) based on measured traffic + memory weight tracked in a tiny **Shard Routing Map** replicated in every API Gateway's RAM (`< 10 KB`).
-- **Handling Single Hot Prefix Ranges:** If `"co"` (`"covid"`, `"costco"`, `"concert"`) spikes unevenly, split `"co"` dynamically (`"coa"–"com"`, `"con"–"coz"`) on the next snapshot or replicate Shard 1 across more stateless Trie pods (since snapshots are immutable read-only artifacts, adding read replicas is trivial horizontal scaling!).
-- **Multi-Region Geo-Replication:** Build Trie snapshots centrally (or per major language region), replicate immutable snapshot files across S3 buckets in `us-east`, `eu-west`, and `ap-northeast`, and serve reads locally in every region with zero cross-region DB calls.
+- **Prefix Range Sharding vs Consistent Hashing on Full Prefix:** if we hashed full prefixes (`"sys"` -> Shard 2, `"syst"` -> Shard 7), every shard would still need the full dataset or miss parent/child compression.
+  - **Instead:** **Prefix-Range Sharding** assigns contiguous ranges (e.g., `"aa"–"az"` -> Shard 0, `"ba"–"co"` -> Shard 1) based on measured traffic + memory weight, tracked in a tiny **Shard Routing Map** replicated in every API Gateway's RAM (`< 10 KB`).
+- **Handling Single Hot Prefix Ranges:** if `"co"` (`"covid"`, `"costco"`, `"concert"`) spikes unevenly, two options:
+  - Split `"co"` dynamically (`"coa"–"com"`, `"con"–"coz"`) on the next snapshot.
+  - Replicate Shard 1 across more stateless Trie pods (snapshots are immutable read-only artifacts, so adding read replicas is trivial horizontal scaling!).
+- **Multi-Region Geo-Replication:**
+  - Build Trie snapshots centrally (or per major language region).
+  - Replicate immutable snapshot files across S3 buckets in `us-east`, `eu-west`, and `ap-northeast`.
+  - Serve reads locally in every region, with zero cross-region DB calls.
 
 ## 16. Consistency Model
 
 Autocomplete deliberately adopts **Eventual Consistency** with **Atomic Snapshot Monotonicity**:
 
 - **Write-to-Read Visibility Lag:** A newly trending query takes `15–30 minutes` (or `2–5 minutes` via a dedicated hot-trends overlay list) to appear in global suggestions. This satisfies product requirements while isolating the hot read path from write storms.
-- **Snapshot Monotonicity & Moderation Emergency Override:** Once a server loads snapshot `vN`, it never serves mixed nodes from `v(N-1)` and `vN` because the pointer swap is atomic. However, if an unsafe or legally blocked query must vanish *immediately* without waiting 30 minutes for a full Trie rebuild, API Gateways check a tiny in-memory **Hot Blocklist Bloom/Set** (synced via Redis Pub/Sub within 2 seconds) and strip prohibited entries on egress!
+- **Snapshot Monotonicity & Moderation Emergency Override:** once a server loads snapshot `vN`, it never serves mixed nodes from `v(N-1)` and `vN` — the pointer swap is atomic.
+  - **Fast removal:** if an unsafe or legally blocked query must vanish *immediately*, without waiting 30 minutes for a full Trie rebuild, API Gateways check a tiny in-memory **Hot Blocklist Bloom/Set** (synced via Redis Pub/Sub within 2 seconds) and strip prohibited entries on egress!
 
 ## 17. Failure Handling and Recovery
 
-- **Trie Serving Node Crash:** Stateless pod holding immutable snapshot restarts; load balancer health checks (`/healthz` returning `200` only after snapshot load completes) drain traffic within 2–5 seconds to healthy replicas in the same shard pool.
+- **Trie Serving Node Crash:** a stateless pod holding an immutable snapshot restarts. Load balancer health checks (`/healthz` returning `200` only after snapshot load completes) drain traffic within 2–5 seconds to healthy replicas in the same shard pool.
 - **Corrupted Snapshot Artifact:** Serving nodes validate SHA-256 checksum and run a smoke lookup test (`"th"`, `"in"`) on the staged Trie *before* flipping `activeTrie`. If verification fails, the pod rejects the new snapshot, retains the last-known-good `activeTrie`, and fires a high-priority alert.
 - **Kafka / Flink Aggregation Outage:** Search telemetry is best-effort for aggregate trends. If Kafka backs up, telemetry collectors shed load gracefully while Trie servers continue serving cached snapshots indefinitely with zero user-facing impact.
-- **CDN / Origin Outage Fallback:** If backend shards fail completely, edge nodes serve `stale-if-error` cached suggestions for up to 1 hour, and clients silently suppress autocomplete dropdown errors so users can still press Enter and search normally.
+- **CDN / Origin Outage Fallback:** if backend shards fail completely, edge nodes serve `stale-if-error` cached suggestions for up to 1 hour. Clients silently suppress autocomplete dropdown errors, so users can still press Enter and search normally.
 
 ## 18. Security Considerations
 
 - **PII & Sensitive Query Leaks:** Autocomplete must never learn or suggest private data (SSNs, credit cards, email addresses, private URLs). The ingestion pipeline runs regex/NLP PII scrubbers *before* counting queries, and requires a minimum **k-anonymity threshold** (e.g., query must appear from at least `50+` distinct user/session hashes) before entering the global Trie!
 - **Cache Poisoning & Bot Manipulation (Autocomplete Spam):** Attackers deploy botnets to repeatedly search spammy or defamatory phrases to hijack autocomplete dropdowns. Mitigation: deduplicate telemetry per `(ip_subnet/session_fingerprint, query, 1h_window)` in the stream aggregator, apply anomaly spike dampening, and enforce human-reviewed blocklists for sensitive entities.
-- **Input Validation & DoS Protection:** Reject/truncate `q > 100` characters at the API Gateway, rate-limit abnormal per-IP keystroke floods exceeding human typing speed (`> 30 req/s` per IP), and enforce strict TLS (`HTTPS`) so keystrokes aren't snooped on public Wi-Fi.
+- **Input Validation & DoS Protection:**
+  - Reject/truncate `q > 100` characters at the API Gateway.
+  - Rate-limit abnormal per-IP keystroke floods exceeding human typing speed (`> 30 req/s` per IP).
+  - Enforce strict TLS (`HTTPS`) so keystrokes aren't snooped on public Wi-Fi.
 
 ## 19. Observability
 
@@ -432,7 +501,7 @@ Autocomplete deliberately adopts **Eventual Consistency** with **Atomic Snapshot
   - `autocomplete_zero_results_rate` (unexpected jump indicates broken snapshot or language routing bug).
   - `trie_snapshot_age_seconds` (alerts if snapshot freshness lags `> 2 hours`).
   - `trie_reload_failures_total` & `pod_heap_rss_bytes` (monitors double-buffer memory headroom during swaps).
-- **Distributed Tracing & Logs:** Sample 0.1% of requests via OpenTelemetry tracing Gateway -> Shard Router -> Trie Node; log normalized prefix lengths and latency histograms without logging raw user IP + sensitive prefix pairs unnecessarily.
+- **Distributed Tracing & Logs:** sample 0.1% of requests via OpenTelemetry tracing Gateway -> Shard Router -> Trie Node. Log normalized prefix lengths and latency histograms — without logging raw user IP + sensitive prefix pairs unnecessarily.
 - **Alerts:** Page on-call if origin `p99 > 45 ms` for 3 consecutive minutes, `5xx` rate `> 0.1%`, or `snapshot_age > 2× build_interval`.
 
 ## 20. Trade-Offs and Alternatives
@@ -476,17 +545,18 @@ flowchart LR
   S3 -.->|"Atomic Double-Buffer Swap"| Shard1
   S3 -.->|"Atomic Double-Buffer Swap"| ShardN
 ```
+
 </ArchitectureDiagram>
 
 ### Architecture Walkthrough
 
 - **Component responsibilities:** The **CDN Edge** terminates TLS and serves hot 2–3 character prefixes globally. **API Gateways** normalize prefixes, enforce rate limits and hot blocklists, and route misses using an in-memory **Prefix Shard Map**. **Trie Serving Shards** hold immutable double-buffered Top-K Radix Tries in RAM. Offline/streaming components (**Collector -> Kafka -> Flink -> Cassandra -> Trie Builder -> S3**) run completely decoupled from user keystrokes.
 - **Scaling behavior:** Adding read capacity requires launching stateless Trie replicas pulling immutable shards from S3; CDN shields origin clusters from Zipfian short-prefix bursts.
-- **Failure behavior:** If Flink, Cassandra, or S3 fails temporarily, serving pods continue answering 100% of queries from their active RAM snapshot with zero degradation; if one Trie replica crashes, peer replicas inside that shard's autoscaling group absorb traffic seamlessly.
+- **Failure behavior:** if Flink, Cassandra, or S3 fails temporarily, serving pods continue answering 100% of queries from their active RAM snapshot, with zero degradation. If one Trie replica crashes, peer replicas inside that shard's autoscaling group absorb traffic seamlessly.
 
 ## 22. Requirement Verification
 
-- **Sub-50 ms `p99` Latency:** Verified — `70%` of requests finish at CDN Edge (`10–20 ms` RTT), and origin misses execute `O(L)` RAM pointer lookups (`< 1 ms` compute, `< 35 ms` regional RTT).
+- **Sub-50 ms `p99` Latency:** verified — `70%` of requests finish at CDN Edge (`10–20 ms` RTT). Origin misses execute `O(L)` RAM pointer lookups (`< 1 ms` compute, `< 35 ms` regional RTT).
 - **65,000 Peak QPS:** Verified — CDN absorbs `~45,000 QPS`; remaining `~20,000 QPS` splits across 8 shards (`~2,500 QPS/shard`), trivially served by 2–3 small replicas per shard with `> 70%` headroom.
 - **Time-Decayed Trends & Safety:** Verified — Flink applies exponential time decay (`halfLife = 72h`), k-anonymity + bot deduplication strip spam/PII, and emergency blocklists bypass snapshot rebuild lag in 2 seconds.
 - **Zero-Downtime Updates:** Verified — Double-buffered atomic swap builds staged Tries off the read path and validates checksums before pointer flip.
@@ -494,11 +564,14 @@ flowchart LR
 ## 23. Interview Follow-Up Questions
 
 1. **How would you support breaking news trends within 60 seconds without rebuilding the entire 2.24 GB Trie?**
-   Maintain a separate lightweight **Fast-Trending Overlay** (top 1,000 surging queries updated every 60 seconds via Redis/PubSub into API Gateway RAM, `<= 1 MB`). On every lookup, merge the Top-K results from the main static Trie with matching entries from the tiny Fast-Trending Overlay before returning top 5.
+   Maintain a separate lightweight **Fast-Trending Overlay** — the top 1,000 surging queries, updated every 60 seconds via Redis/PubSub into API Gateway RAM (`<= 1 MB`). On every lookup, merge the Top-K results from the main static Trie with matching entries from the tiny Fast-Trending Overlay before returning top 5.
 2. **How do you handle personalized autocomplete (e.g., user's own previous searches or private contacts)?**
-   Never pollute the shared global Trie with user-specific entries. Store each user's last 50 recent queries either locally in client IndexedDB/SQLite or in a bounded per-user Redis list (`user:history:{userId}`), query it in parallel at the API Gateway (or client), and blend 1–2 personal matches at the top of the merged list.
+   Never pollute the shared global Trie with user-specific entries.
+   - **Store** each user's last 50 recent queries — either locally in client IndexedDB/SQLite, or in a bounded per-user Redis list (`user:history:{userId}`).
+   - **Query** it in parallel at the API Gateway (or client).
+   - **Blend** 1–2 personal matches at the top of the merged list.
 3. **What if a user makes a typo like `"systme desgin"`?**
-   When the exact prefix Trie returns fewer than `limit` suggestions, fall back asynchronously (or on explicit secondary pass) to a **SymSpell / Levenshtein Edit-Distance-1 Index** or character n-gram inverted index over only the **top 100,000 most popular queries**—covering 90%+ of common spelling mistakes without blowing the 50 ms budget on 100M long-tail queries.
+   When the exact prefix Trie returns fewer than `limit` suggestions, fall back asynchronously (or on an explicit secondary pass) to a **SymSpell / Levenshtein Edit-Distance-1 Index** or a character n-gram inverted index over only the **top 100,000 most popular queries**. That covers 90%+ of common spelling mistakes without blowing the 50 ms budget on 100M long-tail queries.
 
 ## 24. Exercises and Worked Solutions
 
@@ -529,7 +602,11 @@ flowchart LR
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Diagnose the skew:</strong> Alphabetical distribution is heavily skewed; English words and queries starting with <code>'s'</code>, <code>'c'</code>, and <code>'p'</code> carry 15–30× more volume and subtree depth than <code>'x'</code>, <code>'q'</code>, or <code>'z'</code>.</p>
-    <p><strong>Two complementary fixes:</strong> (1) Switch from fixed 1-letter buckets to <strong>traffic-weighted variable-length prefix-range sharding</strong> using a small control-plane routing table (e.g., split <code>'s'</code> across <code>sa-sh</code>, <code>si-sq</code>, <code>sr-sz</code>, while grouping <code>w-z</code> onto one shared shard). (2) Deploy CDN edge caching for 2- and 3-character prefixes so hot <code>"s*"</code> traffic absorbs at the edge before reaching Shard <code>'s'</code>.</p>
+    <p><strong>Two complementary fixes:</strong></p>
+    <ol>
+      <li>Switch from fixed 1-letter buckets to <strong>traffic-weighted variable-length prefix-range sharding</strong> using a small control-plane routing table (e.g., split <code>'s'</code> across <code>sa-sh</code>, <code>si-sq</code>, <code>sr-sz</code>, while grouping <code>w-z</code> onto one shared shard).</li>
+      <li>Deploy CDN edge caching for 2- and 3-character prefixes so hot <code>"s*"</code> traffic absorbs at the edge before reaching Shard <code>'s'</code>.</li>
+    </ol>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -548,7 +625,11 @@ flowchart LR
       <li>Active Trie memory = <code>(100M × 140 B) + 1.2 GB = 14.0 GB + 1.2 GB = 15.2 GB</code>.</li>
       <li>Double-buffering requires <code>2 × 15.2 GB = 30.4 GB</code>, which exceeds a 16 GB host!</li>
     </ul>
-    <p><strong>Conclusion:</strong> You must either upgrade serving nodes to 64 GB RAM (keeping single-shard simplicity) or partition across at least <strong>4–8 prefix-range shards</strong> (`~3.8 GB` active / `7.6 GB` double-buffered on 4 shards, or `~1.9 GB` active / `3.8 GB` double-buffered on 8 shards), leaving safe OS and GC headroom.</p>
+    <p><strong>Conclusion:</strong> two paths forward:</p>
+    <ul>
+      <li>Upgrade serving nodes to 64 GB RAM, keeping single-shard simplicity.</li>
+      <li>Partition across at least <strong>4–8 prefix-range shards</strong> (`~3.8 GB` active / `7.6 GB` double-buffered on 4 shards, or `~1.9 GB` active / `3.8 GB` double-buffered on 8 shards), leaving safe OS and GC headroom.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 

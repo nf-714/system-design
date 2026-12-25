@@ -22,19 +22,32 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-The metrics lesson (`/courses/system-design/07-security-reliability/metrics`) showed that fleet-wide histograms can tell you your `p99` checkout latency is 1.8 seconds. The logging lesson (`/courses/system-design/07-security-reliability/logging`) showed that a canonical wide event can tell you what happened to one request in one service. Neither can answer the question that actually ends incidents: *for a request that took 1.8 seconds across six services, where did the time go?*
+Two earlier lessons each answer part of the picture:
 
-**Distributed tracing** answers it. A *trace* records a request's full journey as a tree of timed operations (*spans*), each attributed to a service, so that the 1.8 seconds decompose into a waterfall: 5 ms of gateway routing, 812 ms waiting on the payment service, and inside that, 790 ms of a single retry loop against a flaky bank API. Tracing is the third pillar of observability, and unlike logs and metrics, its unit of analysis is neither the event nor the time series—it is the *causal path*.
+- The metrics lesson (`/courses/system-design/07-security-reliability/metrics`) showed that fleet-wide histograms can tell you your `p99` checkout latency is 1.8 seconds.
+- The logging lesson (`/courses/system-design/07-security-reliability/logging`) showed that a canonical wide event can tell you what happened to one request in one service.
+
+Neither can answer the question that actually ends incidents: *for a request that took 1.8 seconds across six services, where did the time go?*
+
+**Distributed tracing** answers it. A *trace* records a request's full journey as a tree of timed operations (*spans*), each attributed to a service. The 1.8 seconds then decompose into a waterfall:
+
+- 5 ms of gateway routing.
+- 812 ms waiting on the payment service.
+- Inside that, 790 ms of a single retry loop against a flaky bank API.
+
+Tracing is the third pillar of observability. Unlike logs and metrics, its unit of analysis is neither the event nor the time series. It is the *causal path*.
 
 ## The Problem Before the Solution
 
-An e-commerce platform handles checkout through six services: `gateway -> auth -> cart -> inventory -> payment -> email`. One morning, the latency dashboard shows checkout `p99` climbing from 400 ms to 1.9 s. Error rates are flat; every service's own metrics look "a bit slow but fine." Three engineers debug in parallel for 90 minutes:
+An e-commerce platform handles checkout through six services: `gateway -> auth -> cart -> inventory -> payment -> email`. One morning, the latency dashboard shows checkout `p99` climbing from 400 ms to 1.9 s. Error rates are flat. Every service's own metrics look "a bit slow but fine." Three engineers debug in parallel for 90 minutes:
 
 - The **cart** team sees its own handler time averaging 60 ms and concludes the slowness is downstream.
-- The **payment** team sees its `p50` at 120 ms and its `p99` at 1.6 s, but its logs are interleaved across thousands of requests; isolating *the slow ones* means grepping timestamps across three log stores and hoping clocks are aligned.
+- The **payment** team sees its `p50` at 120 ms and its `p99` at 1.6 s, but its logs are interleaved across thousands of requests. Isolating *the slow ones* means grepping timestamps across three log stores and hoping clocks are aligned.
 - The **gateway** team sees connections waiting on upstream and proposes increasing connection-pool sizes—treating the symptom.
 
-The root cause, discovered by accident, is a retry loop in `payment`: when the bank API returns `502`, a misconfigured client retries four times with no backoff cap, and one in a hundred checkouts eats `4 × 400 ms` of serialized retries. Every service told the truth about its own slice. No service could see the *composition* of a single end-to-end request. That composition—causality plus timing—is exactly what a trace records.
+The root cause, discovered by accident, is a retry loop in `payment`. When the bank API returns `502`, a misconfigured client retries four times with no backoff cap. One in a hundred checkouts eats `4 × 400 ms` of serialized retries.
+
+Every service told the truth about its own slice. No service could see the *composition* of a single end-to-end request. That composition, causality plus timing, is exactly what a trace records.
 
 ## First-Principles Explanation
 
@@ -63,14 +76,49 @@ The mechanics:
 3. Every outbound call—HTTP, gRPC, even Kafka message headers—**injects** a new `traceparent` carrying the same trace ID, the current span's ID as the parent, and a `sampled` flag telling downstream whether to record.
 4. The callee **extracts** the header and repeats the process. Async workers extract from message headers when they consume, so background work stays attached to the originating request.
 
-Two rules keep traces trustworthy. First, **propagate context everywhere or nowhere in between**: a single un-instrumented hop severs the tree—downstream spans get new trace IDs and the request appears to end mid-flight. Second, **sanitize external input**: never blindly trust a `traceparent` from the public internet; validate the format (8-bit version, 32 hex trace ID, 16 hex span ID) or mint your own, since trace IDs feed sampling and quota decisions.
+Two rules keep traces trustworthy:
+
+1. **propagate context everywhere or nowhere in between**: a single un-instrumented hop severs the tree. Downstream spans get new trace IDs and the request appears to end mid-flight.
+2. **sanitize external input**: never blindly trust a `traceparent` from the public internet. Validate the format (8-bit version, 32 hex trace ID, 16 hex span ID) or mint your own, since trace IDs feed sampling and quota decisions.
+
+```pixel
+title: Following one request through the building
+g = server 0,0.6 Gateway
+o = server 1.4,0.6 Orders
+p = server 2.8,0 Payments
+s = server 2.8,1.4 Stock
+t = doc 1.4,2.2 Trace
+g -- o
+o -- p
+o -- s
+# Start a trace | The gateway creates a trace id and records its own span: a start time and an end time.
+@g accent "trace T1, span 1"
+g > o: T1, parent 1
+# Each step notes its parent | Orders records span 2 and remembers it was called by span 1.
+@o accent "span 2, from 1"
+o > p: T1, parent 2
++ o > s: T1, parent 2
+@p accent "span 3, from 2"
+@s accent "span 4, from 2"
+# Spans are sent separately | Each service reports its own span. The parent numbers let the tool rebuild the tree.
+g > t !ok
+o > t !ok
+p > t !ok
+s > t !ok
+@t ok "1 > 2 > 3, 4"
+# Now the slow part is obvious | Payments took 800 of 900 ms. Without the trace, three teams would each say "not us".
+@p bad "800 ms"
+@s ok "20 ms"
+# One missing link breaks it | If orders forgets to pass the header along, payments starts a new trace and the story splits in two.
+@o warn "must pass it on"
+```
 
 ### 3. Sampling: You Cannot Record Everything
 
 At 5,000 requests/second across 4 services with ~8 spans per request, a fleet generates roughly 160,000 spans/second. Recording all of them is possible but rarely worth the cost, so tracers **sample**:
 
-- **Head-based sampling** decides at request start, usually by hashing the trace ID into a percentage. It is cheap and predictable (`10%` of everything), but blind: it records 10% of boring healthy requests and *drops 90% of the rare pathological requests you actually need*, unless you add exception paths (always-record errors).
-- **Tail-based sampling** decides at request end, when the full picture is visible: keep 100% of traces that were slow (`duration > 1 s`), errored, or crossed a suspicious attribute threshold, plus a small random slice of healthy traffic. This guarantees the interesting tail survives—but it requires buffering every trace in memory until completion, so it belongs in a collector pipeline, not the application.
+- **Head-based sampling** decides at request start, usually by hashing the trace ID into a percentage. It is cheap and predictable (`10%` of everything), but blind. It records 10% of boring healthy requests and *drops 90% of the rare pathological requests you actually need*, unless you add exception paths (always-record errors).
+- **Tail-based sampling** decides at request end, when the full picture is visible. It keeps 100% of traces that were slow (`duration > 1 s`), errored, or crossed a suspicious attribute threshold, plus a small random slice of healthy traffic. This guarantees the interesting tail survives. But it requires buffering every trace in memory until completion, so it belongs in a collector pipeline, not the application.
 
 The logging lesson made the same trade for log retention (`100%` of errors, `10%` of healthy reads). Tracing differs in one key way: **the unit of sampling is the whole trace, decided once**, not per-event, so a sampled trace is always complete and a dropped trace is entirely absent.
 
@@ -82,7 +130,7 @@ The logging lesson made the same trade for log retention (`100%` of errors, `10%
 - **Automatic instrumentation:** web frameworks, HTTP clients, and database drivers ship OTel plugins that create and propagate spans with zero business-code changes.
 - **OTLP:** the OpenTelemetry Line Protocol, the standard wire format for shipping spans (gRPC or HTTP) to a collector.
 - **Collector:** a deployable pipeline component receiving OTLP, applying **processors** (tail sampling, redaction, batching) and **exporting** to one or more backends. Centralizing tail sampling in the collector keeps application code simple and lets you change policy fleet-wide.
-- **Correlation with the other pillars:** OTel spans carry the same `trace_id` your structured logs embed (as shown in the logging lesson) and support **exemplars**—individual trace IDs attached to histogram buckets in metrics—so a red `p99` bucket on the dashboard links straight to example slow traces.
+- **Correlation with the other pillars:** OTel spans carry the same `trace_id` your structured logs embed (as shown in the logging lesson). They also support **exemplars**: individual trace IDs attached to histogram buckets in metrics. A red `p99` bucket on the dashboard then links straight to example slow traces.
 
 ## Practical Worked Examples
 
@@ -153,7 +201,10 @@ Add tracing to a microservice fleet in six steps:
 3. **Instrument the third-party seams.** Add explicit spans around database drivers, cache clients, and external APIs—these are where tail latency hides. Name spans after the *operation and target* (`paymentclient.charge`, `postgres SELECT orders`), not `doWork`.
 4. **Propagate across async boundaries.** Inject `traceparent` into message headers when producing to queues and extract on consume (as covered for correlation IDs in the logging lesson), so workers' spans attach to the originating trace.
 5. **Deploy a collector with tail-based sampling.** Applications export 100% of spans over OTLP to a collector tier; the collector buffers complete traces, keeps errors/slow/flagged traces plus a small healthy slice, and exports to your backend. Size the collector buffer for peak trace throughput—the unsampled stream is what makes tail decisions reliable.
-6. **Close the loop with the other pillars.** Embed `trace_id` in every structured log line, attach exemplar trace IDs to latency histogram buckets, and link incident dashboards to pre-filtered trace searches (slow AND route = checkout), so on-call goes from red metric to culprit span in minutes rather than 90.
+6. **Close the loop with the other pillars**, so on-call goes from red metric to culprit span in minutes rather than 90:
+   - Embed `trace_id` in every structured log line.
+   - Attach exemplar trace IDs to latency histogram buckets.
+   - Link incident dashboards to pre-filtered trace searches (slow AND route = checkout).
 
 ## Architecture Diagram
 
@@ -178,6 +229,7 @@ sequenceDiagram
   Q-)Worker: "consume + extract traceparent"
   Note over Worker: "async span attaches to same trace T"
 ```
+
 </ArchitectureDiagram>
 
 <ArchitectureDiagram
@@ -228,10 +280,12 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified — W3C Trace Context:** the `traceparent`/`tracestate` headers are a W3C Recommendation adopted by OpenTelemetry, Envoy, and major cloud vendors, which is what allows a browser, an istio sidecar, and a Go service from different vendors to contribute spans to one trace.
-- **Verified — Google's Dapper:** Google's 2010 Dapper paper introduced the modern trace/span model with context propagation via annotations and low-overhead sampling, and reported that engineers valued trace data most for latency debugging and long-tail analysis—the exact use case this lesson's worked example reproduces.
-- **Verified — OpenTelemetry:** the CNCF project unified OpenTracing and OpenCensus into a single API/SDK/collector standard with tail-sampling processors available out of the box; it is now the de facto instrumentation layer across languages.
-- **Teaching simplification:** our tail-sampling rules used duration and error thresholds. Production collector configs typically combine several rules with ordering and per-rule rates (for example, `50%` of slow traces, `100%` of Sev-impacting routes), and very large fleets run *head* sampling on high-volume internal traffic with *tail* sampling reserved for edge-facing request paths.
+- **Verified — W3C Trace Context:** the `traceparent`/`tracestate` headers are a W3C Recommendation adopted by OpenTelemetry, Envoy, and major cloud vendors. This is what allows a browser, an istio sidecar, and a Go service from different vendors to contribute spans to one trace.
+- **Verified — Google's Dapper:** Google's 2010 Dapper paper introduced the modern trace/span model with context propagation via annotations and low-overhead sampling. It reported that engineers valued trace data most for latency debugging and long-tail analysis, the exact use case this lesson's worked example reproduces.
+- **Verified — OpenTelemetry:** the CNCF project unified OpenTracing and OpenCensus into a single API/SDK/collector standard with tail-sampling processors available out of the box. It is now the de facto instrumentation layer across languages.
+- **Teaching simplification:** our tail-sampling rules used duration and error thresholds. In production:
+  - Collector configs typically combine several rules with ordering and per-rule rates (for example, `50%` of slow traces, `100%` of Sev-impacting routes).
+  - Very large fleets run *head* sampling on high-volume internal traffic, with *tail* sampling reserved for edge-facing request paths.
 
 ## Code / Pseudocode Example
 
@@ -305,8 +359,10 @@ class Tracer {
 
 ### How This Code Works and Its Limitations
 
-- **Inputs & outputs:** `startFromIncoming` validates and extracts an incoming `traceparent` (rejecting malformed or all-zero IDs) or roots a fresh trace; it returns a function that stamps outbound headers so every child call propagates the same trace ID with this span as parent. `end` closes the span and queues it for batched OTLP export.
-- **Design rationale:** centralizing propagation in one helper prevents the classic "one forgotten client call breaks the trace tree" bug, and validating headers at trust boundaries protects sampling and quota systems from attacker-chosen trace IDs.
+- **Inputs & outputs:**
+  - `startFromIncoming` validates and extracts an incoming `traceparent` (rejecting malformed or all-zero IDs) or roots a fresh trace. It returns a function that stamps outbound headers, so every child call propagates the same trace ID with this span as parent.
+  - `end` closes the span and queues it for batched OTLP export.
+- **Design rationale:** centralizing propagation in one helper prevents the classic "one forgotten client call breaks the trace tree" bug. Validating headers at trust boundaries protects sampling and quota systems from attacker-chosen trace IDs.
 - **Limitations:** the real OTel SDK handles async context (spans crossing async/await boundaries via context managers), baggage propagation, resource attributes, and backpressured export. A single in-memory buffer also loses spans on crash—production SDKs spill to disk or tolerate loss by design, exactly like the non-blocking log pipelines from the logging lesson.
 
 ## Common Mistakes and Misconceptions
@@ -317,13 +373,19 @@ Tracing is only as strong as its weakest link. If service A calls service B thro
 
 - **Sampling errors but dropping healthy traces' context:** head sampling with a blanket 10% rate means 90% of the rare 1-in-500 pathological requests are gone forever. Either keep errors at 100% via a head-sampler exception, or move the decision to a tail-sampling collector.
 - **Span bloat:** attaching full request/response payloads as span attributes turns tracing into an expensive, PII-leaking logging system. Keep spans to names, timings, and bounded attributes; payloads belong in (redacted) logs.
-- **Comparing service-local medians to end-to-end p99:** the sum of per-service medians has no relationship to user-experienced `p99`—only the trace's critical path composition explains the tail (the same aggregation trap the metrics lesson demonstrated with per-pod quantiles).
+- **Comparing service-local medians to end-to-end p99:** the sum of per-service medians has no relationship to user-experienced `p99`. Only the trace's critical path composition explains the tail (the same aggregation trap the metrics lesson demonstrated with per-pod quantiles).
 
 ## Failure Scenarios
 
 1. **Clock skew corrupting waterfalls:** spans on hosts with drifting clocks render before their parents, making "retries that took 1.2 s" look like "negative wait time." **Mitigation:** use NTP/chrony discipline, and prefer backends that re-align child spans under their parents by recorded parent relationships rather than raw timestamps.
-2. **Collector overload during an incident:** error rates spike 50×, exactly the traces tail sampling keeps at 100%, and the collector's buffer exhausts. **Mitigation:** rate-limit per-rule keep (for example, keep at most N slow traces/sec), size buffers for incident multipliers, and alert on collector drop counters—the observability pipeline needs its own monitoring (dead-man's-switch thinking from the monitoring lesson).
-3. **Propagation through a queue without headers:** a producer publishes to Kafka without injecting `traceparent` into message headers; the worker's async spans detach from the trace, and the "checkout slow" investigation dead-ends at an enqueue span. **Mitigation:** wrap producer/consumer with OTel instrumentation plugins that treat message brokers as first-class propagation carriers.
+2. **Collector overload during an incident:**
+   - **Cause:** error rates spike 50×, exactly the traces tail sampling keeps at 100%.
+   - **Effect:** the collector's buffer exhausts.
+   - **Mitigation:** rate-limit per-rule keep (for example, keep at most N slow traces/sec), size buffers for incident multipliers, and alert on collector drop counters. The observability pipeline needs its own monitoring (dead-man's-switch thinking from the monitoring lesson).
+3. **Propagation through a queue without headers:**
+   - **Cause:** a producer publishes to Kafka without injecting `traceparent` into message headers.
+   - **Effect:** the worker's async spans detach from the trace, and the "checkout slow" investigation dead-ends at an enqueue span.
+   - **Mitigation:** wrap producer/consumer with OTel instrumentation plugins that treat message brokers as first-class propagation carriers.
 
 ## Knowledge Checks
 
@@ -342,7 +404,8 @@ Tracing is only as strong as its weakest link. If service A calls service B thro
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: A.</strong></p>
-    <p>Head-based sampling decides at request start by hashing the trace ID—it has no knowledge of the request's eventual outcome, so the rare pathological requests are retained only at the blanket rate (~10%). The rare 0.2% pathological population is exactly what tail-based sampling exists for: once the full trace is buffered in the collector, a rule such as "keep 100% of traces with duration over 800 ms or any error span" guarantees every interesting trace survives, while healthy traffic can be kept at 1% to control cost.</p>
+    <p>Head-based sampling decides at request start by hashing the trace ID. It has no knowledge of the request's eventual outcome, so the rare pathological requests are retained only at the blanket rate (~10%).</p>
+    <p>The rare 0.2% pathological population is exactly what tail-based sampling exists for. Once the full trace is buffered in the collector, a rule such as "keep 100% of traces with duration over 800 ms or any error span" guarantees every interesting trace survives. Healthy traffic can be kept at 1% to control cost.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -353,8 +416,21 @@ Tracing is only as strong as its weakest link. If service A calls service B thro
   prompt="Decode the W3C header 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' field by field, and explain what the receiving service must do with each part when creating its own span."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>The header has four fields: <code>00</code> is the version; <code>4bf92f3577b34da6a3ce929d0e0e4736</code> is the 32-hex-character <strong>trace ID</strong> shared by every span in the request; <code>00f067aa0ba902b7</code> is the 16-hex-character <strong>span ID of the caller's current span</strong>; <code>01</code> is the flags byte whose lowest bit marks the request as <strong>sampled</strong>.</p>
-    <p>The receiver must (1) keep the same trace ID unchanged so its span joins the existing tree, (2) record the incoming span ID as its <strong>parent</strong> so the tree preserves causality, (3) mint its own fresh span ID for the span it creates, and (4) honor the sampled flag (or its collector's tail policy) when deciding whether to record. On every outbound call it repeats the process: same trace ID, its own span ID as the new parent.</p>
+    <p>The header has four fields:</p>
+    <ul>
+      <li><code>00</code> is the version.</li>
+      <li><code>4bf92f3577b34da6a3ce929d0e0e4736</code> is the 32-hex-character <strong>trace ID</strong> shared by every span in the request.</li>
+      <li><code>00f067aa0ba902b7</code> is the 16-hex-character <strong>span ID of the caller's current span</strong>.</li>
+      <li><code>01</code> is the flags byte whose lowest bit marks the request as <strong>sampled</strong>.</li>
+    </ul>
+    <p>The receiver must:</p>
+    <ol>
+      <li>Keep the same trace ID unchanged so its span joins the existing tree.</li>
+      <li>Record the incoming span ID as its <strong>parent</strong> so the tree preserves causality.</li>
+      <li>Mint its own fresh span ID for the span it creates.</li>
+      <li>Honor the sampled flag (or its collector's tail policy) when deciding whether to record.</li>
+    </ol>
+    <p>On every outbound call it repeats the process: same trace ID, its own span ID as the new parent.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -366,7 +442,12 @@ Tracing is only as strong as its weakest link. If service A calls service B thro
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Culprit:</strong> the retry storm inside <code>payment.charge</code>. Three failed serialized attempts (~1,210 ms) are pure waste against a persistently failing upstream, and even the successful fourth attempt adds ~400 ms the user waits on before the response completes.</p>
-    <p><strong>Quantification:</strong> fixing the retry policy (cap at 2 attempts with exponential backoff, or fail fast to a fallback path) removes roughly three of the four serialized attempts' contribution. Replacing 1,606 ms of attempt time with a single ~400 ms attempt reduces the payment span from 1,806 ms to roughly 400-500 ms including one bounded retry, taking the end-to-end trace from ~1,912 ms to ~500-600 ms—an approximately <strong>3-4x p99 improvement</strong> from one configuration fix. The email span is asynchronous and off the critical path, so it contributes nothing to user-perceived latency.</p>
+    <p><strong>Quantification:</strong> fixing the retry policy (cap at 2 attempts with exponential backoff, or fail fast to a fallback path) removes roughly three of the four serialized attempts' contribution.</p>
+    <ul>
+      <li>Replacing 1,606 ms of attempt time with a single ~400 ms attempt reduces the payment span from 1,806 ms to roughly 400-500 ms, including one bounded retry.</li>
+      <li>The end-to-end trace goes from ~1,912 ms to ~500-600 ms.</li>
+    </ul>
+    <p>That is an approximately <strong>3-4x p99 improvement</strong> from one configuration fix. The email span is asynchronous and off the critical path, so it contributes nothing to user-perceived latency.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

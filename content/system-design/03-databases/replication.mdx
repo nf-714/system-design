@@ -33,9 +33,17 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Keeping only one copy of persistent state violates the most fundamental rule of reliable systems: hardware fails, networks drop packets, and availability zones go dark. **Database replication** maintains copies of the same dataset across multiple database nodes connected by a network so the system survives machine crashes, serves higher read concurrency, and places data closer to geographically distributed users.
+Keeping only one copy of persistent state violates the most fundamental rule of reliable systems: hardware fails, networks drop packets, and availability zones go dark.
 
-While the goal sounds straightforward—copy every write to other machines—the moment a network sits between copies, physics forces an unavoidable tension between **write latency**, **availability under network partitions**, and **read freshness**. Every major database architecture represents a distinct bet on that trade-off: PostgreSQL streaming logs from one primary, multi-region setups accepting writes in multiple data centers simultaneously, or Cassandra and Dynamo clusters coordinating read and write quorums without a leader at all.
+**Database replication** maintains copies of the same dataset across multiple database nodes connected by a network. The system then survives machine crashes, serves higher read concurrency, and places data closer to geographically distributed users.
+
+The goal sounds straightforward: copy every write to other machines. But the moment a network sits between copies, physics forces an unavoidable tension between **write latency**, **availability under network partitions**, and **read freshness**.
+
+Every major database architecture represents a distinct bet on that trade-off:
+
+- PostgreSQL streams logs from one primary.
+- Multi-region setups accept writes in multiple data centers simultaneously.
+- Cassandra and Dynamo clusters coordinate read and write quorums without a leader at all.
 
 ## The Problem Before the Solution
 
@@ -49,9 +57,11 @@ Putting redundant copies of the database onto separate machines in different rac
 
 ## First-Principles Explanation
 
-Replication answers a deceptively tricky distributed systems question: **when two or more machines store copies of the same logical state, who decides the order of mutations, and how quickly must other copies reflect each mutation?**
+Replication answers a deceptively tricky distributed systems question. Two or more machines store copies of the same logical state: **who decides the order of mutations, and how quickly must other copies reflect each mutation?**
 
-Before picking a topology, recognize one strict boundary: **full-dataset replication does not scale write throughput or storage capacity**. Because every replica must eventually store and apply *all* writes, adding 10 read replicas leaves single-row write capacity capped at what one leader (or quorum) can absorb. Scaling writes and total dataset size beyond one host requires **partitioning and sharding**, covered in the next lesson.
+Before picking a topology, recognize one strict boundary: **full-dataset replication does not scale write throughput or storage capacity**.
+
+Every replica must eventually store and apply *all* writes. Adding 10 read replicas therefore leaves single-row write capacity capped at what one leader (or quorum) can absorb. Scaling writes and total dataset size beyond one host requires **partitioning and sharding**, covered in the next lesson.
 
 ### 1. Single-Leader (Primary–Replica) Replication
 
@@ -63,25 +73,71 @@ How the log encodes changes matters deeply:
 - **Write-Ahead Log (WAL) shipping:** Ships exact physical disk page byte offsets (used by PostgreSQL streaming replication). Fast and exact, but tightly couples leader and follower to identical storage engine versions and CPU architectures.
 - **Logical (row-based) replication:** Ships row-level before/after tuples (`table=users, pk=7, balance: 90 -> 100`). Decouples storage engines, enables zero-downtime major version upgrades, and feeds change-data-capture (CDC) pipelines cleanly.
 
+```pixel
+title: The copy that is a moment behind
+u = client 0,0.7 You
+l = db 1.6,0 Leader
+f1 = db 3.2,0 Follower 1
+f2 = db 1.6,1.6 Follower 2
+u -- l
+u -- f2
+l -- f1
+l -- f2
+# All writes go to one place | You change your name to Sam. The leader decides the order of every change.
+u > l: name = Sam
+@l ok "Sam"
+@f1 none "Alex"
+@f2 none "Alex"
+# Copies travel | The leader sends the change on. Follower 1 has it, while follower 2 is still busy.
+l > f1: name = Sam !ok
+@f1 ok "Sam"
+@f2 warn "Alex (behind)"
+# You read too soon | Your page refresh is served by follower 2, and your change seems to have vanished.
+u > f2: my name?
+f2 > u: Alex !bad
+@f2 bad "stale"
+# It catches up | The change arrives a moment later. Nothing was lost, it was just late.
+l > f2: name = Sam !ok
+@f2 ok "Sam"
+# Avoid the surprise | After someone writes, send their own reads to the leader for a short while. Others can still use followers.
+u > l: my name?
+l > u: Sam !ok
+```
+
 #### Synchronous vs. Asynchronous vs. Semi-Synchronous Replication
 
-- **Synchronous:** The leader waits until the follower writes the log entry to disk (or applies it) and sends an `ACK` before replying `200 OK` to the client. Guarantees zero data loss if the leader dies, at the price of doubling write latency across the network—and **halting all writes** if that synchronous follower freezes or loses connectivity.
-- **Asynchronous:** The leader commits locally and replies immediately to the client, streaming WAL entries in the background. Write latency stays near local disk speed, and the leader stays available even if followers disconnect—but if the leader's disk dies before lagging bytes leave the host, those committed writes are permanently lost.
+- **Synchronous:** The leader waits until the follower writes the log entry to disk (or applies it) and sends an `ACK` before replying `200 OK` to the client.
+  - **Benefit:** guarantees zero data loss if the leader dies.
+  - **Cost:** doubles write latency across the network. It also means **halting all writes** if that synchronous follower freezes or loses connectivity.
+- **Asynchronous:** The leader commits locally and replies immediately to the client, streaming WAL entries in the background.
+  - **Benefit:** write latency stays near local disk speed, and the leader stays available even if followers disconnect.
+  - **Cost:** if the leader's disk dies before lagging bytes leave the host, those committed writes are permanently lost.
 - **Semi-synchronous (production compromise):** Configure *one* follower as synchronous and all others as asynchronous. If the synchronous follower becomes unreachable, the leader promotes an asynchronous follower to synchronous status so durability stays at two copies without blocking writes indefinitely on a single dead replica.
 
 #### Replication Lag Anomalies
 
 When clients read from asynchronous replicas that trail the leader by `50 ms` to several seconds, three classic user-visible anomalies emerge:
 
-1. **Violation of Read-Your-Own-Writes (Read-After-Write Consistency):** A user updates their profile bio on the primary and refreshes the page; the load balancer routes the `GET` to a lagging replica that still shows the old bio. *Mitigations:* route the user's reads to the primary for `T` seconds after they write, or attach a **Log Sequence Number (LSN) watermark** to the user's session so any replica serving that read waits until its replayed LSN reaches `>= writeLSN`.
-2. **Non-Monotonic Reads (Time Moving Backward):** A user refreshes a comment feed twice. Request 1 hits Replica A (`lag = 20 ms`, shows new comment); Request 2 hits Replica B (`lag = 1,200 ms`, comment disappears!). *Mitigation:* pin each user session to a consistent replica (sticky hashing by `userId`) so their perceived timeline only advances forward.
-3. **Out-of-Order Causal Prefixes:** Bob asks "Ready to deploy?" (written to Shard 1, fast replica) and Alice replies "Yes, shipping now!" (written to Shard 2, faster replica—or replicated asynchronously out of causal order). Observer Carol sees Alice's answer before Bob's question. *Mitigation:* colocate causally related entities on the same shard, or pass explicit causal version vectors.
+1. **Violation of Read-Your-Own-Writes (Read-After-Write Consistency):** A user updates their profile bio on the primary and refreshes the page. The load balancer routes the `GET` to a lagging replica that still shows the old bio. *Mitigations:*
+   - Route the user's reads to the primary for `T` seconds after they write.
+   - Attach a **Log Sequence Number (LSN) watermark** to the user's session, so any replica serving that read waits until its replayed LSN reaches `>= writeLSN`.
+2. **Non-Monotonic Reads (Time Moving Backward):** A user refreshes a comment feed twice.
+   - Request 1 hits Replica A (`lag = 20 ms`, shows new comment).
+   - Request 2 hits Replica B (`lag = 1,200 ms`, comment disappears!).
+
+   *Mitigation:* pin each user session to a consistent replica (sticky hashing by `userId`) so their perceived timeline only advances forward.
+3. **Out-of-Order Causal Prefixes:**
+   - Bob asks "Ready to deploy?" (written to Shard 1, fast replica).
+   - Alice replies "Yes, shipping now!" (written to Shard 2, faster replica—or replicated asynchronously out of causal order).
+   - Observer Carol sees Alice's answer before Bob's question.
+
+   *Mitigation:* colocate causally related entities on the same shard, or pass explicit causal version vectors.
 
 ### 2. Multi-Leader Replication
 
 When a single leader lives in `us-east-1`, writes from Tokyo pay `160+ ms` WAN round-trip latency—and offline mobile apps cannot reach *any* cloud leader at all. **Multi-leader (active-active) replication** allows multiple nodes (often one leader per region, or each local device DB) to accept writes independently and replicate changes asynchronously to peer leaders.
 
-The fundamental price is **write conflicts**: if User A edits `doc_42.title = "Q4 Roadmap"` in Virginia at the exact same millisecond User B edits `doc_42.title = "Annual Plan"` in Frankfurt, both leaders commit locally with `200 OK` before learning about the other's write.
+The fundamental price is **write conflicts**. Suppose User A edits `doc_42.title = "Q4 Roadmap"` in Virginia. At the exact same millisecond, User B edits `doc_42.title = "Annual Plan"` in Frankfurt. Both leaders commit locally with `200 OK` before learning about the other's write.
 
 Common conflict resolution strategies each carry strict trade-offs:
 
@@ -100,15 +156,20 @@ Durability and read freshness rely on **quorum overlap**:
 - Let **`W`** = number of nodes that must acknowledge a write before it succeeds.
 - Let **`R`** = number of nodes queried on a read before returning a result.
 
-Whenever **`W + R > N`**, the write set and read set must intersect in at least **`W + R - N >= 1`** node by the Pigeonhole Principle. Because the coordinator checks version numbers or timestamps across all `R` responses and returns the newest version, at least one node in `R` holds the latest confirmed write.
+Whenever **`W + R > N`**, the write set and read set must intersect in at least **`W + R - N >= 1`** node by the Pigeonhole Principle. So at least one node in `R` holds the latest confirmed write. The coordinator checks version numbers or timestamps across all `R` responses and returns the newest version.
 
 <Callout type="important" title="When W + R > N Still Leaks Stale Reads">
-Quorum math is necessary, not magical. Even with `W + R > N`, stale reads occur under (1) **sloppy quorums / hinted handoff** when writes land temporarily on fallback nodes outside the home `N`, (2) **concurrent overlapping writes** resolved via skewed LWW clocks, (3) a node crashing with un-flushed memory buffers, or (4) **read-during-write** races before `W` nodes commit.
+Quorum math is necessary, not magical. Even with `W + R > N`, stale reads occur under:
+
+1. **sloppy quorums / hinted handoff**, when writes land temporarily on fallback nodes outside the home `N`.
+2. **concurrent overlapping writes** resolved via skewed LWW clocks.
+3. A node crashing with un-flushed memory buffers.
+4. **read-during-write** races before `W` nodes commit.
 </Callout>
 
 To heal divergent replicas in leaderless clusters, databases combine two mechanisms:
 
-1. **Read Repair (On-Demand):** During a read of `R` (or all `N`) replicas, if the coordinator sees `Node 1 = v7`, `Node 2 = v7`, `Node 3 = v5`, it returns `v7` to the caller and asynchronously writes `v7` back to `Node 3`.
+1. **Read Repair (On-Demand):** During a read of `R` (or all `N`) replicas, suppose the coordinator sees `Node 1 = v7`, `Node 2 = v7`, `Node 3 = v5`. It returns `v7` to the caller and asynchronously writes `v7` back to `Node 3`.
 2. **Anti-Entropy via Merkle Trees (Background):** Replicas exchange compact cryptographic hash trees over key ranges. Only mismatched branches trigger targeted key synchronization, preventing full-table network scans when repairing cold keys that are rarely read.
 
 ## Practical Worked Examples
@@ -138,7 +199,7 @@ Quantifying replication latency, lag accumulation, and quorum fault tolerance re
      Reads hit 1 node (~1 ms), but ANY single dead node blocks ALL writes!
 </Calculation>
 
-Notice the practical lesson from Calculation #2: even if a primary has plenty of CPU during a bulk migration, **single-threaded replica replay** can silently drive read replicas `30 seconds` behind reality, breaking user workflows unless updates are rate-limited or parallelized per partition.
+Notice the practical lesson from Calculation #2. Even if a primary has plenty of CPU during a bulk migration, **single-threaded replica replay** can silently drive read replicas `30 seconds` behind reality. That breaks user workflows unless updates are rate-limited or parallelized per partition.
 
 ## Step-by-Step Walkthrough
 
@@ -188,16 +249,28 @@ flowchart LR
 
 - **Primary DB (Single-Leader):** Serializes concurrent transactions using locks or MVCC, appends committed mutations to the WAL, and streams log blocks to followers.
 - **Semi-Sync & Async Replicas:** Apply received WAL entries strictly in commit order, exposing `replay_lsn` metrics so routing layers know exactly how far behind they sit.
-- **Coordinator Node (Leaderless):** Stateless proxy acting on behalf of the client; fans out reads/writes to all `N` replicas, counts ACKs until `W` or `R` thresholds succeed, reconciles version vectors/timestamps, and fires background read repairs.
+- **Coordinator Node (Leaderless):** Stateless proxy acting on behalf of the client. It:
+  - Fans out reads/writes to all `N` replicas.
+  - Counts ACKs until `W` or `R` thresholds succeed.
+  - Reconciles version vectors/timestamps and fires background read repairs.
 
 ### Communication Patterns and Scaling Behavior
 
-- **Scaling reads:** Adding asynchronous read replicas scales read QPS nearly linearly for read-heavy workloads (`10:1` to `100:1` read-to-write ratios), up to the point where primary network egress or WAL generation limits fan-out (often solved via cascading/tree replication).
-- **Scaling writes:** Single-leader replication *cannot* scale writes horizontally; multi-leader scales regional write latency at the cost of conflict complexity; leaderless scales write distribution only when combined with **consistent-hash partitioning** across a cluster larger than `N`.
+- **Scaling reads:** Adding asynchronous read replicas scales read QPS nearly linearly for read-heavy workloads (`10:1` to `100:1` read-to-write ratios). This holds up to the point where primary network egress or WAL generation limits fan-out (often solved via cascading/tree replication).
+- **Scaling writes:**
+  - **Single-leader** replication *cannot* scale writes horizontally.
+  - **Multi-leader** scales regional write latency at the cost of conflict complexity.
+  - **Leaderless** scales write distribution only when combined with **consistent-hash partitioning** across a cluster larger than `N`.
 
 ### Failure Behavior
 
-- **Single-leader primary crash:** An orchestration controller (e.g., Patroni, AWS RDS failover) detects heartbeat loss, elects the replica with the highest WAL LSN, fences the old primary (preventing split-brain!), and updates DNS/VIP routing. Any asynchronous WAL bytes never shipped off the dead primary are lost.
+- **Single-leader primary crash:** An orchestration controller (e.g., Patroni, AWS RDS failover):
+  1. Detects heartbeat loss.
+  2. Elects the replica with the highest WAL LSN.
+  3. Fences the old primary (preventing split-brain!).
+  4. Updates DNS/VIP routing.
+
+  Any asynchronous WAL bytes never shipped off the dead primary are lost.
 - **Leaderless node outage:** As long as at least `max(W, R)` replicas out of `N` remain reachable, reads and writes succeed with zero failover pause. Under strict quorums, losing more than `N - W` nodes halts writes unless the cluster enables **sloppy quorums**.
 
 ## Engineering Trade-Offs
@@ -220,9 +293,17 @@ flowchart LR
 
 Production databases combine these primitives in nuanced ways rather than implementing pure textbook extremes:
 
-- **Verified industry pattern — PostgreSQL & MySQL HA:** Production PostgreSQL clusters (e.g., RDS Multi-AZ, Patroni with etcd) typically pair **one synchronous or semi-synchronous standby** in a second availability zone (giving RPO ≈ 0) with **multiple asynchronous read replicas** for reporting and regional read acceleration. MySQL uses **Global Transaction Identifiers (GTIDs)** to make re-pointing replicas during failover deterministic.
-- **Verified industry pattern — Dynamo vs. Cassandra:** Amazon's original **Dynamo (2007)** paper popularized `(N, R, W)` quorums, **sloppy quorums with hinted handoff**, **Merkle tree anti-entropy**, and **vector clocks** returning conflicting sibling values to shopping-cart clients. In contrast, **Apache Cassandra** and **ScyllaDB** keep Dynamo's tunable quorum model (`LOCAL_QUORUM`, `QUORUM`, `ONE`) and hinted handoff, but replace vector clocks with **Last-Write-Wins (LWW) column timestamps**—simplifying application reads while accepting silent data loss under NTP clock drift.
-- **Teaching simplification note:** Diagrams often depict `R = 2` hitting only 2 nodes. In practice, systems like Cassandra send a full data request to the fastest node (determined by dynamic snitch latency tracking) and lightweight **digest (hash) requests** to the remaining `R - 1` nodes, fetching full rows only if digests mismatch!
+- **Verified industry pattern — PostgreSQL & MySQL HA:**
+  - **PostgreSQL:** production clusters (e.g., RDS Multi-AZ, Patroni with etcd) typically pair **one synchronous or semi-synchronous standby** in a second availability zone (giving RPO ≈ 0) with **multiple asynchronous read replicas** for reporting and regional read acceleration.
+  - **MySQL** uses **Global Transaction Identifiers (GTIDs)** to make re-pointing replicas during failover deterministic.
+- **Verified industry pattern — Dynamo vs. Cassandra:**
+  - Amazon's original **Dynamo (2007)** paper popularized `(N, R, W)` quorums, **sloppy quorums with hinted handoff**, and **Merkle tree anti-entropy**. It also popularized **vector clocks** returning conflicting sibling values to shopping-cart clients.
+  - **Apache Cassandra** and **ScyllaDB** keep Dynamo's tunable quorum model (`LOCAL_QUORUM`, `QUORUM`, `ONE`) and hinted handoff. In contrast, they replace vector clocks with **Last-Write-Wins (LWW) column timestamps**. This simplifies application reads while accepting silent data loss under NTP clock drift.
+- **Teaching simplification note:** Diagrams often depict `R = 2` hitting only 2 nodes. In practice, systems like Cassandra send:
+  - A full data request to the fastest node (determined by dynamic snitch latency tracking).
+  - Lightweight **digest (hash) requests** to the remaining `R - 1` nodes.
+
+  They fetch full rows only if digests mismatch!
 
 ## Code / Pseudocode Example
 
@@ -338,7 +419,10 @@ export class QuorumCoordinator<T> {
 
 - **Inputs and outputs:** `QuorumCoordinator` accepts `N` replica clients along with `W` and `R` thresholds validated at construction (`W + R > N`). `write()` resolves as soon as `W` replicas confirm; `read()` collects `R` responses, returns the highest-version record, and triggers non-blocking read repair on stale respondents.
 - **Why structured this way:** Racing `N` promises and resolving immediately at `W` or `R` completions avoids tail-latency stalls from a single slow replica while still guaranteeing overlap.
-- **Limitations:** First, `nextVersion` assumes the caller reads or generates a causally monotonic version (in real systems, concurrent writers need **version vectors / Lamport clocks** or read-before-write compare-and-set to avoid overwriting concurrent updates). Second, if a node crashes before persisting to disk or if a sloppy quorum routes writes elsewhere during a network partition, `W + R > N` alone cannot prevent stale reads. Third, querying all `N` nodes amplifies read network fan-out; production engines send full reads to 1 node and hash digests to `R - 1` nodes.
+- **Limitations:**
+  - **Versioning:** `nextVersion` assumes the caller reads or generates a causally monotonic version. In real systems, concurrent writers need **version vectors / Lamport clocks** or read-before-write compare-and-set to avoid overwriting concurrent updates.
+  - **Staleness:** `W + R > N` alone cannot prevent stale reads if a node crashes before persisting to disk, or if a sloppy quorum routes writes elsewhere during a network partition.
+  - **Fan-out:** querying all `N` nodes amplifies read network fan-out. Production engines send full reads to 1 node and hash digests to `R - 1` nodes.
 
 ## Common Mistakes and Misconceptions
 
@@ -347,14 +431,22 @@ Adding 10 read replicas does NOT multiply your database's write capacity. In sin
 </Warning>
 
 - **Confusing High Availability with Disaster-Proof Backups:** Replicating an accidental `DROP TABLE users` or buggy bulk `DELETE` copies that destruction to every replica in milliseconds. Replication protects against hardware failures; **point-in-time snapshots and immutable backups** protect against human or software errors.
-- **Treating `W + R > N` as Linearizability:** Even strict quorums are *not* automatically linearizable (strongly consistent) if two readers observe an in-flight write differently before read repair finishes, or if LWW discards concurrent updates due to clock skew.
+- **Treating `W + R > N` as Linearizability:** Even strict quorums are *not* automatically linearizable (strongly consistent). This fails if:
+  - Two readers observe an in-flight write differently before read repair finishes.
+  - LWW discards concurrent updates due to clock skew.
 - **Using Multi-Leader "Because It Sounds Better":** Multi-leader architectures introduce brutal conflict-resolution edge cases, auto-increment ID collisions, and uniqueness-constraint violations (two users registering the same email in separate regions simultaneously).
 
 ## Failure Scenarios
 
 1. **Split-Brain Primary Election:** During a network partition, both old Primary A and newly promoted Primary B believe they hold leadership and accept diverging writes. *Mitigation:* use consensus-backed leases (etcd/ZooKeeper), STONITH ("Shoot The Other Node In The Head") power/network fencing, and epoch/fencing tokens rejected by storage nodes.
-2. **Replication Storm / Cascade Lag:** A primary performs a massive `UPDATE orders SET archived = true` affecting 50 million rows; replica WAL apply falls 15 minutes behind, causing automated health checks to mark replicas unhealthy and shift all read traffic onto the already-overloaded primary. *Mitigation:* batch large mutations (`LIMIT 5000` with pauses), exclude lagging replicas gracefully rather than crashing the primary, and size replica IOPS symmetrically with the primary.
-3. **Sloppy Quorum Stale Read After Partition Heals:** During an AZ partition with `N=3, W=2, R=2`, writes temporarily spill onto fallback Node D via hinted handoff. Once the partition heals, a reader hits Nodes A and B before Node D delivers its hints, reading pre-partition stale data. *Mitigation:* disable sloppy quorums (`strict` quorum mode) when strong read freshness matters more than write availability.
+2. **Replication Storm / Cascade Lag:**
+   - **Cause:** a primary performs a massive `UPDATE orders SET archived = true` affecting 50 million rows. Replica WAL apply falls 15 minutes behind.
+   - **Effect:** automated health checks mark replicas unhealthy and shift all read traffic onto the already-overloaded primary.
+   - **Mitigation:** batch large mutations (`LIMIT 5000` with pauses), exclude lagging replicas gracefully rather than crashing the primary, and size replica IOPS symmetrically with the primary.
+3. **Sloppy Quorum Stale Read After Partition Heals:**
+   - **Cause:** during an AZ partition with `N=3, W=2, R=2`, writes temporarily spill onto fallback Node D via hinted handoff.
+   - **Effect:** once the partition heals, a reader hits Nodes A and B before Node D delivers its hints, reading pre-partition stale data.
+   - **Mitigation:** disable sloppy quorums (`strict` quorum mode) when strong read freshness matters more than write availability.
 
 ## Knowledge Checks
 
@@ -373,7 +465,8 @@ Adding 10 read replicas does NOT multiply your database's write capacity. In sin
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — Tolerates 2 failures; minimum overlap of 1 replica.</strong></p>
-    <p>With <code>N = 5</code>, <code>W = 3</code>, and <code>R = 3</code>, both writes and reads require 3 healthy replicas, so <code>5 - 3 = 2</code> replicas can be down simultaneously without halting operations. By the Pigeonhole Principle, minimum guaranteed overlap is <code>W + R - N = 3 + 3 - 5 = 1</code> replica.</p>
+    <p><strong>Failures tolerated:</strong> with <code>N = 5</code>, <code>W = 3</code>, and <code>R = 3</code>, both writes and reads require 3 healthy replicas. So <code>5 - 3 = 2</code> replicas can be down simultaneously without halting operations.</p>
+    <p><strong>Overlap:</strong> by the Pigeonhole Principle, minimum guaranteed overlap is <code>W + R - N = 3 + 3 - 5 = 1</code> replica.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -384,7 +477,12 @@ Adding 10 read replicas does NOT multiply your database's write capacity. In sin
   prompt="Why does Last-Write-Wins (LWW) conflict resolution in multi-leader or leaderless databases risk silent data loss even when nodes run NTP clock synchronization?"
   >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>NTP across distributed hosts only guarantees loose synchronization—typically within a few milliseconds to tens of milliseconds during load spikes or network jitter—and cannot prevent backward clock jumps (slew/step adjustments). If Node A commits write <code>X = 1</code> at real physical time <code>t = 100 ms</code> with a fast clock reading <code>108 ms</code>, and Node B commits a causally subsequent write <code>X = 2</code> at <code>t = 105 ms</code> with a slower clock reading <code>103 ms</code>, LWW compares <code>108 &gt; 103</code> and silently drops Node B's newer write without raising any error.</p>
+    <p>NTP across distributed hosts only guarantees loose synchronization, typically within a few milliseconds to tens of milliseconds during load spikes or network jitter. It cannot prevent backward clock jumps (slew/step adjustments). For example:</p>
+    <ol>
+      <li>Node A commits write <code>X = 1</code> at real physical time <code>t = 100 ms</code> with a fast clock reading <code>108 ms</code>.</li>
+      <li>Node B commits a causally subsequent write <code>X = 2</code> at <code>t = 105 ms</code> with a slower clock reading <code>103 ms</code>.</li>
+      <li>LWW compares <code>108 &gt; 103</code> and silently drops Node B's newer write without raising any error.</li>
+    </ol>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -398,7 +496,7 @@ Adding 10 read replicas does NOT multiply your database's write capacity. In sin
     <p>This is a classic violation of <strong>read-your-own-writes</strong> consistency caused by asynchronous replication lag. Routing <em>all</em> reads to the primary would destroy read scalability. Instead, apply targeted freshness guarantees:</p>
     <ul>
       <li><strong>Option 1 (LSN Watermark Routing):</strong> Return the primary's commit WAL LSN on checkout completion (stored in a short-lived cookie or session). When fetching <code>GET /orders/:id</code>, the API checks the chosen replica's <code>pg_last_wal_replay_lsn()</code>; if behind, it waits up to e.g. 20 ms or routes only that request to the primary.</li>
-      <li><strong>Option 2 (Time-Window Primary Pinning):</strong> Pin only the writing user's read requests for the <code>orders</code> resource to the primary for a short window (e.g., 5–10 seconds post-checkout), while all catalog browsing and non-recent reads continue hitting replicas.</li>
+      <li><strong>Option 2 (Time-Window Primary Pinning):</strong> Pin only the writing user's read requests for the <code>orders</code> resource to the primary for a short window (e.g., 5–10 seconds post-checkout). All catalog browsing and non-recent reads continue hitting replicas.</li>
     </ul>
   </ExpandableAnswer>
 </PracticeQuestion>

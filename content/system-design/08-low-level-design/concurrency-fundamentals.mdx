@@ -24,11 +24,22 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Two requests hit your ticket-booking service at the same millisecond. Each runs the same code, on the same data, in a language whose documentation says is "single-threaded." Yet seat 14A gets sold twice. This is the essential paradox of concurrency: **individually correct code, executed concurrently, produces incorrect results**—not because any single execution is wrong, but because the *interleaving* of two executions is a third execution nobody designed or tested.
+Two requests hit your ticket-booking service at the same millisecond. Each runs the same code, on the same data, in a language whose documentation says is "single-threaded." Yet seat 14A gets sold twice.
 
-Concurrency is a low-level-design topic, not just an operating-systems one. Every state transition you model with the [State Machines](/courses/system-design/08-low-level-design/state-machines) lesson becomes a race condition the moment two webhooks for the same entity arrive simultaneously. Every `SELECT` followed by an `UPDATE` is a potential check-then-act bug. Every database transaction, message consumer, and connection pool is a concurrency device whose failure modes you must be able to predict.
+This is the essential paradox of concurrency: **individually correct code, executed concurrently, produces incorrect results**. No single execution is wrong. The *interleaving* of two executions is a third execution nobody designed or tested.
 
-This lesson builds the topic from first principles: what threads and interleavings physically are, why races happen, what mutexes and atomic operations actually guarantee, when and why deadlock strikes, and how all of this maps onto the TypeScript/JavaScript services most readers actually build.
+Concurrency is a low-level-design topic, not just an operating-systems one:
+
+- Every state transition you model with the [State Machines](/courses/system-design/08-low-level-design/state-machines) lesson becomes a race condition the moment two webhooks for the same entity arrive simultaneously.
+- Every `SELECT` followed by an `UPDATE` is a potential check-then-act bug.
+- Every database transaction, message consumer, and connection pool is a concurrency device whose failure modes you must be able to predict.
+
+This lesson builds the topic from first principles:
+
+- What threads and interleavings physically are, and why races happen.
+- What mutexes and atomic operations actually guarantee.
+- When and why deadlock strikes.
+- How all of this maps onto the TypeScript/JavaScript services most readers actually build.
 
 ## The Problem Before the Solution
 
@@ -53,7 +64,7 @@ The deeper failure mode is worse. Suppose a well-meaning engineer wraps the flow
 
 - Each request holds a pooled connection for roughly 500 ms, so the pool of 10 sustains about 20 requests/second.
 - Presale traffic is 40 requests/second, so requests queue for connections.
-- The queue is long, so the PSP call inside the transaction times out at 3 seconds, connections are released late, the queue grows, and the service hard-crashes with pool timeouts even though the database itself is nearly idle.
+- The queue is long, so the PSP call inside the transaction times out at 3 seconds. Connections are released late and the queue grows. The service hard-crashes with pool timeouts even though the database itself is nearly idle.
 
 One bug (double-sell) plus one attempted fix (wrap in a transaction) equals a second bug (pool exhaustion). Both are concurrency bugs—caused not by wrong logic but by *sharing* (a row, a pool) across *interleaved* executions.
 
@@ -63,7 +74,7 @@ One bug (double-sell) plus one attempted fix (wrap in a transaction) equals a se
 
 A **thread** is an independent sequence of instructions with its own call stack, sharing the process's heap with other threads. The operating system scheduler preempts threads—pausing one anywhere between two instructions and running another—so from the program's perspective, the interleaving is **nondeterministic and unpredictable**.
 
-If thread A runs instructions `A1, A2, A3` and thread B runs `B1, B2, B3`, the number of possible interleavings is the number of ways to merge the two sequences while preserving each thread's internal order:
+Suppose thread A runs instructions `A1, A2, A3` and thread B runs `B1, B2, B3`. The number of possible interleavings is the number of ways to merge the two sequences while preserving each thread's internal order:
 
 ```text
 Interleavings(3, 3) = C(6, 3) = 20
@@ -82,18 +93,67 @@ A **race condition** occurs when a program's correctness depends on the relative
 3. **Intermediate-state exposure.** One thread observes another's half-finished mutation—e.g., a transfer that has debited account A but not yet credited account B, while a reporting query sums balances and sees money that has vanished. The fix is making the multi-step mutation atomic (a transaction) or invisible (write-then-publish).
 
 <Callout type="info" title="Races Need Three Ingredients">
-A memorable checklist due to the Java concurrency literature: a race requires (1) two or more concurrently executing contexts, (2) at least one shared mutable resource, and (3) at least one context that both reads and writes the resource. Remove any one—no shared state, no mutation, or no overlap in time—and the race is structurally impossible. Every fix in this lesson is a strategy for removing one ingredient.
+A memorable checklist comes from the Java concurrency literature. A race requires:
+
+1. Two or more concurrently executing contexts.
+2. At least one shared mutable resource.
+3. At least one context that both reads and writes the resource.
+
+Remove any one (no shared state, no mutation, or no overlap in time) and the race is structurally impossible. Every fix in this lesson is a strategy for removing one ingredient.
 </Callout>
+
+```pixel
+title: Two threads, one lost update
+a = server 0,0 Thread A
+b = server 0,1.8 Thread B
+k = lock 1.7,2.1 Lock
+m = db 3,0.8 counter
+a -- m
+b -- m
+b .. k
+# Both read | The counter is 5. A and B each want to add one, and both read 5 at nearly the same time.
+@m none "5"
+a > m: read
++ b > m: read
+@a accent "sees 5"
+@b accent "sees 5"
+# Both write 6 | Each adds one to what it saw. Two additions happened, but the counter went up by one.
+a > m: write 6
+b > m: write 6 !bad
+@m bad "6, not 7"
+# Take turns | With a lock, A must finish reading and writing before B may start.
+@m none "5"
+@a ok "has the lock"
+@b warn "waiting"
+@k accent "held by A"
+a > m: read 5, write 6 !ok
+@m ok "6"
+# Now B goes | B reads 6, the up-to-date value, and writes 7.
+@k accent "held by B"
+@a none ""
+@b ok "has the lock"
+b > m: read 6, write 7 !ok
+@m ok "7"
+```
 
 ### Mutexes: Pessimistic Mutual Exclusion
 
-A **mutex** (mutual exclusion lock) guarantees that at most one thread holds it at a time. Code between `lock()` and `unlock()` is a **critical section** whose execution is serialized: any other thread trying to acquire the lock waits (blocks). Mutexes are *pessimistic*: they assume contention will happen and pay for it up front—acquisition cost, waiting threads that make no progress, and the risk of deadlock.
+A **mutex** (mutual exclusion lock) guarantees that at most one thread holds it at a time. Code between `lock()` and `unlock()` is a **critical section** whose execution is serialized: any other thread trying to acquire the lock waits (blocks).
 
-Mutexes protect **multi-step invariants**: "decrement inventory AND append audit row AND update order status" must appear atomic to every other thread. A single atomic CPU instruction cannot cover three steps; a mutex can. The cost is that everything the lock protects becomes a serialization point—one lane in a highway—so a hot mutex caps throughput no matter how many cores you own.
+Mutexes are *pessimistic*. They assume contention will happen and pay for it up front: acquisition cost, waiting threads that make no progress, and the risk of deadlock.
+
+Mutexes protect **multi-step invariants**. For example, "decrement inventory AND append audit row AND update order status" must appear atomic to every other thread. A single atomic CPU instruction cannot cover three steps; a mutex can.
+
+The cost is that everything the lock protects becomes a serialization point, one lane in a highway. A hot mutex caps throughput no matter how many cores you own.
 
 ### Atomic Operations and CAS
 
-Hardware provides instructions that are indivisible even under preemption: atomic add, exchange, and **compare-and-swap (CAS)**. CAS takes a memory location, an *expected* value, and a *new* value: if the location still holds the expected value, it is swapped to the new value and CAS reports success; otherwise CAS fails and reports the current value. CAS enables **optimistic concurrency**: proceed without locking, and reconcile at the end.
+Hardware provides instructions that are indivisible even under preemption: atomic add, exchange, and **compare-and-swap (CAS)**. CAS takes a memory location, an *expected* value, and a *new* value:
+
+- If the location still holds the expected value, it is swapped to the new value and CAS reports success.
+- Otherwise CAS fails and reports the current value.
+
+CAS enables **optimistic concurrency**: proceed without locking, and reconcile at the end.
 
 ```text
 function casLoop(counter):
@@ -105,7 +165,12 @@ function casLoop(counter):
 
 If another thread sneaks in between the read and the CAS, the loop retries. Under low contention, retries are rare and CAS beats mutexes (no blocking, no context switches). Under high contention, CAS loops burn CPU retrying—the thundering-herd problem inside a single cache line.
 
-The **ABA problem** is CAS's classic trap: the value went from `A` to `B` back to `A`, so CAS succeeds even though the world changed in between. Mitigations include version numbers (append a monotonically increasing counter to the compared value, so `A` never recurs) and hazard pointers. In backend services you will meet ABA as the "row reverted to its old value" problem—solved by the same trick: `UPDATE ... WHERE version = $expected` with a `version` column, which is exactly how optimistic concurrency in ORMs works.
+The **ABA problem** is CAS's classic trap. The value went from `A` to `B` back to `A`, so CAS succeeds even though the world changed in between. Mitigations include:
+
+- Version numbers: append a monotonically increasing counter to the compared value, so `A` never recurs.
+- Hazard pointers.
+
+In backend services you will meet ABA as the "row reverted to its old value" problem. The same trick solves it: `UPDATE ... WHERE version = $expected` with a `version` column. This is exactly how optimistic concurrency in ORMs works.
 
 ### Deadlock: The Four Coffman Conditions
 
@@ -123,15 +188,59 @@ Break any one condition and deadlock is structurally impossible:
 - Break **no preemption**: use lock **timeouts** with retry (e.g., `lock_timeout` in Postgres); a timed-out transaction aborts, releasing everything, and retries.
 - Break **mutual exclusion**: use CAS/lock-free structures or a single-writer model (one thread, an actor, or a queue owns the state).
 
-The dining-philosophers problem is the canonical illustration: five philosophers, five forks, each needs two adjacent forks to eat. If everyone grabs the left fork first, all five hold one fork and wait forever (all four conditions hold). Numbering the forks and having each philosopher pick up the *lower-numbered* fork first breaks the cycle—the last philosopher reaches right first, and the deadlock dissolves.
+The dining-philosophers problem is the canonical illustration: five philosophers, five forks, each needs two adjacent forks to eat.
+
+- **The deadlock:** if everyone grabs the left fork first, all five hold one fork and wait forever (all four conditions hold).
+- **The fix:** number the forks and have each philosopher pick up the *lower-numbered* fork first. This breaks the cycle. The last philosopher reaches right first, and the deadlock dissolves.
+
+```pixel
+title: Each one waiting for the other
+a = server 0,0.9 Thread A
+b = server 3,0.9 Thread B
+l1 = lock 1.5,0 Lock 1
+l2 = lock 1.5,1.9 Lock 2
+a -- l1
+a -- l2
+b -- l1
+b -- l2
+# Each grabs one lock | A takes lock 1 and B takes lock 2. Both succeed.
+a > l1: take !ok
++ b > l2: take !ok
+@l1 accent "held by A"
+@l2 accent "held by B"
+# Each wants the other one | A needs lock 2 and B needs lock 1. Both wait.
+a > l2: take !bad
++ b > l1: take !bad
+@a bad "waits for B"
+@b bad "waits for A"
+# Nobody can ever move | Neither gives up what it holds. There is no error and no crash, just silence.
+@l1 bad "held by A"
+@l2 bad "held by B"
+# Always use the same order | Rule: everyone takes lock 1 first. Now B waits at the start, holding nothing.
+@a ok "has 1 and 2"
+@b warn "waits for 1"
+@l1 ok "held by A"
+@l2 ok "held by A"
+a > l1: first !ok
+a > l2: second !ok
+```
 
 ### Lock Granularity
 
-**Coarse-grained locking** (one lock protecting a whole data structure) is simple and deadlock-resistant but serializes all users of the structure onto one lane. **Fine-grained locking** (per-row, per-shard, per-bucket locks) restores parallelism but multiplies the number of locks, the chance of lock-order mistakes, and the risk of subtle deadlock. Engineering judgment: start coarse, measure contention (lock wait times, threads blocked), and split *only* the contended resource. Premature fine-grained locking is the concurrency equivalent of premature microservices—complexity without measured contention to justify it.
+- **Coarse-grained locking** (one lock protecting a whole data structure) is simple and deadlock-resistant but serializes all users of the structure onto one lane.
+- **Fine-grained locking** (per-row, per-shard, per-bucket locks) restores parallelism. But it multiplies the number of locks, the chance of lock-order mistakes, and the risk of subtle deadlock.
+
+Engineering judgment: start coarse, measure contention (lock wait times, threads blocked), and split *only* the contended resource. Premature fine-grained locking is the concurrency equivalent of premature microservices: complexity without measured contention to justify it.
 
 ### The JavaScript/TypeScript Event Loop: Single-Threaded, Still Interleaved
 
-JavaScript executes your code on a single thread with an event loop: synchronous code runs to completion, and I/O happens on non-blocking system calls whose completions are queued as callbacks and microtasks. So no two *synchronous* statements overlap. But almost every interesting statement in a backend service is `await`, and **every `await` is a yield point**: the function suspends, the event loop runs other work—including another request's handler that touches the same rows—and then your function resumes with stale assumptions.
+JavaScript executes your code on a single thread with an event loop. Synchronous code runs to completion. I/O happens on non-blocking system calls whose completions are queued as callbacks and microtasks. So no two *synchronous* statements overlap.
+
+But almost every interesting statement in a backend service is `await`, and **every `await` is a yield point**:
+
+1. The function suspends.
+2. The event loop runs other work, including another request's handler that touches the same rows.
+3. Your function resumes with stale assumptions.
 
 ```ts
 const seat = await getSeat(id);   // yield point 1
@@ -141,19 +250,34 @@ if (seat.status === "AVAILABLE") {  // decision made on possibly-stale data
 }
 ```
 
-Between any two awaits, an unbounded number of other requests execute. The same three race shapes apply unchanged; only the mechanism differs: instead of preemption *inside* a statement, JS interleaves *between* statements. The single thread protects you from memory-corruption races (no torn reads of in-memory objects) but not from logical races on shared external state: database rows, Redis keys, files, or module-level mutable variables.
+Between any two awaits, an unbounded number of other requests execute. The same three race shapes apply unchanged; only the mechanism differs. Instead of preemption *inside* a statement, JS interleaves *between* statements.
 
-The rule: **synchronous code is atomic; async functions are not.** Any `async` function that makes a decision and then acts on shared state must either (a) push the decision-and-act into an atomic primitive (a conditional SQL update, a Redis Lua script, an atomic Redis operation) or (b) serialize access (a per-key mutex library, a single-writer queue).
+The single thread protects you from memory-corruption races (no torn reads of in-memory objects). It does not protect you from logical races on shared external state: database rows, Redis keys, files, or module-level mutable variables.
+
+The rule: **synchronous code is atomic; async functions are not.** Any `async` function that makes a decision and then acts on shared state must do one of two things:
+
+- (a) Push the decision-and-act into an atomic primitive: a conditional SQL update, a Redis Lua script, an atomic Redis operation.
+- (b) Serialize access: a per-key mutex library, a single-writer queue.
 
 ### Connection-Pool Exhaustion: A Practical Concurrency Bug
 
 A **connection pool** is a fixed set of exclusive resources (database connections) shared among interleaved request handlers. It is a textbook deadlock-and-starvation device living inside nearly every backend:
 
 - Connections are **mutually exclusive** (one handler holds one at a time).
-- Handlers **hold-and-wait** whenever they acquire a connection and then, inside that scope, request *another* resource that can block: a downstream HTTP call, a second connection (nested queries), or a lock on a row another handler holds while *it* waits for a connection.
+- Handlers **hold-and-wait** whenever they acquire a connection and then, inside that scope, request *another* resource that can block:
+  - A downstream HTTP call.
+  - A second connection (nested queries).
+  - A lock on a row another handler holds while *it* waits for a connection.
 - **Circular wait** appears when handler A holds connection 1 and waits for a row lock held by handler B, which waits for connection 2—held by a pool that cannot grow.
 
-Even without deadlock, pool **starvation** kills throughput: if handlers hold connections across slow awaits, the pool's service rate (connections divided by average hold time) caps request throughput regardless of CPU or database capacity. The fixes follow directly from the Coffman conditions: acquire connections as late as possible, release before any slow await, never open a second connection while holding one, bound wait times with a queue timeout, and set the pool size to match the database's real capacity (a common PostgreSQL heuristic is roughly 2–4 connections per core for OLTP workloads, so a 4-core primary rarely benefits from hundreds of connections—use a pooler like PgBouncer when you have thousands of clients).
+Even without deadlock, pool **starvation** kills throughput. If handlers hold connections across slow awaits, the pool's service rate (connections divided by average hold time) caps request throughput regardless of CPU or database capacity.
+
+The fixes follow directly from the Coffman conditions:
+
+- Acquire connections as late as possible, and release before any slow await.
+- Never open a second connection while holding one.
+- Bound wait times with a queue timeout.
+- Set the pool size to match the database's real capacity. A common PostgreSQL heuristic is roughly 2–4 connections per core for OLTP workloads, so a 4-core primary rarely benefits from hundreds of connections. Use a pooler like PgBouncer when you have thousands of clients.
 
 ## Practical Worked Examples
 
@@ -205,7 +329,9 @@ Two handlers run concurrently. Handler A refunds order 101 then order 102; handl
 
 Schedule: A locks 101; B locks 102; A requests 102 and blocks; B requests 101 and blocks. All four Coffman conditions hold—two database row locks, hold-and-wait, no preemption, and a circular wait A-to-B / B-to-A. Neither transaction can ever finish.
 
-The fix is a global lock order: both handlers always lock the *lower* order ID first (or issue one `UPDATE ... WHERE id IN (101, 102) ... ORDER BY id` inside a single statement the database orders internally). With a total order on lock acquisition, a cycle cannot form—identical in spirit to the philosophers picking up the lower-numbered fork first. Postgres will additionally detect this cycle itself and aborts one transaction with a deadlock error (SQLSTATE 40P01), which the application must retry; the database's detection makes row-lock deadlock a degradation, not an outage, but your error taxonomy must not treat `40P01` as a generic failure—it is retryable.
+The fix is a global lock order: both handlers always lock the *lower* order ID first. (Or issue one `UPDATE ... WHERE id IN (101, 102) ... ORDER BY id` inside a single statement the database orders internally.) With a total order on lock acquisition, a cycle cannot form. This is identical in spirit to the philosophers picking up the lower-numbered fork first.
+
+Postgres will additionally detect this cycle itself and aborts one transaction with a deadlock error (SQLSTATE 40P01), which the application must retry. The database's detection makes row-lock deadlock a degradation, not an outage. But your error taxonomy must not treat `40P01` as a generic failure. It is retryable.
 </WorkedExample>
 
 ## Step-by-Step Walkthrough
@@ -248,6 +374,7 @@ sequenceDiagram
   R2->>DB: UPDATE seats SET status = 'SOLD', user 2
   Note over R1,R2: both updates succeed; seat sold twice
 ```
+
 </ArchitectureDiagram>
 
 And the fixed version collapses the check and the act into one atomic statement:
@@ -264,9 +391,11 @@ flowchart TD
 ### Component Responsibilities and Behavior
 
 - **Conditional update as arbiter:** The database's row-level locking makes the `WHERE status = 'AVAILABLE'` check and the write one atomic step; exactly one racing request wins.
-- **Out-of-band charging:** The card charge happens *after* the seat is claimed, so a slow PSP no longer extends the race window—and a failed charge releases the seat with another conditional update (from `SOLD` back to `AVAILABLE`), keeping the lifecycle machine in charge.
+- **Out-of-band charging:** The card charge happens *after* the seat is claimed, so a slow PSP no longer extends the race window. A failed charge releases the seat with another conditional update (from `SOLD` back to `AVAILABLE`), keeping the lifecycle machine in charge.
 - **Pool discipline as deadlock prevention:** Because no connection is held during the PSP call, the pool's service rate stays high and no hold-and-wait cycle can form across connection plus row lock.
-- **Failure behavior:** The loser of the race receives a clean `409 Conflict`; the loser of the PSP call triggers compensation; both paths are explicit transitions in the seat's state machine rather than ad-hoc boolean flips.
+- **Failure behavior:** Both paths are explicit transitions in the seat's state machine rather than ad-hoc boolean flips:
+  - The loser of the race receives a clean `409 Conflict`.
+  - The loser of the PSP call triggers compensation.
 
 ## Code / Pseudocode Example
 
@@ -332,7 +461,10 @@ function bump(slot: number): number {
 
 - **Inputs and outputs:** `bookSeat` returns a discriminated result; `claimSeat` reports whether the conditional update won. The CAS loop returns the new counter value and never loses an increment.
 - **Design rationale:** Both fixes replace "check, then later act" with "act atomically, then interpret the outcome." This inverts the burden of proof from the interleaving (untestable) to the primitive (guaranteed atomic).
-- **Limitations:** The conditional claim means a claim can be *won but abandoned* if the process crashes between claim and charge—so a janitor job must reclaim seats stuck in `SOLD` without a payment after N minutes (a timeout transition in the seat's state machine). The `Atomics` example protects one integer; it cannot protect multi-field invariants, which is exactly why mutexes and transactions exist. And if the claim rate on one hot row is extreme, the row itself becomes a serialization point—move contention out with sharding or queueing rather than more locking.
+- **Limitations:**
+  - A claim can be *won but abandoned* if the process crashes between claim and charge. So a janitor job must reclaim seats stuck in `SOLD` without a payment after N minutes (a timeout transition in the seat's state machine).
+  - The `Atomics` example protects one integer. It cannot protect multi-field invariants, which is exactly why mutexes and transactions exist.
+  - If the claim rate on one hot row is extreme, the row itself becomes a serialization point. Move contention out with sharding or queueing rather than more locking.
 
 ## Engineering Trade-Offs
 
@@ -349,11 +481,20 @@ function bump(slot: number): number {
 
 ## Real-World Engineering Context
 
-- **Verified — PostgreSQL internals:** Postgres uses MVCC for readers (readers never block writers) but row-level locks for conflicting writes, runs a deadlock detector that aborts one transaction with SQLSTATE 40P01, and honors `lock_timeout`; its documentation recommends keeping transactions short precisely to limit lock hold time. PgBouncer exists as a connection pooler because thousands of client connections overwhelm a database sized for a few dozen active backends.
-- **Verified — Go and Java standard libraries:** Go's `sync.Mutex` and `sync/atomic` package, and Java's `java.util.concurrent` (ReentrantLock, AtomicReference, ConcurrentHashMap's per-bin locking), are production-grade implementations of exactly this lesson's primitives; the Java memory model formally defines *happens-before*, the visibility guarantee without which even non-interleaved reads see stale values on multi-core CPUs.
-- **Verified — Node.js event loop:** The Node.js documentation states plainly that JavaScript execution is single-threaded while I/O operations run on system threads and their completions are delivered back on the event loop—confirming that `await` boundaries, not instruction preemption, are the interleaving points a JS engineer must defend.
-- **Verified — DynamoDB conditional writes:** DynamoDB exposes CAS semantics directly: `PutItem` with a `ConditionExpression` like `attribute_not_exists(pk)` is the canonical way to build lock-free claims and uniqueness on a distributed store—an industry-scale application of compare-and-swap rather than distributed locks.
-- **Teaching contrast:** Interview answers often propose "add a Redis distributed lock around the booking handler." That works, but the strongest answers observe that the database already *is* a lock manager: a conditional `UPDATE` is atomic, transactional, idempotent, and survives process crashes—no extra infrastructure, no lock-lease bugs. Reaching for the simpler primitive is the low-level-design skill this module is building; the [Ticket Booking System](/courses/system-design/09-case-studies/ticket-booking-system) case study applies it end to end.
+- **Verified — PostgreSQL internals:** Postgres:
+  - Uses MVCC for readers (readers never block writers) but row-level locks for conflicting writes.
+  - Runs a deadlock detector that aborts one transaction with SQLSTATE 40P01, and honors `lock_timeout`.
+  - Recommends in its documentation keeping transactions short precisely to limit lock hold time.
+
+  PgBouncer exists as a connection pooler because thousands of client connections overwhelm a database sized for a few dozen active backends.
+- **Verified — Go and Java standard libraries:** These are production-grade implementations of exactly this lesson's primitives:
+  - Go's `sync.Mutex` and `sync/atomic` package.
+  - Java's `java.util.concurrent` (ReentrantLock, AtomicReference, ConcurrentHashMap's per-bin locking).
+
+  The Java memory model formally defines *happens-before*. Without that visibility guarantee, even non-interleaved reads see stale values on multi-core CPUs.
+- **Verified — Node.js event loop:** The Node.js documentation states plainly that JavaScript execution is single-threaded, while I/O operations run on system threads and their completions are delivered back on the event loop. This confirms that `await` boundaries, not instruction preemption, are the interleaving points a JS engineer must defend.
+- **Verified — DynamoDB conditional writes:** DynamoDB exposes CAS semantics directly. `PutItem` with a `ConditionExpression` like `attribute_not_exists(pk)` is the canonical way to build lock-free claims and uniqueness on a distributed store. It is an industry-scale application of compare-and-swap rather than distributed locks.
+- **Teaching contrast:** Interview answers often propose "add a Redis distributed lock around the booking handler." That works, but the strongest answers observe that the database already *is* a lock manager. A conditional `UPDATE` is atomic, transactional, idempotent, and survives process crashes. It needs no extra infrastructure and has no lock-lease bugs. Reaching for the simpler primitive is the low-level-design skill this module is building. The [Ticket Booking System](/courses/system-design/09-case-studies/ticket-booking-system) case study applies it end to end.
 
 ## Common Mistakes and Misconceptions
 
@@ -365,16 +506,22 @@ The single thread removes memory-corruption races, not logical races. Every `awa
 Each additional lock adds a possible ordering violation. A system with 3 locks has 3 possible two-lock orderings per thread pair; 10 locks have 45. Safety comes from *fewer, well-ordered, short-held* locks—plus mechanisms that avoid locks entirely (conditional updates, single writers), not from maximal locking.
 </Warning>
 
-- **Confusing atomicity with visibility:** In multithreaded languages, one thread's write may sit in a CPU cache another thread never sees without a memory barrier—happens-before relationships matter even when no two writes interleave. JS's single thread spares you this; Go and Java do not.
+- **Confusing atomicity with visibility:** In multithreaded languages, one thread's write may sit in a CPU cache another thread never sees without a memory barrier. Happens-before relationships matter even when no two writes interleave. JS's single thread spares you this; Go and Java do not.
 - **Holding locks or connections across slow I/O:** The 400 ms card charge inside a transaction is the classic incident generator. Hold time *is* your throughput budget and your deadlock window; shrink both.
 - **Treating deadlock errors as generic failures:** SQLSTATE 40P01 and CAS retries are *expected, retryable* outcomes. Code that swallows them into a `500` converts a designed-for degradation into a user-visible error.
 - **Using `setTimeout` to "fix" a race:** Adding a sleep between check and act widens the race window; it never narrows it.
 
 ## Failure Scenarios
 
-1. **Double-sell under webhook retry + race.** A PSP retries the booking webhook while a second buyer's request is in flight; both pass the availability check. **Detection:** two `SOLD` rows for one seat, or a unique partial index (`CREATE UNIQUE INDEX ... ON tickets(seat_id) WHERE status = 'SOLD')` catching the second insert. **Recovery:** conditional claim as in this lesson; the unique index converts the bug into a constraint violation your handler maps to `409`.
-2. **Pool exhaustion death spiral.** Slow downstream + connections held across awaits → queue growth → caller timeouts → abandoned requests that still hold connections → total stall. **Detection:** pool metrics (`waiting_clients`, `idle_count`), rising `acquire` latency. **Recovery:** acquire late / release early, cap queue wait below the caller timeout, add backpressure (reject with `503` early rather than queue forever), and load-test at 2x expected arrival rate—the arithmetic in this lesson's calculation predicts the collapse before launch.
-3. **Distributed lock lease expiry bug.** A handler holds a Redis lock whose lease expires mid-PSP call; another handler acquires the lock and both proceed. **Detection:** duplicated side effects despite locking; lock-token check failures in logs. **Recovery:** prefer conditional storage writes over locks (as argued above); where locks are unavoidable, use fencing tokens checked by the resource owner, per the discipline in [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks).
+1. **Double-sell under webhook retry + race.** A PSP retries the booking webhook while a second buyer's request is in flight; both pass the availability check.
+   - **Detection:** two `SOLD` rows for one seat, or a unique partial index (`CREATE UNIQUE INDEX ... ON tickets(seat_id) WHERE status = 'SOLD')` catching the second insert.
+   - **Recovery:** conditional claim as in this lesson. The unique index converts the bug into a constraint violation your handler maps to `409`.
+2. **Pool exhaustion death spiral.** Slow downstream + connections held across awaits → queue growth → caller timeouts → abandoned requests that still hold connections → total stall.
+   - **Detection:** pool metrics (`waiting_clients`, `idle_count`), rising `acquire` latency.
+   - **Recovery:** acquire late / release early, cap queue wait below the caller timeout, and add backpressure (reject with `503` early rather than queue forever). Load-test at 2x expected arrival rate. The arithmetic in this lesson's calculation predicts the collapse before launch.
+3. **Distributed lock lease expiry bug.** A handler holds a Redis lock whose lease expires mid-PSP call. Another handler acquires the lock and both proceed.
+   - **Detection:** duplicated side effects despite locking; lock-token check failures in logs.
+   - **Recovery:** prefer conditional storage writes over locks (as argued above). Where locks are unavoidable, use fencing tokens checked by the resource owner, per the discipline in [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks).
 
 ## Knowledge Checks
 
@@ -393,7 +540,12 @@ Each additional lock adds a possible ordering violation. A system with 3 locks h
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B.</strong></p>
-    <p>Each handler's <code>read ... write</code> pair is separated by <code>await</code> boundaries, so the event loop may run the other handler in between. If both reads happen before either write (both read 100, both write 101), the final value is 101—a lost update. If the handlers' read-write pairs do not overlap in that way, the result is 102. Both outcomes are legal schedules, which is precisely what makes it a race: correctness depends on timing you do not control. Fix with an atomic increment (<code>UPDATE counters SET n = n + 1</code> or Redis <code>INCR</code>), which makes read-modify-write a single indivisible operation.</p>
+    <p>Each handler's <code>read ... write</code> pair is separated by <code>await</code> boundaries, so the event loop may run the other handler in between. Two outcomes are possible:</p>
+    <ul>
+      <li>If both reads happen before either write (both read 100, both write 101), the final value is 101: a lost update.</li>
+      <li>If the handlers' read-write pairs do not overlap in that way, the result is 102.</li>
+    </ul>
+    <p>Both outcomes are legal schedules, which is precisely what makes it a race: correctness depends on timing you do not control. Fix with an atomic increment (<code>UPDATE counters SET n = n + 1</code> or Redis <code>INCR</code>), which makes read-modify-write a single indivisible operation.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -407,7 +559,7 @@ Each additional lock adds a possible ordering violation. A system with 3 locks h
     <p><strong>1. Mutual exclusion</strong> — resources are held exclusively. Break by sharing immutably or removing the exclusive resource: lock-free CAS structures, or single-writer queues that eliminate simultaneous ownership altogether.</p>
     <p><strong>2. Hold-and-wait</strong> — a context holds one resource while requesting another. Break by acquiring all resources atomically up front, or by releasing and retrying from scratch if any acquisition fails.</p>
     <p><strong>3. No preemption</strong> — resources cannot be forcibly taken. Break with lock acquisition timeouts (Postgres <code>lock_timeout</code>, tryLock with timeout): the victim aborts, releases everything, and retries.</p>
-    <p><strong>4. Circular wait</strong> — a cycle of waiters. Break with a global acquisition order (always lock rows by ascending ID): a cycle cannot exist in a total order, which is why lock ordering is the cheapest and most widely used fix.</p>
+    <p><strong>4. Circular wait</strong>: a cycle of waiters. Break with a global acquisition order (always lock rows by ascending ID). A cycle cannot exist in a total order, which is why lock ordering is the cheapest and most widely used fix.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -418,8 +570,16 @@ Each additional lock adds a possible ordering violation. A system with 3 locks h
   prompt="A service deadlocks intermittently: handler X updates accounts 101 then 102, handler Y updates 102 then 101, both inside transactions using SELECT FOR UPDATE. Explain the deadlock cycle and prescribe a fix that requires no new infrastructure."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Cycle:</strong> X locks 101 and waits for 102; Y holds 102's lock and waits for 101. Each waits for the other: mutual exclusion (row locks), hold-and-wait (each holds one while requesting the next), no preemption (locks are released only at commit/abort), circular wait (X waits on Y, Y waits on X). All four Coffman conditions hold, so the deadlock is guaranteed to recur whenever the interleaving repeats.</p>
-    <p><strong>Fix without new infrastructure:</strong> impose a global lock order—sort the account IDs ascending and lock 101 before 102 in both handlers. The circular-wait condition becomes impossible, so no deadlock can form regardless of interleaving. Independently, Postgres's deadlock detector will abort one transaction with SQLSTATE 40P01 when a cycle does occur (for example, via an ad-hoc query path you missed), so map that error to an automatic retry with jitter rather than a user-facing failure.</p>
+    <p><strong>Cycle:</strong> X locks 101 and waits for 102. Y holds 102's lock and waits for 101. Each waits for the other. All four Coffman conditions hold:</p>
+    <ul>
+      <li>Mutual exclusion: row locks.</li>
+      <li>Hold-and-wait: each holds one while requesting the next.</li>
+      <li>No preemption: locks are released only at commit/abort.</li>
+      <li>Circular wait: X waits on Y, Y waits on X.</li>
+    </ul>
+    <p>So the deadlock is guaranteed to recur whenever the interleaving repeats.</p>
+    <p><strong>Fix without new infrastructure:</strong> impose a global lock order. Sort the account IDs ascending and lock 101 before 102 in both handlers. The circular-wait condition becomes impossible, so no deadlock can form regardless of interleaving.</p>
+    <p>Independently, Postgres's deadlock detector will abort one transaction with SQLSTATE 40P01 when a cycle does occur (for example, via an ad-hoc query path you missed). Map that error to an automatic retry with jitter rather than a user-facing failure.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -431,7 +591,7 @@ Each additional lock adds a possible ordering violation. A system with 3 locks h
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>Service rate = pool size / hold time = <code>10 / 0.5 s = 20 req/s</code>.</p>
-    <p>Queue growth = arrivals - service = <code>40 - 20 = 20 req/s</code>—the queue grows without bound, so waiters hit timeouts and the service collapses (each timeout still consumed a slot while queued).</p>
+    <p>Queue growth = arrivals - service = <code>40 - 20 = 20 req/s</code>. The queue grows without bound, so waiters hit timeouts and the service collapses (each timeout still consumed a slot while queued).</p>
     <p>With hold time 80 ms: <code>10 / 0.08 = 125 req/s</code>, comfortably above the 40 req/s arrival rate, leaving over 3x headroom on the same pool and database. The lesson: pool throughput is governed by <em>hold time</em>, not by CPU or database speed—acquire connections as late as possible and release them before any slow await.</p>
   </ExpandableAnswer>
 </PracticeQuestion>

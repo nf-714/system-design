@@ -24,17 +24,22 @@ After completing this lesson, you will be able to:
 
 Every pattern we examined so far—Cache-Aside and Write-Through—makes the caller wait synchronously until the authoritative persistent database commits the mutation. While synchronous persistence protects durability, it binds write latency and maximum write throughput strictly to database disk `fsync` times and row-level locking limits.
 
-**Write-Back** (also called **Write-Behind**) breaks that synchronous coupling. The application writes into fast cache memory, marks the entry as **dirty**, and returns success to the client immediately—often in **under 1 millisecond**. Meanwhile, an asynchronous background pipeline drains dirty records, **coalesces repeated updates** to the same keys, and flushes them to persistent storage in efficient **batched transactions**.
+**Write-Back** (also called **Write-Behind**) breaks that synchronous coupling:
+
+1. The application writes into fast cache memory and marks the entry as **dirty**.
+2. It returns success to the client immediately, often in **under 1 millisecond**.
+3. Meanwhile, an asynchronous background pipeline drains dirty records and **coalesces repeated updates** to the same keys.
+4. The pipeline flushes them to persistent storage in efficient **batched transactions**.
 
 Write-Back unlocks extraordinary write throughput—yet introduces an equally profound trade-off: **any acknowledged mutation still sitting un-flushed in volatile memory is at risk of loss unless replicated or journaled**.
 
 ## The Problem Before the Solution
 
-Imagine operating a live sports streaming platform or viral short-video feed ingesting **200,000 view increments and telemetry heartbeats per second**, skewed heavily toward 10,000 active videos (with the top 500 viral clips absorbing half of all updates).
+Imagine operating a live sports streaming platform or viral short-video feed. It ingests **200,000 view increments and telemetry heartbeats per second**. Traffic is skewed heavily toward 10,000 active videos, with the top 500 viral clips absorbing half of all updates.
 
 Look at what happens if you attempt synchronous database updates (Cache-Aside or Write-Through):
 
-1. **Hot-row lock contention:** Each `UPDATE videos SET view_count = view_count + 1 WHERE id = 777` acquires an exclusive row lock in PostgreSQL or InnoDB. Even if a single database transaction takes `2 ms`, one viral video row can physically serialize at most `1,000 ÷ 2 = 500` updates/sec—while `50,000` concurrent workers pile up waiting on that single row lock!
+1. **Hot-row lock contention:** Each `UPDATE videos SET view_count = view_count + 1 WHERE id = 777` acquires an exclusive row lock in PostgreSQL or InnoDB. Even if a single database transaction takes `2 ms`, one viral video row can physically serialize at most `1,000 ÷ 2 = 500` updates/sec. Meanwhile, `50,000` concurrent workers pile up waiting on that single row lock!
 2. **IOPS & WAL saturation:** `200,000` tiny individual `UPDATE` transactions/sec saturate WAL `fsync` bandwidth, network sockets, and connection pools, spiking write `p99` into timeouts and starving mission-critical billing transactions sharing the cluster.
 
 You do not actually need every single "+1 view" increment persisted individually in real time. You need **sub-millisecond write absorption** in memory followed by **periodic coalesced persistence**.
@@ -58,21 +63,64 @@ Write-Back operates across two decoupled execution loops:
 Write-Back delivers three multiplicative performance wins simultaneously:
 
 - **Latency decoupling:** Client write latency drops from `10–50 ms` (disk/DB lock wait) to `~0.5–1 ms` (memory speed), insulating API threads from DB checkpoint spikes or vacuuming pauses.
-- **Write coalescing (write absorption):** If a viral video receives `50,000` `+1` view increments during a 5-second window, Write-Back collapses all `50,000` updates in RAM into **one single SQL increment (`views = views + 50000`)**. Hot-row lock contention vanishes completely.
+- **Write coalescing (write absorption):** Suppose a viral video receives `50,000` `+1` view increments during a 5-second window. Write-Back collapses all `50,000` updates in RAM into **one single SQL increment (`views = views + 50000`)**. Hot-row lock contention vanishes completely.
 - **Batch amortization:** Instead of executing 500 separate network round-trips, SQL parses, B-tree lookups, and WAL `fsync` flushes, a single 500-row batch transaction pays network and `fsync` overhead **once** across 500 keys.
 
 ### 3. The Fundamental Hazard: Durability and Split Truth
 
 Trading synchronous DB commits for memory speed creates four critical system constraints:
 
-1. **Window of potential data loss (RPO > 0):** If a single volatile cache node loses power 4 seconds after acknowledging `100,000` writes, those un-flushed mutations vanish permanently. Mitigations include **synchronous replication of the dirty queue to another availability zone**, a **local NVMe append-only log (WAL/AOF)** before ACK, or backing the write-behind queue with a **durable log (Kafka)**—trading slight write latency (`~1–2 ms`) for crash safety.
+1. **Window of potential data loss (RPO > 0):** If a single volatile cache node loses power 4 seconds after acknowledging `100,000` writes, those un-flushed mutations vanish permanently. Mitigations trade slight write latency (`~1–2 ms`) for crash safety:
+   - **Synchronous replication of the dirty queue to another availability zone**
+   - A **local NVMe append-only log (WAL/AOF)** before ACK
+   - Backing the write-behind queue with a **durable log (Kafka)**
 2. **Dirty eviction lock:** An eviction algorithm (LRU/LFU) **must never silently evict a dirty key** before its changes reach the database! Either dirty entries are pinned as non-evictable until flushed (risking OOM if DB stalls), or eviction triggers an emergency synchronous flush first.
 3. **Cache-as-Source-of-Truth during flush lag:** Until the background flusher commits, the cache holds **newer state than the database**. Any analytics job or secondary service querying the database directly sees **stale values** (`eventually consistent` external view).
-4. **The concurrent-flush dirty-flag race:** If Flusher Worker 1 reads key `K` (`val = 10`), sends `UPDATE` to PostgreSQL (taking `20 ms`), and meanwhile Client writes `K = 11`, blindly running `dirty.delete(K)` when PostgreSQL responds wipes out the dirty flag for `11`—causing `11` to **never** flush! Always snapshot/drain deltas atomically or check a generation/version number before clearing the dirty bit.
+4. **The concurrent-flush dirty-flag race:**
+   - Flusher Worker 1 reads key `K` (`val = 10`) and sends `UPDATE` to PostgreSQL (taking `20 ms`).
+   - Meanwhile, Client writes `K = 11`.
+   - PostgreSQL responds, and the worker blindly runs `dirty.delete(K)`. This wipes out the dirty flag for `11`, so `11` **never** flushes!
+
+   Always snapshot/drain deltas atomically or check a generation/version number before clearing the dirty bit.
 
 <Callout type="warning" title="Never Use Volatile Write-Back for Financial or Inventory Commitments">
-Write-Back is fundamentally inappropriate for bank transfers, payment authorizations, seat reservations, or strict inventory decrements where losing even 100 milliseconds of acknowledged writes causes double-spends or negative stock. Reserve volatile or semi-durable Write-Back for telemetry counters, gaming state checkpoints, view counts, user activity feeds, and derived state where bounded loss is acceptable—or harden the buffer via synchronous cross-AZ replication.
+Write-Back is fundamentally inappropriate for bank transfers, payment authorizations, seat reservations, or strict inventory decrements. There, losing even 100 milliseconds of acknowledged writes causes double-spends or negative stock.
+
+Reserve volatile or semi-durable Write-Back for telemetry counters, gaming state checkpoints, view counts, user activity feeds, and derived state where bounded loss is acceptable. Otherwise, harden the buffer via synchronous cross-AZ replication.
 </Callout>
+
+```pixel
+title: Fast writes that can disappear
+a = server 0,0.7 App
+c = cache 1.6,0.7 Cache
+q = queue 1.6,2 Not yet saved {0/5}
+d = db 3.2,0.7 Database
+a -- c
+c -- d
+c .. q
+# Save to memory and move on | The app writes to the cache and gets "done" at once. The database has not heard about it yet.
+a > c: likes = 101
+c > a: done !ok
+@c ok "101"
+@d none "100"
+@q accent "1 waiting" 1
+# More writes pile up | Five quick likes only change memory. This is why write-back is so fast.
+a > c: likes = 105
+@c ok "105"
+@q accent "5 waiting" 5
+# Save them together | Later, one database write covers all five changes.
+c > d: likes = 105 !ok
+@d ok "105"
+@q none "" 0
+# But if memory dies first | Suppose three more likes come in and the cache crashes before saving. The app was told "done", yet they are gone.
+@q bad "3 lost" 3
+@c off "crashed"
+@d bad "still 105"
+# So pick the data carefully | Losing a few likes is fine. For orders or payments, keep a replica or a durable log, or do not use write-back.
+@c ok "with replica"
+@q none "" 0
+@d ok "likes, not money"
+```
 
 ## Practical Worked Examples
 
@@ -109,7 +157,7 @@ Trace how a replicated Write-Back cluster handles both fast-path ingestion and s
 
 1. **Foreground Write & Replicated Dirty Enqueue:**
    - Client sends `INCRBY video:777:views 1`.
-   - Primary cache node increments its in-memory counter (`42 -> 43`), adds `video:777` to its **dirty delta map** (`delta = +1`), and replicates the entry to its standby AZ replica (or appends to local WAL).
+   - Primary cache node increments its in-memory counter (`42 -> 43`) and adds `video:777` to its **dirty delta map** (`delta = +1`). It then replicates the entry to its standby AZ replica (or appends to local WAL).
    - Primary immediately returns `43` to the client in `~1 ms`.
 2. **Atomic Snapshot Swap in Flusher:**
    - Every `5 seconds`, the flusher atomically **swaps** the active dirty map with a fresh empty map (`batch = activeDeltas; activeDeltas = new Map()`).
@@ -134,6 +182,7 @@ flowchart LR
   Flusher -->|"4. Sorted Batch Upsert (4 tx/s)"| DB["Authoritative Database"]
   Flusher -.->|"On Repeated Failure"| DLQ["Dead-Letter Queue / Overflow Log"]
 ```
+
 </ArchitectureDiagram>
 
 ### Architectural Breakdown
@@ -141,7 +190,9 @@ flowchart LR
 - **Component Responsibilities:** `Cache Primary` serves both ultra-low-latency reads (always reflecting the latest un-flushed state) and foreground writes. `Cache Replica` (or local WAL) protects un-flushed dirty entries against single-host power failure. `Flusher Workers` coalesce, sort, batch, and persist dirty entries cleanly.
 - **Data Flow & Communication:** Steps 1–2 sit on the critical client path (`~0.5–1.5 ms`). Steps 3–4 run strictly out-of-band on an asynchronous cadence using bulk parameterized SQL queries.
 - **Scaling Behavior:** Write-Back absorbs bursty traffic spikes without immediately resizing the database. As long as **steady-state post-coalescing flush throughput** remains below database capacity, the cache buffers massive short-term write surges smoothly.
-- **Failure Behavior:** If `Cache Primary` dies, `Cache Replica` holds the mirrored dirty deltas and takes over flushing (narrowing RPO to near zero). If `DB` goes down temporarily, dirty buffers grow in RAM up to a configured backpressure threshold (`high-watermark`), after which the cache spills to disk or sheds non-critical writes (`429/503`) rather than crashing with OOM.
+- **Failure Behavior:**
+  - **If `Cache Primary` dies:** `Cache Replica` holds the mirrored dirty deltas and takes over flushing (narrowing RPO to near zero).
+  - **If `DB` goes down temporarily:** dirty buffers grow in RAM up to a configured backpressure threshold (`high-watermark`). After that, the cache spills to disk or sheds non-critical writes (`429/503`) rather than crashing with OOM.
 
 ## Engineering Trade-Offs
 
@@ -162,9 +213,13 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified hardware & OS precedent — Linux Page Cache & RAID Controllers:** Your operating system kernel uses Write-Back by default! When an application writes to a file without `O_SYNC` or `fsync()`, Linux marks 4 KiB pages dirty in DRAM (`Page Cache`) and returns immediately; kernel `pdflush`/`writeback` threads asynchronously coalesce sequential writes and flush them to SSD seconds later. Hardware RAID controllers use battery-backed RAM (BBU/flash-backed write caches) for the exact same reason—speed without losing in-flight dirty blocks on power outage.
-- **Verified distributed middleware — Hazelcast `MapStore` Write-Behind:** Hazelcast supports configurable `write-delay-seconds` and `write-coalescing = true`, automatically collapsing repeated `map.put(k, v)` calls inside its internal write-behind queue and replicating the queue to backup partitions before invoking `MapStore.storeAll(entries)`.
-- **Verified industry pattern — High-scale counter aggregation:** Social platforms (view counters, like counters, ad impressions) commonly absorb increments in Redis (`HINCRBY`) or regional in-memory aggregators and run scheduled batch workers (`RENAME` + `HGETALL` or atomic Lua swap) every few seconds to flush deltas into Cassandra, MySQL, or ClickHouse.
+- **Verified hardware & OS precedent — Linux Page Cache & RAID Controllers:** Your operating system kernel uses Write-Back by default!
+  - **Linux:** when an application writes to a file without `O_SYNC` or `fsync()`, Linux marks 4 KiB pages dirty in DRAM (`Page Cache`) and returns immediately. Kernel `pdflush`/`writeback` threads asynchronously coalesce sequential writes and flush them to SSD seconds later.
+  - **Hardware RAID controllers:** they use battery-backed RAM (BBU/flash-backed write caches) for the exact same reason: speed without losing in-flight dirty blocks on power outage.
+- **Verified distributed middleware — Hazelcast `MapStore` Write-Behind:** Hazelcast supports configurable `write-delay-seconds` and `write-coalescing = true`. It automatically collapses repeated `map.put(k, v)` calls inside its internal write-behind queue. It replicates the queue to backup partitions before invoking `MapStore.storeAll(entries)`.
+- **Verified industry pattern — High-scale counter aggregation:** Social platforms (view counters, like counters, ad impressions) commonly work in two stages:
+  1. Absorb increments in Redis (`HINCRBY`) or regional in-memory aggregators.
+  2. Run scheduled batch workers (`RENAME` + `HGETALL` or atomic Lua swap) every few seconds to flush deltas into Cassandra, MySQL, or ClickHouse.
 
 ## Code / Pseudocode Example
 
@@ -246,8 +301,13 @@ export class CoalescingWriteBackCounter {
 ### How This Code Works and Its Limitations
 
 - **Inputs and outputs:** `increment(key, amount)` immediately updates both `liveTotals` (serving up-to-date reads) and `pendingDeltas` (accumulating unflushed increments) in `O(1)` time. `flushBatch()` drains a deterministic sorted snapshot to `db.upsertViewDeltas` in bounded chunks of `500`.
-- **Design rationale:** Swapping `this.pendingDeltas = new Map()` *before* awaiting `db.upsertViewDeltas` eliminates the classic lost-update bug: any foreground `increment()` arriving while the SQL batch executes writes safely into the fresh `pendingDeltas` map and will persist on the next tick. Re-merging failed chunks preserves accumulated deltas across transient DB blips, while `maxBufferKeys` triggers explicit backpressure before an OOM crash.
-- **Limitations:** First, `pendingDeltas` here is volatile process RAM (crashing before `flushBatch` completes drops buffered increments—production systems back this buffer with Redis replicas or Kafka/WAL). Second, if `db.upsertViewDeltas` times out *after* the database actually committed the chunk (ambiguous network failure), re-merging deltas risks **double-counting** unless each flushed batch carries an idempotent `batch_id` deduplicated by the database!
+- **Design rationale:**
+  - **Swap before flushing:** running `this.pendingDeltas = new Map()` *before* awaiting `db.upsertViewDeltas` eliminates the classic lost-update bug. Any foreground `increment()` arriving while the SQL batch executes writes safely into the fresh `pendingDeltas` map and will persist on the next tick.
+  - **Re-merge on failure:** re-merging failed chunks preserves accumulated deltas across transient DB blips.
+  - **Bound the buffer:** `maxBufferKeys` triggers explicit backpressure before an OOM crash.
+- **Limitations:**
+  - **Volatile buffer:** `pendingDeltas` here is volatile process RAM. Crashing before `flushBatch` completes drops buffered increments. Production systems back this buffer with Redis replicas or Kafka/WAL.
+  - **Ambiguous network failure:** `db.upsertViewDeltas` may time out *after* the database actually committed the chunk. Re-merging deltas then risks **double-counting** unless each flushed batch carries an idempotent `batch_id` deduplicated by the database!
 
 ## Common Mistakes and Misconceptions
 
@@ -263,7 +323,7 @@ Never iterate over a mutable `dirtySet`, `await db.save(batch)`, and then run `d
 
 1. **Unreplicated Node Crash Before Flush Window:** A single cache node holding `8 seconds` of buffered writes suffers a kernel panic or host termination. Every un-flushed dirty mutation returns to zero, violating durability unless mirrored across AZs or backed by a WAL.
 2. **Sustained Database Outage Exhausting Dirty Buffer:** The backing DB goes read-only for 10 minutes during failover while incoming writes keep arriving at `40,000/sec`. Dirty buffers hit `maxmemory` rapidly; without backpressure (`503` write shedding) or spillover to durable disk queues, the cache node OOM-crashes and loses everything accumulated during the outage.
-3. **Read-Your-Own-Writes Violation on Direct DB Consumers:** An analytics dashboard or billing reconciliation service queries PostgreSQL directly while updates sit buffered in Write-Back RAM—showing stale balances or stale state until the flush timer triggers.
+3. **Read-Your-Own-Writes Violation on Direct DB Consumers:** An analytics dashboard or billing reconciliation service queries PostgreSQL directly while updates sit buffered in Write-Back RAM. It shows stale balances or stale state until the flush timer triggers.
 
 ## Knowledge Checks
 
@@ -293,7 +353,13 @@ Never iterate over a mutable `dirtySet`, `await db.save(batch)`, and then run `d
   prompt="Explain the 'concurrent-flush dirty-flag bug' in a naive Write-Back flusher, and state two ways to prevent it."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>The bug:</strong> If a background flusher reads dirty entry <code>K</code> (value <code>10</code>), sends an async <code>UPDATE</code> to the database, and deletes <code>K</code> from the <code>dirtySet</code> once the DB responds—any new foreground write setting <code>K = 11</code> while the DB call was in flight gets its dirty flag erased when the flusher cleans up! Value <code>11</code> never flushes to disk.</p>
+    <p><strong>The bug:</strong></p>
+    <ol>
+      <li>A background flusher reads dirty entry <code>K</code> (value <code>10</code>) and sends an async <code>UPDATE</code> to the database.</li>
+      <li>A new foreground write sets <code>K = 11</code> while the DB call is in flight.</li>
+      <li>The DB responds, and the flusher deletes <code>K</code> from the <code>dirtySet</code>. That erases the new write's dirty flag!</li>
+    </ol>
+    <p>Value <code>11</code> never flushes to disk.</p>
     <p><strong>Prevention:</strong> (1) <strong>Atomic snapshot swap:</strong> swap the active dirty map/queue with a fresh empty map <em>before</em> issuing the async DB write so concurrent writes accumulate safely in the new map. (2) <strong>Version/generation check:</strong> record <code>writeGen</code> at flush start and clear the dirty bit only if <code>currentGen === flushedGen</code>.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
@@ -305,7 +371,11 @@ Never iterate over a mutable `dirtySet`, `await db.save(batch)`, and then run `d
   prompt="An engineer proposes switching an e-commerce checkout inventory decrement service (UPDATE inventory SET stock = stock - 1 WHERE sku = X AND stock >= 1) to volatile Redis Write-Back with a 10-second flush delay so flash-sale checkouts return in under 1 ms. Why is this risky, and what fails?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>Two severe failures occur: <strong>(1) Overselling / Atomicity violation:</strong> if a crash occurs during the 10-second window, committed inventory deductions are lost—allowing the same scarce item to be sold twice, or failing to match payment records already charged in another service. <strong>(2) Split truth:</strong> fulfillment or admin services querying PostgreSQL see phantom available stock that was actually sold seconds ago.</p>
+    <p>Two severe failures occur:</p>
+    <ul>
+      <li><strong>Overselling / Atomicity violation:</strong> if a crash occurs during the 10-second window, committed inventory deductions are lost. The same scarce item can be sold twice, or stock can fail to match payment records already charged in another service.</li>
+      <li><strong>Split truth:</strong> fulfillment or admin services querying PostgreSQL see phantom available stock that was actually sold seconds ago.</li>
+    </ul>
     <p>If ultra-high flash-sale throughput is required, keep inventory atomic inside Redis with Lua <em>plus</em> synchronous WAL/replica durability (and reconcile/hold reservations explicitly via a durable saga), rather than using lossy volatile Write-Back.</p>
   </ExpandableAnswer>
 </PracticeQuestion>

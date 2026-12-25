@@ -22,19 +22,69 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Many distributed systems concentrate coordination in a **leader** (also called a primary, master, or coordinator): one designated node that serializes writes, assigns work, or makes decisions on behalf of the group. Leader-based designs simplify correctness—there is one place where order is decided—but they create an operational obligation: when the leader dies or stalls, the survivors must pick a replacement, quickly and unambiguously. That process is **leader election**.
+Many distributed systems concentrate coordination in a **leader** (also called a primary, master, or coordinator). This is one designated node that serializes writes, assigns work, or makes decisions on behalf of the group.
 
-Election sounds simple ("whoever notices first takes over") and is the source of some of the most expensive production failures in distributed systems history. Two leaders active simultaneously—**split-brain**—means conflicting writes that no automatic mechanism can reconcile. The previous lesson, [Consensus Fundamentals](/courses/system-design/05-distributed-systems/consensus-fundamentals), showed the modern answer: Raft's vote-and-term mechanism *is* a leader election, hardened against partitions by quorum intersection. This lesson first studies the textbook algorithms—Bully and Ring—because they expose the mechanics and the failure modes cleanly, then examines why production systems wrap elections in consensus and leases instead.
+Leader-based designs simplify correctness, because there is one place where order is decided. But they create an operational obligation: when the leader dies or stalls, the survivors must pick a replacement, quickly and unambiguously. That process is **leader election**.
+
+Election sounds simple ("whoever notices first takes over"). It is the source of some of the most expensive production failures in distributed systems history. Two leaders active simultaneously, or **split-brain**, means conflicting writes that no automatic mechanism can reconcile.
+
+The previous lesson, [Consensus Fundamentals](/courses/system-design/05-distributed-systems/consensus-fundamentals), showed the modern answer. Raft's vote-and-term mechanism *is* a leader election, hardened against partitions by quorum intersection.
+
+This lesson proceeds in two parts:
+
+1. It studies the textbook algorithms, Bully and Ring, because they expose the mechanics and the failure modes cleanly.
+2. It examines why production systems wrap elections in consensus and leases instead.
 
 ## The Problem Before the Solution
 
 A team runs a four-node worker fleet behind a job scheduler. Node `W4` is the coordinator: it assigns jobs, and the other workers poll it. At 14:32, `W4`'s host has a 12-second hypervisor pause—not a crash, just a pause.
 
-A watchdog on `W1` misses three 1-second heartbeats and immediately declares itself the new coordinator. The fleet now has **two live coordinators**: `W4` (still healthy in its own view, about to wake up) and `W1`. Both hand out jobs. Job `J-317` is assigned by `W4` to `W2` and, one second later, by `W1` to `W3`. Both workers bill the job and write results. Downstream, the pipeline sees two different "truths" for the same assignment window.
+A watchdog on `W1` misses three 1-second heartbeats and immediately declares itself the new coordinator. The fleet now has **two live coordinators**: `W4` (still healthy in its own view, about to wake up) and `W1`. Both hand out jobs:
 
-The team's first fix—elect the node with the **highest ID**, as the textbook Bully algorithm suggests—does not help: when the network itself partitions `{W1, W2}` from `{W3, W4}`, each side elects its own highest-ID coordinator, and split-brain returns on schedule. The problem is not the tie-breaking rule; it is that **"alive according to me" is not a fact about the world**. A node can only observe *reachability*, and partitions make unreachable ≠ dead. A safe election needs a mechanism that can succeed on at most one side of any partition. That mechanism is the majority quorum from the [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem) lesson, applied as consensus.
+- `W4` assigns job `J-317` to `W2`.
+- One second later, `W1` assigns it to `W3`.
+- Both workers bill the job and write results.
+
+Downstream, the pipeline sees two different "truths" for the same assignment window.
+
+The team's first fix is to elect the node with the **highest ID**, as the textbook Bully algorithm suggests. It does not help. When the network itself partitions `{W1, W2}` from `{W3, W4}`, each side elects its own highest-ID coordinator, and split-brain returns on schedule.
+
+The problem is not the tie-breaking rule. It is that **"alive according to me" is not a fact about the world**. A node can only observe *reachability*, and partitions make unreachable ≠ dead.
+
+A safe election needs a mechanism that can succeed on at most one side of any partition. That mechanism is the majority quorum from the [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem) lesson, applied as consensus.
 
 ## First-Principles Explanation
+
+```pixel
+title: Electing a new leader without a fight
+a = server 0,0.9 Node A
+b = server 1.7,0 Node B
+c = server 3.2,0.9 Node C
+t = clock 1.7,1.9 Election timer
+a -- b
+a -- c
+b -- c
+# The leader keeps saying hello | Node A leads term 1 and sends regular heartbeats.
+a > b: alive
++ a > c: alive
+@a ok "leader, term 1"
+# Silence | A stops. Each follower has its own random timer, so they rarely act at the same moment.
+@a off "no heartbeat"
+@t warn "random wait"
+# B's timer rings first | B starts term 2, votes for itself, and asks C for a vote.
+@t none ""
+@b accent "candidate, term 2"
+b > c: vote for me?
+c > b: yes !ok
+# Two of three is a majority | B becomes leader. Each node votes once per term, so two leaders in the same term are impossible.
+@b ok "leader, term 2"
+b > c: alive !ok
+# The old leader returns | A still thinks it leads. Its messages carry term 1, which is older than 2, so they are rejected and A steps down.
+@a warn "term 1"
+a > c: do this !bad
+c > a: it is term 2 !warn
+@a none "follower"
+```
 
 ### What an Election Must Guarantee
 
@@ -55,7 +105,9 @@ The **Bully algorithm** (Garcia-Molina, 1982) assumes every node knows every pee
 3. If **no higher node answers**, the initiator declares itself coordinator and broadcasts a `COORDINATOR` (victory) message to everyone.
 4. If a higher node **answers**, it takes over the election process (the initiator backs off)—higher-ID nodes "bully" their way to leadership. Eventually the highest-ID live node wins.
 
-The failure-detection problem is already visible: "no answer within a timeout" can mean "dead" or merely "slow," and the algorithm has no defense against a partition. Its real value is the message-complexity analysis (worked example below): electing the right node in a large cluster costs a surprising number of messages, and every failure detector flap restarts the whole storm.
+The failure-detection problem is already visible. "No answer within a timeout" can mean "dead" or merely "slow," and the algorithm has no defense against a partition.
+
+Its real value is the message-complexity analysis (worked example below). Electing the right node in a large cluster costs a surprising number of messages, and every failure detector flap restarts the whole storm.
 
 ### The Ring Algorithm (Teaching Device #2)
 
@@ -73,9 +125,16 @@ Both algorithms isolate the mechanics of election (detection, candidacy, tie-bre
 
 ### Why Naive Elections Split-Brain
 
-Consider the 5-node cluster `{N1..N5}` split by a network cut into `{N1, N2}` and `{N3, N4, N5}`, with Bully-style rules. On the left, `N2` is the highest live ID, so it declares itself coordinator. On the right, `N5` wins. Two coordinators now operate with no way to detect each other. Every write each side accepts is a future conflict; the [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem) lesson analyzed exactly why both sides cannot stay writable without diverging state.
+Consider the 5-node cluster `{N1..N5}` split by a network cut into `{N1, N2}` and `{N3, N4, N5}`, with Bully-style rules:
 
-The fix is to make winning an election require **majority certification**: a candidate becomes leader only after a quorum (at least `floor(N/2) + 1` nodes) votes for it. Since two majorities must intersect, only one side of any partition can ever certify a leader; the minority side's candidates simply cannot gather votes. This is precisely Raft's `RequestVote` flow—production systems did not invent a new election; they reused consensus, adding the **epoch/term** so a leader that has been demoted can be detected cheaply and rejected everywhere.
+- **On the left**, `N2` is the highest live ID, so it declares itself coordinator.
+- **On the right**, `N5` wins.
+
+Two coordinators now operate with no way to detect each other. Every write each side accepts is a future conflict. The [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem) lesson analyzed exactly why both sides cannot stay writable without diverging state.
+
+The fix is to make winning an election require **majority certification**. A candidate becomes leader only after a quorum (at least `floor(N/2) + 1` nodes) votes for it. Two majorities must intersect, so only one side of any partition can ever certify a leader. The minority side's candidates simply cannot gather votes.
+
+This is precisely Raft's `RequestVote` flow. Production systems did not invent a new election; they reused consensus. They added the **epoch/term** so a leader that has been demoted can be detected cheaply and rejected everywhere.
 
 ### Lease-Based Leadership
 
@@ -85,7 +144,12 @@ Consensus elects a leader, but a leader also needs to be *deposed* quickly when 
 - The leader must **renew** the lease (heartbeat) before it expires—say, every 3 seconds against a 9-second TTL.
 - If the leader stalls, partitions, or crashes, the lease **expires on the quorum's clocks** and a new election can legally proceed. Crucially, the old leader must stop acting as leader *by its own clock* before the lease window ends, even if it never hears another message.
 
-Leases convert "is the leader alive?" from an unanswerable question into a bounded-time contract. Two caveats from the [Failover](/courses/system-design/05-distributed-systems/failover) lesson apply here and are worth restating: lease expiry depends on **bounded clock drift** between nodes (a lease is only as safe as your clock-skew bound), and a paused leader can wake up mid-write—downstream resources must still check a **fencing epoch** before accepting the write. Fencing is covered in depth in [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks); the two lessons share the same mechanism.
+Leases convert "is the leader alive?" from an unanswerable question into a bounded-time contract. Two caveats from the [Failover](/courses/system-design/05-distributed-systems/failover) lesson apply here and are worth restating:
+
+- Lease expiry depends on **bounded clock drift** between nodes. A lease is only as safe as your clock-skew bound.
+- A paused leader can wake up mid-write. Downstream resources must still check a **fencing epoch** before accepting the write.
+
+Fencing is covered in depth in [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks); the two lessons share the same mechanism.
 
 ### Election Storms and How to Damp Them
 
@@ -148,7 +212,14 @@ Skew adjustment:
 </Calculation>
 
 <WorkedExample title="Why the Minority Side Cannot Elect Under Consensus Rules">
-Take a 5-node cluster running a consensus election, split into \{N1, N2\} and \{N3, N4, N5\}. On the right, `N3` can collect votes from `N4` and `N5` plus itself: 3 votes = a majority, so a leader legitimately exists. On the left, `N1` and `N2` can each collect at most 2 votes—below the 3 needed—so no candidate can win, and both nodes must refuse client writes (or serve only stale reads). The left side's *liveness* is sacrificed to preserve the cluster's *safety*: there is no partition in which two leaders can be certified, because any two 3-of-5 majorities share a node that would have to vote twice. When the cut heals, `N1` and `N2` see the higher term, step down, and catch up from the new leader.
+Take a 5-node cluster running a consensus election, split into \{N1, N2\} and \{N3, N4, N5\}.
+
+- **On the right**, `N3` can collect votes from `N4` and `N5` plus itself: 3 votes = a majority. A leader legitimately exists.
+- **On the left**, `N1` and `N2` can each collect at most 2 votes, below the 3 needed. No candidate can win, and both nodes must refuse client writes (or serve only stale reads).
+
+The left side's *liveness* is sacrificed to preserve the cluster's *safety*. There is no partition in which two leaders can be certified, because any two 3-of-5 majorities share a node that would have to vote twice.
+
+When the cut heals, `N1` and `N2` see the higher term, step down, and catch up from the new leader.
 </WorkedExample>
 
 ## Step-by-Step Walkthrough
@@ -160,7 +231,11 @@ Reason through a production-grade failover of a 3-node consensus cluster from fi
 3. **Expiry:** At `t=9s` (per quorum clocks), the lease expires. `B` and `C` are now free to vote in a new term without any false assumption that `A` died.
 4. **Campaign with randomized timeout:** `B` and `C` each roll a random campaign delay (say 150–300 ms). `B` rolls 180 ms, `C` rolls 260 ms. `B` fires first: it increments the term to 6, votes for itself, and requests `C`'s vote.
 5. **Majority:** `C` grants the vote (its timer had not fired yet; even if it had, only one of them can win the resulting race). With 2 of 3, `B` becomes leader of term 6 and immediately begins renewing a fresh lease.
-6. **Zombie returns:** `A` unfreezes at `t=11s` still believing it leads term 5. Its next heartbeat to `B` or `C` carries the stale term 5; the reply carries term 6, and `A` steps down instantly. If `A` tries a write to any quorum-aware resource, the resource rejects it—stale-term requests are fenced by construction (the resource-checking half of this story is the fencing-token mechanism in [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks)).
+6. **Zombie returns:** `A` unfreezes at `t=11s` still believing it leads term 5.
+   - Its next heartbeat to `B` or `C` carries the stale term 5. The reply carries term 6, and `A` steps down instantly.
+   - If `A` tries a write to any quorum-aware resource, the resource rejects it. Stale-term requests are fenced by construction.
+
+   The resource-checking half of this story is the fencing-token mechanism in [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks).
 7. **Client view:** clients of `A` experienced an error window of roughly 9–11 seconds—the price of safety. Shortening the lease shortens the window but increases sensitivity to jitter; the 3× renewal-to-TTL ratio keeps single blips harmless.
 
 ## Architecture Diagram
@@ -190,6 +265,7 @@ flowchart TB
   end
 </ArchitectureDiagram>
 ```
+
 </ArchitectureDiagram>
 
 ### Component Responsibilities and Behavior
@@ -217,14 +293,22 @@ flowchart TB
 
 ## Real-World Engineering Context
 
-- **Verified: PostgreSQL HA with Patroni.** Patroni clusters elect the primary through a distributed consensus store (`etcd`, Consul, or ZooKeeper): the primary holds a lease-keyed leader lock, renewing it via REST API; on expiry, a candidate with the most advanced replication position wins the next consensus update. This is a textbook lease-based election over consensus—exactly the architecture this lesson describes.
-- **Verified: Redis Sentinel.** Sentinel requires a **majority of sentinel processes** (configurable quorum) to agree that a master is down before a failover, and a majority must authorize the promoting sentinel. It is a partial-consensus design: notably weaker than Raft (sentinels themselves are not consensus-replicated), which is why the ecosystem moved toward solutions like Redis Cluster's gossip-based failover with epoch-based configuration propagation.
-- **Verified: MongoDB replica sets.** MongoDB elects a primary with a Raft-like protocol (terms, one vote per term, majority election timeout with randomized jitter), including an "election quorum" and a catchup phase ensuring the new primary is not behind committed writes.
+- **Verified: PostgreSQL HA with Patroni.** Patroni clusters elect the primary through a distributed consensus store (`etcd`, Consul, or ZooKeeper).
+  - The primary holds a lease-keyed leader lock, renewing it via REST API.
+  - On expiry, a candidate with the most advanced replication position wins the next consensus update.
+
+  This is a textbook lease-based election over consensus, exactly the architecture this lesson describes.
+- **Verified: Redis Sentinel.** Sentinel requires a **majority of sentinel processes** (configurable quorum) to agree that a master is down before a failover. A majority must also authorize the promoting sentinel. It is a partial-consensus design, notably weaker than Raft (sentinels themselves are not consensus-replicated). That is why the ecosystem moved toward solutions like Redis Cluster's gossip-based failover with epoch-based configuration propagation.
+- **Verified: MongoDB replica sets.** MongoDB elects a primary with a Raft-like protocol: terms, one vote per term, and a majority election timeout with randomized jitter. It includes an "election quorum" and a catchup phase ensuring the new primary is not behind committed writes.
 - **Verified: Kafka.** Kafka's controller was historically elected via an ephemeral ZooKeeper lock (a lease in disguise); modern Kafka elects the controller through the KRaft Raft quorum, replacing the lock with a native vote.
 
 ## Code / Pseudocode Example
 
-The following TypeScript sketch implements the lease logic of a leader: renew on schedule, stop acting as leader before expiry on your own clock (with a skew guard), and step down the moment any message reveals a higher term.
+The following TypeScript sketch implements the lease logic of a leader:
+
+- Renew on schedule.
+- Stop acting as leader before expiry on your own clock (with a skew guard).
+- Step down the moment any message reveals a higher term.
 
 ```ts
 class LeaseLeader {
@@ -266,7 +350,7 @@ class LeaseLeader {
 ### How This Code Works and Its Limitations
 
 - **Inputs and outputs:** `onLeaseGranted` records when the lease lapses on the local clock; `isActionAllowed` wraps every leader-side decision, failing closed when the lease is near expiry. `observeTerm` implements the cheap fencing rule that a returning zombie cannot survive its first message exchange.
-- **Design rationale:** the `- clockSkewBoundMs` margin is the entire trick that makes leases safe: the leader stops leading *earlier than the quorum could legally replace it*, so there is no overlap window. Renewal cadence (TTL/3 or faster) means transient renewal failures never cause spurious demotion.
+- **Design rationale:** the `- clockSkewBoundMs` margin is the entire trick that makes leases safe. The leader stops leading *earlier than the quorum could legally replace it*, so there is no overlap window. Renewal cadence (TTL/3 or faster) means transient renewal failures never cause spurious demotion.
 - **Limitations:** this presumes the quorum itself is consensus-backed and that clock drift stays within the declared bound (use NTP-disciplined clocks and generous TTLs). It also does not handle resource-side fencing: a consumer that accepts leader writes without checking terms can still be corrupted—combine with the fencing tokens from [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks).
 
 ## Common Mistakes and Misconceptions
@@ -285,7 +369,9 @@ A missed heartbeat is a statement about *your timeout budget*, not about the pee
 
 ## Failure Scenarios
 
-1. **Split-brain under a 2-vs-3 partition with a naive election:** both sides elect; both accept writes; reconciliation is manual and lossy. **Detect** via duplicate-leader alerts (heartbeat the leader record; page if two identities claim leadership in the same epoch) and epoch-mismatch errors on shared resources. **Recover** by freezing the minority side, diffing divergent state, and replaying compensation manually—then replace the election with a consensus-based one.
+1. **Split-brain under a 2-vs-3 partition with a naive election:** both sides elect; both accept writes; reconciliation is manual and lossy.
+   - **Detect** via duplicate-leader alerts (heartbeat the leader record; page if two identities claim leadership in the same epoch) and epoch-mismatch errors on shared resources.
+   - **Recover** by freezing the minority side, diffing divergent state, and replaying compensation manually. Then replace the election with a consensus-based one.
 2. **Election storm from synchronized timers:** nodes with identical 10-second timeouts all fire at once every cycle, no candidate ever wins a majority, and the cluster has no leader for minutes. **Detect** via election-count-per-minute metrics. **Recover** with randomized campaign timeouts and a cooldown after any failed round.
 3. **Flapping leadership cascade (new leader cold and underpowered):** the replacement is smaller or cold, saturates, misses its own lease renewals, and hands leadership back—repeating until exhausted. **Recover** by sizing candidates identically and pre-warming caches (detailed in [Failover](/courses/system-design/05-distributed-systems/failover)).
 4. **Zombie leader with an open client connection pool:** clients pinned to the old leader keep writing; the old leader accepts them (its lease logic is gone or broken). **Recover** by embedding terms in every request and fencing at the resource, plus proxy-level connection draining.
@@ -306,8 +392,19 @@ A missed heartbeat is a statement about *your timeout budget*, not about the pee
   correctIndex={1}
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Correct answer: B.</strong> Node 1 sends ELECTION to nodes 2, 3, and 4; node 2 answers (it has a higher ID, so it takes over) and forwards to 3 and 4; node 3 answers and forwards to 4; node 4 finds no higher live node and broadcasts victory. So node 4—the highest <em>live</em> ID—wins. Because the lowest live node started the election, every intermediate node both answers one election and starts another, giving the worst-case quadratic shape: about a dozen messages here, scaling like N(N-1)/2 election/reply pairs as N grows.</p>
-    <p>Option A is the classic Bully misunderstanding: a low-ID node never wins while any higher node is alive—higher nodes 'bully' it by answering. Option C is wrong because election requires the highest <em>live</em> node, not the highest configured node. Option D states the <em>best</em> case—when the highest live node itself detects the failure, it skips the ladder and sends only N-1 victory messages—showing that in Bully, who starts the election matters as much as the algorithm.</p>
+    <p><strong>Correct answer: B.</strong></p>
+    <ol>
+      <li>Node 1 sends ELECTION to nodes 2, 3, and 4.</li>
+      <li>Node 2 answers (it has a higher ID, so it takes over) and forwards to 3 and 4.</li>
+      <li>Node 3 answers and forwards to 4.</li>
+      <li>Node 4 finds no higher live node and broadcasts victory.</li>
+    </ol>
+    <p>So node 4, the highest <em>live</em> ID, wins. The lowest live node started the election, so every intermediate node both answers one election and starts another. This gives the worst-case quadratic shape: about a dozen messages here, scaling like N(N-1)/2 election/reply pairs as N grows.</p>
+    <ul>
+      <li><strong>Option A</strong> is the classic Bully misunderstanding. A low-ID node never wins while any higher node is alive, because higher nodes 'bully' it by answering.</li>
+      <li><strong>Option C</strong> is wrong because election requires the highest <em>live</em> node, not the highest configured node.</li>
+      <li><strong>Option D</strong> states the <em>best</em> case. When the highest live node itself detects the failure, it skips the ladder and sends only N-1 victory messages. This shows that in Bully, who starts the election matters as much as the algorithm.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -318,8 +415,13 @@ A missed heartbeat is a statement about *your timeout budget*, not about the pee
   prompt="Your team proposes this leader-election rule: 'whoever first fails to reach the current leader broadcasts I-AM-LEADER, and everyone follows the first broadcast they hear.' Analyze this protocol under an asymmetric partition where only some nodes can reach the old leader, and explain what a consensus-based design does differently."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>This protocol is a pure race, and races have no partition safety. Under an asymmetric partition, several nodes can independently fail to reach the old leader and broadcast 'I-AM-LEADER' at nearly the same time; each broadcasts to the subset of nodes it can reach, so different subsets end up following different self-declared leaders—split-brain with no quorum ever consulted. Even with a single first broadcaster, a node that can still reach the old leader never receives (or ignores) the broadcast and keeps the old leader, producing two leaders again.</p>
-    <p>A consensus-based election makes leadership a <em>majority-certified fact</em>: a candidate needs votes from at least floor(N/2)+1 nodes in a single term, and any two majorities intersect, so at most one side of any partition can certify a leader. The minority side simply cannot gather votes and must refuse writes. Where the naive protocol asks 'who shouted first?', the safe protocol asks 'which majority certified whom?'—and the answer is provably unique.</p>
+    <p>This protocol is a pure race, and races have no partition safety. Two scenarios break it:</p>
+    <ul>
+      <li><strong>Asymmetric partition:</strong> several nodes can independently fail to reach the old leader and broadcast 'I-AM-LEADER' at nearly the same time. Each broadcasts to the subset of nodes it can reach. Different subsets end up following different self-declared leaders: split-brain with no quorum ever consulted.</li>
+      <li><strong>Even a single first broadcaster:</strong> a node that can still reach the old leader never receives (or ignores) the broadcast and keeps the old leader, producing two leaders again.</li>
+    </ul>
+    <p>A consensus-based election makes leadership a <em>majority-certified fact</em>. A candidate needs votes from at least floor(N/2)+1 nodes in a single term. Any two majorities intersect, so at most one side of any partition can certify a leader. The minority side simply cannot gather votes and must refuse writes.</p>
+    <p>The naive protocol asks 'who shouted first?' The safe protocol asks 'which majority certified whom?', and the answer is provably unique.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -330,8 +432,12 @@ A missed heartbeat is a statement about *your timeout budget*, not about the pee
   prompt="Design lease parameters for a 5-node cluster where clock drift between any leader and the quorum is bounded at 250 ms and you need a worst-case leadership gap under 15 seconds after a leader freezes. State TTL, renewal cadence, and the self-demission margin."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>TTL = 12 seconds</strong> gives a worst-case gap of 12s (lease expires) plus a small randomized campaign window (say 0.5-1s)—comfortably under 15s. <strong>Renew every 4 seconds</strong> (TTL/3): two consecutive renewals can fail (network blip, brief stall) while the third still lands 4 seconds before expiry, preventing jitter-driven demotions. <strong>Self-demission margin = 250 ms:</strong> the leader must stop leading at (lease grant + TTL - 0.25s) on its own clock, guaranteeing it stops before the quorum could legally elect a replacement even if its clock runs fast by the full bound.</p>
-    <p>Sanity check the ratios: skew bound (0.25s) is about 2% of TTL (12s)—healthy. If you needed a 3-second failover, the lease approach would push you toward shorter TTLs where skew becomes a meaningful fraction and safety margins get fragile; that is the point to reconsider the design.</p>
+    <ul>
+      <li><strong>TTL = 12 seconds</strong> gives a worst-case gap of 12s (lease expires) plus a small randomized campaign window (say 0.5-1s). That is comfortably under 15s.</li>
+      <li><strong>Renew every 4 seconds</strong> (TTL/3): two consecutive renewals can fail (network blip, brief stall) while the third still lands 4 seconds before expiry. This prevents jitter-driven demotions.</li>
+      <li><strong>Self-demission margin = 250 ms:</strong> the leader must stop leading at (lease grant + TTL - 0.25s) on its own clock. This guarantees it stops before the quorum could legally elect a replacement, even if its clock runs fast by the full bound.</li>
+    </ul>
+    <p>Sanity check the ratios: skew bound (0.25s) is about 2% of TTL (12s), which is healthy. If you needed a 3-second failover, the lease approach would push you toward shorter TTLs. There, skew becomes a meaningful fraction and safety margins get fragile. That is the point to reconsider the design.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

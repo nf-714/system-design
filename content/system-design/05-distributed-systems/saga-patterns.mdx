@@ -23,11 +23,24 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Real business processes are not 30-millisecond operations. A travel booking holds a seat while it queries a card network; an order checkout spans inventory, payment, shipping, and notifications; a loan application waits on human underwriters. These processes can last seconds, minutes, or days, and they cross services with separate databases. The previous lesson, [Distributed Transactions](/courses/system-design/05-distributed-systems/distributed-transactions), showed why two-phase commit is the wrong tool here: holding locks across a 15-minute multi-service flow is a throughput and availability disaster, and half the participants (external card issuers, email providers) cannot hold prepared state at all.
+Real business processes are not 30-millisecond operations:
 
-The **saga pattern** accepts that long-lived transactions cannot be isolated, and redesigns atomicity instead: a saga is a sequence of local transactions `T1, T2, ..., Tn`, each committed immediately in its own database, paired with compensating transactions `C1, C2, ..., Cn-1` that semantically undo earlier steps when a later one fails. If the saga runs to completion, all effects stand; if it aborts at step `k`, compensations run in reverse—`Ck-1, ..., C1`—restoring the business state. Atomicity is preserved in the sense that matters to the business: there is no stuck half-state, only completed or fully compensated executions.
+- A travel booking holds a seat while it queries a card network.
+- An order checkout spans inventory, payment, shipping, and notifications.
+- A loan application waits on human underwriters.
 
-The price of dropping isolation is the theme of this lesson: **intermediate states are visible** to other sagas and to users, and concurrent sagas can interleave into lost updates and anomalies that a database transaction would have prevented. Handling that—semantically, with locks expressed as business state and with version checks—is what makes a saga design production-grade rather than merely workable.
+These processes can last seconds, minutes, or days, and they cross services with separate databases. The previous lesson, [Distributed Transactions](/courses/system-design/05-distributed-systems/distributed-transactions), showed why two-phase commit is the wrong tool here. Holding locks across a 15-minute multi-service flow is a throughput and availability disaster. Half the participants (external card issuers, email providers) cannot hold prepared state at all.
+
+The **saga pattern** accepts that long-lived transactions cannot be isolated, and redesigns atomicity instead. A saga pairs two sequences:
+
+- **Local transactions** `T1, T2, ..., Tn`, each committed immediately in its own database.
+- **Compensating transactions** `C1, C2, ..., Cn-1`, which semantically undo earlier steps when a later one fails.
+
+If the saga runs to completion, all effects stand. If it aborts at step `k`, compensations run in reverse (`Ck-1, ..., C1`), restoring the business state. Atomicity is preserved in the sense that matters to the business: there is no stuck half-state, only completed or fully compensated executions.
+
+The price of dropping isolation is the theme of this lesson: **intermediate states are visible** to other sagas and to users. Concurrent sagas can interleave into lost updates and anomalies that a database transaction would have prevented.
+
+Handling that semantically, with locks expressed as business state and with version checks, is what makes a saga design production-grade rather than merely workable.
 
 ## The Problem Before the Solution
 
@@ -37,16 +50,24 @@ The failure catalog assembles itself within weeks:
 
 1. Payment succeeds, but the Shipping service is down, so the order never ships. The customer is charged for an order stuck in a half-registered state—there is no mechanism to unwind the charge.
 2. Inventory is reserved, payment fails, but the reservation is never released. Stock leaks away into phantom reservations until the SKU shows "sold out" while physically sitting on shelves.
-3. Two customers check out the last unit of a limited product. Both reserve it (each service's reservation logic ran before either committed a final state), both charge, and one shipment fails to materialize—a lost-update anomaly that a single database's row lock would have prevented.
+3. Two customers check out the last unit of a limited product. Both reserve it (each service's reservation logic ran before either committed a final state), and both charge. One shipment fails to materialize. This is a lost-update anomaly that a single database's row lock would have prevented.
 4. The Orders service crashes after the payment commit. On restart, nothing tells it that payment happened; retries (per the at-least-once realities of the [Idempotency](/courses/system-design/05-distributed-systems/idempotency) lesson) risk double-charging or abandoned orders, depending on which direction the developer erred.
 
-Every failure is the same root cause: the multi-service flow has *no transaction semantics at all*—no isolation, no rollback path, no recovery protocol. The saga pattern is the disciplined fix: define the local steps, define what "undo" means for each, define who drives the sequence, and define how concurrent sagas avoid corrupting each other's intermediate states.
+Every failure is the same root cause: the multi-service flow has *no transaction semantics at all*. There is no isolation, no rollback path, no recovery protocol. The saga pattern is the disciplined fix. Define:
+
+- The local steps.
+- What "undo" means for each.
+- Who drives the sequence.
+- How concurrent sagas avoid corrupting each other's intermediate states.
 
 ## First-Principles Explanation
 
 ### The Saga Model: Semantic Atomicity
 
-A saga, formally (the model originates in Hector Garcia-Molina and Kenneth Salem's 1987 paper on long-lived transactions), is a sequence of local transactions where the system guarantees: **either every local transaction commits, or compensating transactions run to semantically undo the committed prefix.** The database-level guarantees (ACID) hold *within* each local transaction; the *saga-level* guarantee is **eventual semantic atomicity**.
+Formally, a saga is a sequence of local transactions with one system guarantee: **either every local transaction commits, or compensating transactions run to semantically undo the committed prefix.** The model originates in Hector Garcia-Molina and Kenneth Salem's 1987 paper on long-lived transactions.
+
+- The database-level guarantees (ACID) hold *within* each local transaction.
+- The *saga-level* guarantee is **eventual semantic atomicity**.
 
 Three vocabulary distinctions do real design work:
 
@@ -58,14 +79,48 @@ Three vocabulary distinctions do real design work:
 
 A database rollback restores the exact bytes from the undo log; compensation restores the *business state*, and the difference matters:
 
-- **Time has passed:** a refund arrives three days later than the charge; a released seat may have been meanwhile sold to someone else (compensation must handle "cannot undo" gracefully—escalate to a human, credit the customer, or accept the loss).
-- **The world observed the effect:** you cannot un-send an email or un-print a label; you compensate with a *follow-up effect* (a correction email) or ensure the step is retriable/deferred until after the pivot.
+- **Time has passed:** a refund arrives three days later than the charge. A released seat may have been meanwhile sold to someone else. Compensation must handle "cannot undo" gracefully: escalate to a human, credit the customer, or accept the loss.
+- **The world observed the effect:** you cannot un-send an email or un-print a label. Either compensate with a *follow-up effect* (a correction email), or ensure the step is retriable/deferred until after the pivot.
 - **Compensation can fail:** the refund gateway can be down. Compensations are therefore not exceptions—they are *first-class saga steps* that must be idempotent (they will be retried per at-least-once delivery) and must be tracked until confirmed.
-- **Ordering is reverse and strict:** if a saga completed `T1, T2, T3` and then failed, compensations run `C2` then `C1`—undoing in reverse preserves the invariants that earlier steps assumed. Compensations of compensation are also a real case: if `C2` (release reservation) succeeds and then `C1` (refund) needs to run, the refund may itself race with a new saga that re-reserved the same stock.
+- **Ordering is reverse and strict:** if a saga completed `T1, T2, T3` and then failed, compensations run `C2` then `C1`. Undoing in reverse preserves the invariants that earlier steps assumed. Compensations of compensation are also a real case. Suppose `C2` (release reservation) succeeds and then `C1` (refund) needs to run. The refund may itself race with a new saga that re-reserved the same stock.
 
 <Callout type="important" title="Compensations Must Be Idempotent and Persistently Tracked">
-Every compensation will eventually execute twice—its own trigger message gets redelivered, a worker retries after a crash, an operator re-fires it manually. Idempotency (the machinery of the Idempotency lesson) is not an optimization here; it is a correctness requirement. And because compensation can fail, the saga's durable state must record "compensation pending for step k" so a recovery process keeps trying until confirmed.
+Every compensation will eventually execute twice: its own trigger message gets redelivered, a worker retries after a crash, or an operator re-fires it manually. Idempotency (the machinery of the Idempotency lesson) is not an optimization here; it is a correctness requirement.
+
+Compensation can also fail. So the saga's durable state must record "compensation pending for step k" so a recovery process keeps trying until confirmed.
 </Callout>
+
+```pixel
+title: Undoing a trip that cannot finish
+o = server 0,1 Trip service
+f = box 1.6,0 Flight
+h = box 2.8,1 Hotel
+c = box 1.6,2.1 Car
+o -- f
+o -- h
+o -- c
+# Book the flight | Each step is a complete local transaction. The flight is really booked.
+o > f: book
+f > o: booked !ok
+@f ok "booked"
+# Book the hotel | Also real, and visible to everyone right away.
+o > h: book
+h > o: booked !ok
+@h ok "booked"
+# No cars left | The third step fails. There is no database rollback across three companies.
+o > c: book
+c > o: sold out !bad
+@c bad "sold out"
+@o warn "must undo"
+# Go backwards | The saga runs a new action that cancels each finished step, starting with the latest.
+o > h: cancel !warn
+@h none "cancelled"
+o > f: refund !warn
+@f none "refunded"
+# Undo is not erase | The customer may see a charge and then a refund. Compensation makes things right again; it does not pretend nothing happened.
+@o ok "consistent again"
+@f accent "charge + refund"
+```
 
 ### Choreography: Sagas Without a Coordinator
 
@@ -76,24 +131,46 @@ In **choreography**, each service publishes an event when its local transaction 
 3. Payments consumes `InventoryReserved`, charges, publishes `PaymentCompleted` (or `PaymentFailed`).
 4. On `PaymentFailed`, Inventory consumes the event and *compensates*: release the reservation. Orders marks the order `CANCELLED`.
 
-**Strengths:** no central coordinator to build or scale; services are loosely coupled—new steps (fraud checks, loyalty accrual) join by subscribing without touching existing code; the pattern composes naturally with the event-driven architectures of the [Asynchronous and Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/event-driven-architecture) module.
+**Strengths:**
 
-**Weaknesses:** the saga's logic is *smeared across subscriber code*—"which events trigger which steps, and what compensates what" is not written down anywhere; cyclic dependencies emerge (Inventory subscribes to Orders' events while Orders subscribes to Inventory's compensation events); and debugging answers the question "where is this order stuck?" with a distributed trace through four services' logs. Choreography degrades as saga count and step count grow; a rule of thumb many teams adopt: **choreography for simple linear sagas (up to ~3-4 steps), orchestration when the graph branches, or when operators must see and retry the state.**
+- No central coordinator to build or scale.
+- Services are loosely coupled. New steps (fraud checks, loyalty accrual) join by subscribing without touching existing code.
+- The pattern composes naturally with the event-driven architectures of the [Asynchronous and Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/event-driven-architecture) module.
+
+**Weaknesses:**
+
+- The saga's logic is *smeared across subscriber code*. "Which events trigger which steps, and what compensates what" is not written down anywhere.
+- Cyclic dependencies emerge. Inventory subscribes to Orders' events while Orders subscribes to Inventory's compensation events.
+- Debugging answers the question "where is this order stuck?" with a distributed trace through four services' logs.
+
+Choreography degrades as saga count and step count grow. A rule of thumb many teams adopt: **choreography for simple linear sagas (up to ~3-4 steps), orchestration when the graph branches, or when operators must see and retry the state.**
 
 ### Orchestration: Sagas as a State Machine
 
 In **orchestration**, a saga orchestrator owns an explicit state machine for each saga instance: it sends commands to services, consumes replies, and decides the next transition (including compensation transitions). The checkout becomes:
 
 ```
+
 RESERVING_STOCK -> CHARGING -> CONFIRMING -> FULFILLING
 RESERVING_STOCK -> (fail) -> COMPENSATED (terminal)
 CHARGING         -> (fail) -> RELEASING_STOCK -> COMPENSATED
 CONFIRMING       -> (fail) -> REFUNDING -> RELEASING_STOCK -> COMPENSATED
 ```
 
-The orchestrator's state is persisted (a `saga_instance` row: order id, current step, status, retry counters), which is what makes failure recovery possible: a restarted orchestrator re-reads the instance and re-issues the pending command idempotently. Crucially, **the orchestrator is not a 2PC coordinator**: it holds no locks on participants and requires no prepare promises—it is a *director issuing idempotent commands to autonomous services*, each of which commits locally and immediately.
+The orchestrator's state is persisted in a `saga_instance` row: order id, current step, status, retry counters. This is what makes failure recovery possible. A restarted orchestrator re-reads the instance and re-issues the pending command idempotently.
 
-**Strengths:** the saga logic is written once and inspectable ("show me all sagas stuck in `CHARGING`"); compensation logic lives beside forward logic; retries, timeouts, and human escalation are explicit states. **Weaknesses:** the orchestrator is a component to build, scale, and make highly available (its state store should be replicated—this is where the consensus machinery from [Consensus Fundamentals](/courses/system-design/05-distributed-systems/consensus-fundamentals) quietly returns), and services now depend on its protocol.
+Crucially, **the orchestrator is not a 2PC coordinator**. It holds no locks on participants and requires no prepare promises. It is a *director issuing idempotent commands to autonomous services*, each of which commits locally and immediately.
+
+**Strengths:**
+
+- The saga logic is written once and inspectable ("show me all sagas stuck in `CHARGING`").
+- Compensation logic lives beside forward logic.
+- Retries, timeouts, and human escalation are explicit states.
+
+**Weaknesses:**
+
+- The orchestrator is a component to build, scale, and make highly available. Its state store should be replicated. This is where the consensus machinery from [Consensus Fundamentals](/courses/system-design/05-distributed-systems/consensus-fundamentals) quietly returns.
+- Services now depend on its protocol.
 
 ### Interleavings and the Lost-Update Problem
 
@@ -105,8 +182,8 @@ Dropping isolation means two sagas can interleave on the same business entities.
 
 The database would have prevented this with row locks inside one transaction; the saga world must prevent it *semantically*:
 
-- **Semantic locks:** instead of relying on row locks (which die with each local commit), the business entity itself carries saga state—Inventory marks the SKU row `PENDING_RESERVATION_FOR order-881`. Any other saga encountering that state must wait, skip, or reject (the "occupied" state acts as an in-application lock). When the saga completes or compensates, the flag is cleared.
-- **Version checks / optimistic concurrency:** every saga write to a shared entity carries the version it read; a mismatch (someone else moved the entity) aborts the step, which then retries or compensates. This is conditional-write arbitration—the same primitive used for fencing tokens and idempotency claims—applied at every saga step.
+- **Semantic locks:** row locks die with each local commit, so the business entity itself carries saga state instead. Inventory marks the SKU row `PENDING_RESERVATION_FOR order-881`. Any other saga encountering that state must wait, skip, or reject (the "occupied" state acts as an in-application lock). When the saga completes or compensates, the flag is cleared.
+- **Version checks / optimistic concurrency:** every saga write to a shared entity carries the version it read. A mismatch (someone else moved the entity) aborts the step, which then retries or compensates. This is conditional-write arbitration, the same primitive used for fencing tokens and idempotency claims, applied at every saga step.
 - **Commutative updates where possible:** counters and balances updated by `+=`-style commutative operations tolerate interleavings without lost updates (CRDT-style counters extend the idea, as in the [Strong and Eventual Consistency](/courses/system-design/05-distributed-systems/strong-and-eventual-consistency) lesson).
 
 The design rule: **any entity touched by more than one concurrent saga needs an explicit interleaving defense**—semantic lock, version check, or commutativity—not the implicit one databases provide inside transactions.
@@ -168,19 +245,31 @@ conditional-write arbitration used by idempotency claims.
 </Calculation>
 
 <WorkedExample title="Classifying Steps: Compensable, Pivot, Retriable">
-Design the checkout saga's step classes before writing any code: T2 (reserve stock) and T3 (charge card) are compensable—define C2 (release) and C3 (refund) immediately, and make them idempotent with idempotency keys. T4 (confirm order) is the pivot: place it after T3 so that the pivot commits only when money has actually moved, and everything before it remains compensable. T5 (schedule fulfillment) and the confirmation email are retriable: they cannot fail the saga (a fulfillment capacity outage queues the order as CONFIRMED_BACKLOG rather than cancelling a paid order). This classification is the first artifact a saga designer produces—it dictates the state machine, the compensation set, and where "must complete" semantics begin.
+Design the checkout saga's step classes before writing any code:
+
+- **Compensable:** T2 (reserve stock) and T3 (charge card). Define C2 (release) and C3 (refund) immediately, and make them idempotent with idempotency keys.
+- **Pivot:** T4 (confirm order). Place it after T3 so that the pivot commits only when money has actually moved, and everything before it remains compensable.
+- **Retriable:** T5 (schedule fulfillment) and the confirmation email. They cannot fail the saga. A fulfillment capacity outage queues the order as CONFIRMED_BACKLOG rather than cancelling a paid order.
+
+This classification is the first artifact a saga designer produces. It dictates the state machine, the compensation set, and where "must complete" semantics begin.
 </WorkedExample>
 
 ## Step-by-Step Walkthrough
 
 Build the orchestrated checkout saga end to end, the way a team would:
 
-1. **Draw the state machine first:** forward states `CREATED -> RESERVING -> CHARGING -> CONFIRMED -> FULFILLING`, failure transitions to compensation states (`RELEASING`, `REFUNDING`), terminal states `COMPLETED`, `CANCELLED`, `COMPENSATION_FAILED` (an operator-visible state—never a silent loop).
-2. **Persist saga state at every transition:** the `saga_instance` row (`saga_id`, `order_id`, `current_state`, `step_attempts`, `updated_at`) commits in the same local transaction as the step's business effect wherever possible—so a crash between "effect committed" and "state updated" is minimized (the in-doubt reconciliation pattern from the distributed-transactions lesson, at much lower stakes).
+1. **Draw the state machine first:**
+   - Forward states: `CREATED -> RESERVING -> CHARGING -> CONFIRMED -> FULFILLING`.
+   - Failure transitions to compensation states: `RELEASING`, `REFUNDING`.
+   - Terminal states: `COMPLETED`, `CANCELLED`, `COMPENSATION_FAILED` (an operator-visible state, never a silent loop).
+2. **Persist saga state at every transition:** the `saga_instance` row holds `saga_id`, `order_id`, `current_state`, `step_attempts`, `updated_at`. Wherever possible, it commits in the same local transaction as the step's business effect. This minimizes a crash between "effect committed" and "state updated" (the in-doubt reconciliation pattern from the distributed-transactions lesson, at much lower stakes).
 3. **Make every command idempotent:** each service key's its operations on `(saga_id, step)`; retries after orchestrator restarts re-issue commands the services recognize (the Idempotency lesson's dedup table, scoped per saga step).
-4. **Choose interleaving defenses per entity:** SKU rows get a `reservation_status` semantic lock plus version checks; balances are commutative (`balance -= 42` with a version guard); the order row belongs to exactly one saga instance, so no defense needed.
-5. **Wire compensation as first-class steps:** `REFUNDING` retries with backoff; if the refund gateway is down for hours, the saga sits in `REFUNDING` with an alert threshold—compensation *pending* is tracked, visible, and operable, never dropped.
-6. **Handle compensation-of-compensation:** if stock was released (`C2`) and the saga then needs to re-assert a reservation (a rare reversal), it starts a *new* forward step rather than trying to "un-compensate"—saga states are append-only business history, not database rollback.
+4. **Choose interleaving defenses per entity:**
+   - SKU rows get a `reservation_status` semantic lock plus version checks.
+   - Balances are commutative (`balance -= 42` with a version guard).
+   - The order row belongs to exactly one saga instance, so no defense needed.
+5. **Wire compensation as first-class steps:** `REFUNDING` retries with backoff. If the refund gateway is down for hours, the saga sits in `REFUNDING` with an alert threshold. Compensation *pending* is tracked, visible, and operable, never dropped.
+6. **Handle compensation-of-compensation:** suppose stock was released (`C2`) and the saga then needs to re-assert a reservation (a rare reversal). It starts a *new* forward step rather than trying to "un-compensate." Saga states are append-only business history, not database rollback.
 7. **Instrument for the two questions operators actually ask:** "where are all sagas currently?" (a query over `saga_instance`) and "why is this one stuck?" (state + attempts + last error). This observability is the single biggest practical advantage of orchestration.
 
 ## Architecture Diagram
@@ -215,7 +304,10 @@ stateDiagram-v2
 - **Orchestrator:** owns `saga_instance` state; issues idempotent commands; applies timeouts and retry budgets; exposes operational queries. Its state store is replicated (consensus-backed or a primary-replica DB with the failover discipline of the [Failover](/courses/system-design/05-distributed-systems/failover) lesson).
 - **Participant services:** execute local ACID transactions, apply semantic locks and version checks on shared entities, publish replies/events, and implement idempotent compensation endpoints.
 - **Message transport:** at-least-once delivery is assumed (never exactly-once—the delivery guarantees discussion in the [Asynchronous and Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/delivery-guarantees) module); every consumer therefore dedups by `(saga_id, step)`.
-- **Scaling behavior:** saga concurrency scales linearly because no cross-service locks are ever held; the orchestrator shards by `saga_id`; hot entities (one SKU) become hot *rows*, and the semantic lock serializes genuinely conflicting sagas by business rules rather than by lock manager.
+- **Scaling behavior:**
+  - Saga concurrency scales linearly because no cross-service locks are ever held.
+  - The orchestrator shards by `saga_id`.
+  - Hot entities (one SKU) become hot *rows*. The semantic lock serializes genuinely conflicting sagas by business rules rather than by lock manager.
 
 ## Engineering Trade-Offs
 
@@ -239,11 +331,18 @@ And the standing trade versus the previous lesson: **2PC buys isolation with loc
 
 ## Real-World Engineering Context
 
-- **Verified: temporal-style workflow engines.** Temporal (created by the Uber alumni who built Cadence) executes workflow code durably—workers run saga-style orchestration logic whose state survives crashes and retries, with activity idempotency and compensation as first-class constructs; AWS Step Functions provides the managed state-machine equivalent (withSaga-style retry and catch semantics in its state machine definitions).
-- **Verified: saga frameworks.** Eventuate's saga frameworks (from Chris Richardson, whose *Microservices Patterns* is the modern saga reference) ship both orchestration and choreography templates with compensating command support; Alibaba's Seata provides a dedicated *saga mode* (state-machine-based) alongside its AT/XA modes—direct evidence that teams want all three transaction models available per flow.
+- **Verified: temporal-style workflow engines.**
+  - Temporal (created by the Uber alumni who built Cadence) executes workflow code durably. Workers run saga-style orchestration logic whose state survives crashes and retries, with activity idempotency and compensation as first-class constructs.
+  - AWS Step Functions provides the managed state-machine equivalent (withSaga-style retry and catch semantics in its state machine definitions).
+- **Verified: saga frameworks.**
+  - Eventuate's saga frameworks ship both orchestration and choreography templates with compensating command support. They come from Chris Richardson, whose *Microservices Patterns* is the modern saga reference.
+  - Alibaba's Seata provides a dedicated *saga mode* (state-machine-based) alongside its AT/XA modes. This is direct evidence that teams want all three transaction models available per flow.
 - **Verified: the model's origins.** The saga concept was introduced in Garcia-Molina and Salem's 1987 paper on long-lived transactions (for side-effect-heavy CAD/database workflows), which formalized the "sequence of subtransactions with compensations" definition used here.
-- **Verified: airline and hotel systems.** Long before microservices, travel reservations ran exactly this pattern: a seat hold (compensable: release after timeout), then ticketing (the pivot—after which cancellation is a customer-visible business transaction, not an undo), then downstream retriable steps (meal preferences, loyalty accrual).
-- **Hypothetical for contrast:** the four-service checkout in this lesson is a teaching architecture; a real deployment would additionally use the dead-letter queue and backpressure patterns from the [Asynchronous and Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/message-queues) module so that a downstream outage degrades to backlog rather than saga storms.
+- **Verified: airline and hotel systems.** Long before microservices, travel reservations ran exactly this pattern:
+  1. A seat hold (compensable: release after timeout).
+  2. Ticketing (the pivot, after which cancellation is a customer-visible business transaction, not an undo).
+  3. Downstream retriable steps (meal preferences, loyalty accrual).
+- **Hypothetical for contrast:** the four-service checkout in this lesson is a teaching architecture. A real deployment would additionally use the dead-letter queue and backpressure patterns from the [Asynchronous and Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/message-queues) module. A downstream outage then degrades to backlog rather than saga storms.
 
 ## Code / Pseudocode Example
 
@@ -290,9 +389,14 @@ async function advance(sagaId: string, db: Database, services: Services): Promis
 
 ### How This Code Works and Its Limitations
 
-- **Inputs and outputs:** `advance` takes a saga id and executes at most one transition per call—each call locks only the saga's own state row, commits the state change and nothing else, and returns the new state. The orchestrator loop (not shown) calls `advance` on events, timers, and retries, driven by persisted state rather than in-memory queues.
-- **Design rationale:** one-transition-per-invocation keeps every write local and makes crash recovery trivial (re-read the row, re-issue the step, dedup absorbs the duplicate). The `onFail` mapping is where the reverse-order compensation rule lives: `CHARGING` fails into `RELEASING` (which then invokes the release compensation and continues into `CANCELLED`), and retriable failures stay in place with bounded attempts.
-- **Limitations:** compensation states need their own transition table (release and refund steps, their retry policies, and the `COMPENSATION_FAILED` operator state); `services.invoke` must dedup and must return a tri-state (ok / retriable-fail / hard-fail) with the payment partial-charge ambiguity resolved by the Payments service's own idempotency keys; and `CONFIRMED` (the pivot) is deliberately absent from `TRANSITIONS` because its commit is a pure local write performed by the Orders service, not a remote command.
+- **Inputs and outputs:** `advance` takes a saga id and executes at most one transition per call. Each call locks only the saga's own state row, commits the state change and nothing else, and returns the new state. The orchestrator loop (not shown) calls `advance` on events, timers, and retries, driven by persisted state rather than in-memory queues.
+- **Design rationale:**
+  - One-transition-per-invocation keeps every write local and makes crash recovery trivial (re-read the row, re-issue the step, dedup absorbs the duplicate).
+  - The `onFail` mapping is where the reverse-order compensation rule lives. `CHARGING` fails into `RELEASING`, which then invokes the release compensation and continues into `CANCELLED`. Retriable failures stay in place with bounded attempts.
+- **Limitations:**
+  - Compensation states need their own transition table: release and refund steps, their retry policies, and the `COMPENSATION_FAILED` operator state.
+  - `services.invoke` must dedup and must return a tri-state (ok / retriable-fail / hard-fail). The payment partial-charge ambiguity is resolved by the Payments service's own idempotency keys.
+  - `CONFIRMED` (the pivot) is deliberately absent from `TRANSITIONS`, because its commit is a pure local write performed by the Orders service, not a remote command.
 
 ## Common Mistakes and Misconceptions
 
@@ -304,16 +408,20 @@ Compensations are not exceptions to catch and log; they are first-class saga ste
 Sagas give atomicity-with-visible-intermediates, not isolation. Two concurrent sagas on the same entity will interleave; without a semantic lock, version check, or commutative update, they will produce lost updates that no amount of local ACID can prevent. The moment your saga touches any entity another saga can touch, you owe that entity an explicit interleaving defense.
 </Warning>
 
-- **Compensating in forward order:** if `T1, T2, T3` committed and `T3` (or later work) fails, running `C1` before `C2` can violate invariants the steps assumed (releasing stock before refunding, while the refund could still fail, leaves a charged customer with free stock for a moment—and an alerting mess if the refund then fails). Compensate in strict reverse.
+- **Compensating in forward order:** suppose `T1, T2, T3` committed and `T3` (or later work) fails. Running `C1` before `C2` can violate invariants the steps assumed. For example, stock is released before refunding, while the refund could still fail. That leaves a charged customer with free stock for a moment, and an alerting mess if the refund then fails. Compensate in strict reverse.
 - **Placing the pivot too early:** once the pivot commits, failure means "must complete" semantics—everything after it is backlog, never cancellation. A pivot at step 2 of a 6-step flow converts every later outage into business pressure to finish; push it as late as the business permits.
-- **Making the orchestrator a hidden single point of failure:** an orchestrator whose state lives in one database's memory (or whose state store is not itself replicated) reintroduces exactly the coordinator fragility the saga was meant to escape. Persist state, replicate it, and design recovery as "re-read and re-issue idempotently."
-- **Ignoring compensation-of-compensation:** when a release (C2) races with a new reservation, the new saga sees the semantic lock or version conflict and behaves per business rules—the design must define these interactions up front, because they *will* happen under load.
+- **Making the orchestrator a hidden single point of failure:** the danger is an orchestrator whose state lives in one database's memory, or whose state store is not itself replicated. It reintroduces exactly the coordinator fragility the saga was meant to escape. Persist state, replicate it, and design recovery as "re-read and re-issue idempotently."
+- **Ignoring compensation-of-compensation:** when a release (C2) races with a new reservation, the new saga sees the semantic lock or version conflict and behaves per business rules. The design must define these interactions up front, because they *will* happen under load.
 
 ## Failure Scenarios
 
 1. **Participant crash mid-step (effect committed, reply lost):** the orchestrator's timeout re-issues the command; the service's dedup on `(sagaId, step)` recognizes the completed effect and returns the recorded result. **Detect:** step-attempt counts; **recover:** automatic.
-2. **Compensation cannot complete (refund gateway down):** the saga enters `REFUNDING` and stays—visible, alerting, retrying with backoff. **Recover:** when the gateway returns, retries confirm; if the outage exceeds policy, the saga transitions to `COMPENSATION_FAILED` and a human completes or escalates the refund. The customer may be contacted proactively—the saga design deliberately converts silent corruption into operable state.
-3. **Interleaving double-sell on the last unit:** without defenses, two orders reserve one physical unit; fulfillment fails for one, weeks later. **Detect:** compare reservation sums against physical stock counts. **Prevent:** semantic lock plus version-checked conditional writes (worked example above); a clean "out of stock" rejection at saga start is infinitely cheaper than an apology at fulfillment.
+2. **Compensation cannot complete (refund gateway down):** the saga enters `REFUNDING` and stays there: visible, alerting, retrying with backoff.
+   - **Recover:** when the gateway returns, retries confirm. If the outage exceeds policy, the saga transitions to `COMPENSATION_FAILED` and a human completes or escalates the refund.
+   - The customer may be contacted proactively. The saga design deliberately converts silent corruption into operable state.
+3. **Interleaving double-sell on the last unit:** without defenses, two orders reserve one physical unit; fulfillment fails for one, weeks later.
+   - **Detect:** compare reservation sums against physical stock counts.
+   - **Prevent:** semantic lock plus version-checked conditional writes (worked example above). A clean "out of stock" rejection at saga start is infinitely cheaper than an apology at fulfillment.
 4. **Poison message / permanently failing step:** a step that always fails (bad payload, upstream bug) would otherwise loop forever or ping-pong compensations. **Recover:** bounded attempts, then dead-letter the saga into an operator queue (the dead-letter pattern from the [Asynchronous and Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/dead-letter-queues) module); never auto-cancel a pivoted saga—alert instead.
 
 ## Knowledge Checks
@@ -332,8 +440,13 @@ Sagas give atomicity-with-visible-intermediates, not isolation. Two concurrent s
   correctIndex={1}
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Correct answer: B.</strong> The saga's contract is semantic atomicity: a failure before (or at) the pivot triggers reverse-order compensation of every committed step. Refund before release because reverse order preserves the invariants each step assumed (the stock was reserved <em>for</em> the charge; undo the charge's precondition first, then the reservation, then finalize the order as CANCELLED—a normal business state, not a byte-level rollback).</p>
-    <p>Option A describes 2PC-style physical rollback, which does not exist across independently committed local transactions. Option C abandons the guarantee entirely—sagas absolutely can undo work; that is the point of compensations. Option D runs compensations in forward order, risking a state where stock is released while the refund still fails (a customer charged for nothing, and a messier recovery).</p>
+    <p><strong>Correct answer: B.</strong> The saga's contract is semantic atomicity: a failure before (or at) the pivot triggers reverse-order compensation of every committed step.</p>
+    <p>Refund comes before release because reverse order preserves the invariants each step assumed. The stock was reserved <em>for</em> the charge. So undo the charge's precondition first, then the reservation, then finalize the order as CANCELLED. That is a normal business state, not a byte-level rollback.</p>
+    <ul>
+      <li><strong>Option A</strong> describes 2PC-style physical rollback, which does not exist across independently committed local transactions.</li>
+      <li><strong>Option C</strong> abandons the guarantee entirely. Sagas absolutely can undo work; that is the point of compensations.</li>
+      <li><strong>Option D</strong> runs compensations in forward order. This risks a state where stock is released while the refund still fails (a customer charged for nothing, and a messier recovery).</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -344,8 +457,15 @@ Sagas give atomicity-with-visible-intermediates, not isolation. Two concurrent s
   prompt="Explain the lost-update risk when two sagas interleave on the same entity, why per-step local ACID does not prevent it, and how a semantic lock differs from a database row lock."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>Each saga step is a separate local transaction that commits before the next step runs—so there is <em>no</em> moment when a row lock spans both steps. Saga A's step 2 reads SKU X (available = 1), commits nothing yet; Saga B's step 2 also reads available = 1; then both write their reservation. Each write is perfectly ACID in isolation—the database serialized them—one simply overwrote the other's premise. The final state says two reservations exist for one unit: a lost update caused by the <em>gap between transactions</em>, not by anything inside them.</p>
-    <p>A row lock dies when its transaction commits—useless across saga steps. A <strong>semantic lock</strong> instead encodes the claim as durable business state ('this SKU is PENDING for order-881') that persists across steps and services; any other saga encountering that state must respect it via its own logic (wait, reject, or skip). Combined with version-checked conditional writes (write only if the entity's version is unchanged since your read), the second saga's write affects zero rows and the conflict becomes a clean rejection rather than silent corruption.</p>
+    <p>Each saga step is a separate local transaction that commits before the next step runs. So there is <em>no</em> moment when a row lock spans both steps:</p>
+    <ol>
+      <li>Saga A's step 2 reads SKU X (available = 1), commits nothing yet.</li>
+      <li>Saga B's step 2 also reads available = 1.</li>
+      <li>Both then write their reservation.</li>
+    </ol>
+    <p>Each write is perfectly ACID in isolation, and the database serialized them. One simply overwrote the other's premise. The final state says two reservations exist for one unit. This lost update is caused by the <em>gap between transactions</em>, not by anything inside them.</p>
+    <p>A row lock dies when its transaction commits, so it is useless across saga steps. A <strong>semantic lock</strong> instead encodes the claim as durable business state ('this SKU is PENDING for order-881') that persists across steps and services. Any other saga encountering that state must respect it via its own logic (wait, reject, or skip).</p>
+    <p>Combine this with version-checked conditional writes (write only if the entity's version is unchanged since your read). The second saga's write then affects zero rows, and the conflict becomes a clean rejection rather than silent corruption.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -356,8 +476,20 @@ Sagas give atomicity-with-visible-intermediates, not isolation. Two concurrent s
   prompt="Your product has two flows: a 5-step checkout saga (reserve, charge, confirm, fulfill, notify) and a new fraud-review service that a regulator requires to be inserted before the charge, able to pause a checkout for up to 24 hours. Choreography or orchestration—and where does the fraud pause fit in the step classification?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Orchestration.</strong> The flow now has branching (fraud pass/fail), a long pause with human escalation potential, and an operational requirement ('show me every checkout held for fraud review') that choreography answers only with a cross-service log crawl. The orchestrator adds a FRAUD_REVIEWING state after reservation and before the pivot, with a timer and an operator-visible held queue.</p>
-    <p><strong>Step classification:</strong> fraud review is a <em>gate before the pivot</em>, so the pause must happen while everything is still compensable—crucially, the charge (T3) and confirm (T4) must not run until review passes. The 24-hour pause forces inventory decisions: either the reservation is a semantic lock with a 24-hour hold policy (with a version-guarded release on timeout), or reservation is deferred until after fraud review—trading user experience (stock may sell out) for inventory health. That trade-off is exactly the kind the pivot placement rule helps you see: keep the pivot late, keep everything before it compensable, and long pauses become business states rather than lock-held deadlocks—which no saga or database could survive as a physical transaction.</p>
+    <p><strong>Orchestration.</strong> The flow now has:</p>
+    <ul>
+      <li>Branching (fraud pass/fail).</li>
+      <li>A long pause with human escalation potential.</li>
+      <li>An operational requirement ('show me every checkout held for fraud review') that choreography answers only with a cross-service log crawl.</li>
+    </ul>
+    <p>The orchestrator adds a FRAUD_REVIEWING state after reservation and before the pivot, with a timer and an operator-visible held queue.</p>
+    <p><strong>Step classification:</strong> fraud review is a <em>gate before the pivot</em>, so the pause must happen while everything is still compensable. Crucially, the charge (T3) and confirm (T4) must not run until review passes.</p>
+    <p>The 24-hour pause forces inventory decisions. Either:</p>
+    <ul>
+      <li>The reservation is a semantic lock with a 24-hour hold policy (with a version-guarded release on timeout).</li>
+      <li>Reservation is deferred until after fraud review, trading user experience (stock may sell out) for inventory health.</li>
+    </ul>
+    <p>That trade-off is exactly the kind the pivot placement rule helps you see. Keep the pivot late and keep everything before it compensable. Long pauses then become business states rather than lock-held deadlocks, which no saga or database could survive as a physical transaction.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

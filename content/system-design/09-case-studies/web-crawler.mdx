@@ -15,7 +15,12 @@ origin: "newly-authored"
 
 Search engines, price-comparison platforms, copyright monitors, and AI corpus pipelines rely on web crawlers to continuously discover, download, normalize, and archive billions of publicly accessible web pages. Unlike normal request/response services triggered by human clicks, a web crawler actively initiates outbound connections to millions of unpredictable third-party servers across the open internet.
 
-The core engineering goal is to design a **distributed, fault-tolerant web crawler** capable of fetching and processing **1 billion pages per month** while strictly obeying **host politeness (`robots.txt` and rate limits)**, eliminating duplicate URLs and near-duplicate content, resisting infinite crawler traps, and surviving worker crashes without losing frontier progress.
+The core engineering goal is a **distributed, fault-tolerant web crawler** that fetches and processes **1 billion pages per month** while:
+
+- Strictly obeying **host politeness (`robots.txt` and rate limits)**.
+- Eliminating duplicate URLs and near-duplicate content.
+- Resisting infinite crawler traps.
+- Surviving worker crashes without losing frontier progress.
 
 ## 2. Clarifying Assumptions
 
@@ -74,8 +79,8 @@ URL Seen Index & Partitioned Bloom Filter (Universe = 10B URLs):
 </Calculation>
 
 Notice two critical lessons from this math:
-1. **Concurrence is cheap, politeness is the real constraint:** 600 concurrent asynchronous sockets easily run on a handful of non-blocking workers, *but* coordinating 2,400+ distinct hosts so no single host receives back-to-back requests requires careful queue partitioning.
-2. **Bloom filters alone cut exact-store lookups by 99.9%:** Checking `10B` URLs directly on SSD/RocksDB for every extracted link (often 30–50 outlinks per page = `12k–60k URL checks/sec`) would hammer disk IOPS; a `1.125 GB/shard` Bloom filter answers 99.9% of unseen checks cleanly in RAM nanoseconds!
+1. **Concurrence is cheap, politeness is the real constraint:** 600 concurrent asynchronous sockets easily run on a handful of non-blocking workers. Coordinating 2,400+ distinct hosts so no single host receives back-to-back requests is the hard part — it requires careful queue partitioning.
+2. **Bloom filters alone cut exact-store lookups by 99.9%:** checking `10B` URLs directly on SSD/RocksDB for every extracted link (often 30–50 outlinks per page = `12k–60k URL checks/sec`) would hammer disk IOPS. A `1.125 GB/shard` Bloom filter answers 99.9% of unseen checks cleanly in RAM nanoseconds!
 
 ## 6. Core Entities
 
@@ -87,7 +92,11 @@ Notice two critical lessons from this math:
 
 ## 7. Database Schema Design
 
-Web crawlers split storage across **high-throughput local/distributed KV stores** (RocksDB / Cassandra) for URL state, **in-memory caches** (Redis / local RAM) for `robots.txt` and DNS, and **object storage** (S3) for compressed WARC blobs.
+Web crawlers split storage three ways:
+
+- **High-throughput local/distributed KV stores** (RocksDB / Cassandra) for URL state.
+- **In-memory caches** (Redis / local RAM) for `robots.txt` and DNS.
+- **Object storage** (S3) for compressed WARC blobs.
 
 ```sql
 -- Cassandra / ScyllaDB: Crawled Page Metadata & Exact URL Index
@@ -119,7 +128,10 @@ CREATE TABLE host_policies (
 );
 ```
 
-Notice the partition key `(host_shard, url_hash)` in `url_metadata`: hashing by `host_shard` co-locates all URL metadata for a domain's shard pool while distributing giant domains evenly across shards, and querying `url_hash` hits single-partition `O(1)` SSTable Bloom filters.
+Notice the partition key `(host_shard, url_hash)` in `url_metadata`:
+
+- **Hashing by `host_shard`:** co-locates all URL metadata for a domain's shard pool, while distributing giant domains evenly across shards.
+- **Querying `url_hash`:** hits single-partition `O(1)` SSTable Bloom filters.
 
 ## 8. API Design
 
@@ -181,7 +193,12 @@ Host: crawler-admin.internal
 
 ## 9. Initial Naive Architecture
 
-A Day-1 crawler keeps a single shared FIFO Redis queue of URLs, runs a fleet of workers pulling URLs in order, checks a central relational database `seen_urls` table, resolves DNS synchronously, and writes HTML files to disk.
+A Day-1 crawler keeps a single shared FIFO Redis queue of URLs and runs a fleet of workers that, in order:
+
+- Pull URLs from the queue.
+- Check a central relational database `seen_urls` table.
+- Resolve DNS synchronously.
+- Write HTML files to disk.
 
 <ArchitectureDiagram
   title="Initial Naive Web Crawler Architecture"
@@ -248,16 +265,85 @@ flowchart LR
 ```
 </ArchitectureDiagram>
 
+```pixel
+title: Crawling fast without being rude
+f = queue 0,1 New links {4/6}
+a = queue 1.6,0 Site A line {2/4}
+b = queue 1.6,1 Site B line {1/4}
+c = queue 1.6,2 Site C line {1/4}
+t = clock 3,2.3 Wait timer
+w = server 3.4,0.9 Fetcher
+f -- a
+f -- b
+f -- c
+a -- w
+b -- w
+c -- w
+# Links pile up | Many of the links point to the same site. Fetching them all at once could knock it over.
+@f warn "mostly site A" 6
+# One line per site | Links are sorted so that each site has its own queue.
+f > a
++ f > b
++ f > c
+@f none "" 2
+@a accent "" 4
+@b accent "" 2
+@c accent "" 2
+# Visit a site, then let it rest | After fetching from A, its line must wait a few seconds.
+a > w: page from A !ok
+@a warn "resting" 3
+@t accent "A: 5 s"
+# Use the time elsewhere | While A rests, the fetcher visits B and C. Polite to each site, yet always busy.
+b > w: page from B !ok
+c > w: page from C !ok
+@w ok "never idle"
+```
+
 ### Stage 2: Dedicated Caching DNS + `robots.txt` Gatekeeper
 
-Run a dedicated **local/cluster caching DNS resolver** (e.g., Unbound/CoreDNS fleet with asynchronous pre-resolution before a URL enters the ready heap) plus an L1/Redis **`robots.txt` Policy Cache** (TTL 24h) checked before placing any host's URL into a Back Queue.
+Run two caching layers:
+
+- A dedicated **local/cluster caching DNS resolver** (e.g., Unbound/CoreDNS fleet, with asynchronous pre-resolution before a URL enters the ready heap).
+- An L1/Redis **`robots.txt` Policy Cache** (TTL 24h), checked before placing any host's URL into a Back Queue.
 
 ### Stage 3: Two-Tier URL Dedup + SimHash Content Dedup + Trap Filters
 
 Before enqueueing any extracted link:
-1. **URL Normalizer & Trap Filter:** Lowercase scheme/host, strip URL fragments (`#section`), sort query params, drop tracking params (`utm_*`, `fbclid`), cap URL length (`<= 2048`), reject repeating path segments (`/a/b/a/b/a/b`), and cap max query params (`<= 8`) and max URLs queued per host per crawl cycle.
+1. **URL Normalizer & Trap Filter:**
+   - Lowercase scheme/host.
+   - Strip URL fragments (`#section`).
+   - Sort query params.
+   - Drop tracking params (`utm_*`, `fbclid`).
+   - Cap URL length (`<= 2048`).
+   - Reject repeating path segments (`/a/b/a/b/a/b`).
+   - Cap max query params (`<= 8`) and max URLs queued per host per crawl cycle.
 2. **Two-Tier URL Seen Check:** Probe the shard's **in-memory Partitioned Bloom Filter** (`1.125 GB` RAM). If `false`, the URL is guaranteed unseen—insert into Bloom filter and enqueue immediately. If `true`, verify asynchronously against the shard's **RocksDB/Cassandra exact index** to rule out the `0.1%` false-positive rate (or check recrawl eligibility).
-3. **Content SimHash & SHA-256 Check:** After downloading HTML, compute both `SHA-256` (exact byte-identical check) and **64-bit SimHash** (Hamming distance `<= 3` bits detects near-duplicates like identical articles with differing ad banners), skipping redundant storage and outlink re-extraction.
+3. **Content SimHash & SHA-256 Check:** after downloading HTML, compute both `SHA-256` (exact byte-identical check) and **64-bit SimHash** (Hamming distance `<= 3` bits detects near-duplicates, like identical articles with differing ad banners). Duplicates then skip redundant storage and outlink re-extraction.
+
+```pixel
+title: Have we seen this link before?
+u = doc 0,1 Link
+b = cache 1.5,1 Bloom filter
+q = queue 3,0 To fetch {2/5}
+d = db 3,2 Exact list
+u -- b
+b -- q
+b .. d
+# Billions of links | An exact list of every link is too large to keep in memory.
+u > b: seen it?
+@d warn "big, on disk"
+# A small, forgetful helper | A Bloom filter uses very little memory. When it says "no", you can trust it.
+b > q: never seen !ok
+@b ok "sure: new"
+@q ok "" 3
+# Its "yes" means maybe | Sometimes it confuses two links. So "yes" is only a hint.
+u > b: seen it?
+@b warn "maybe seen"
+# Check only the maybes | Those go to the exact list on disk. Most links never need that slow step.
+b > d: really?
+d > b: yes, skip !ok
+@d ok "used rarely"
+```
 
 ### Code Example: Partitioned Bloom Filter & Mercator Politeness Scheduler
 
@@ -427,7 +513,9 @@ export class PoliteFrontierScheduler {
 ## 13. Caching Strategy
 
 - **DNS Response Cache (Cluster CoreDNS / Local Unbound):** Caches A/AAAA records respecting authoritative TTLs (clamped to `[60s, 3600s]`), eliminating 95%+ of UDP DNS network latency.
-- **`robots.txt` Policy Cache (Redis + Local L1 LRU):** Stores parsed rules per `(scheme, host, port)` with a `24-hour` TTL (and short `1-hour` negative cache on `404` vs strict `6-hour` pause on `5xx` server errors so a misconfigured `503` on `/robots.txt` never causes unauthorized crawling!).
+- **`robots.txt` Policy Cache (Redis + Local L1 LRU):** stores parsed rules per `(scheme, host, port)` with a `24-hour` TTL. Two special cases:
+  - Short `1-hour` negative cache on `404`.
+  - Strict `6-hour` pause on `5xx` server errors — so a misconfigured `503` on `/robots.txt` never causes unauthorized crawling!
 - **Partitioned Bloom Filter (RAM Hot Layer):** Acts as an ultra-compact negative cache (`1.125 GB/shard`) preventing unnecessary SSD/Cassandra lookups for 99.9% of brand-new discovered URLs.
 
 ## 14. Asynchronous Processing & Queues
@@ -437,12 +525,14 @@ Rather than running monolithic threads that fetch, parse, deduplicate, and uploa
 1. **Frontier Topics / Disk-Backed Queues:** Partitioned by `hash(host) % num_shards`. Workers inside Shard `i` own both the frontier state and the HTTP fetching for those domains.
 2. **Fetched Page Bus (`crawl.raw_pages` Kafka Topic or Shared Staging Ring):** Decouples network I/O from CPU-heavy HTML DOM parsing, SimHash fingerprinting, and WARC compression.
 3. **Outlink Extraction Pipeline:** Link Extractors emit normalized outlinks back onto the consistent-hashed frontier ingress stream so discovered links for `otherdomain.com` route cleanly to `otherdomain.com`'s owning shard!
-4. **WARC Batch Writer Workers:** Accumulate `~1 GB` compressed segments in local NVMe staging before committing immutable `.warc.zst` files to S3—preventing billions of tiny `125 KB` S3 `PUT` API calls (`$5` per million PUTs would otherwise waste `$5,000/month` unnecessarily!).
+4. **WARC Batch Writer Workers:** accumulate `~1 GB` compressed segments in local NVMe staging before committing immutable `.warc.zst` files to S3.
+   - **Why:** prevents billions of tiny `125 KB` S3 `PUT` API calls (`$5` per million PUTs would otherwise waste `$5,000/month` unnecessarily!).
 
 ## 15. Partitioning, Replication, and Storage Decisions
 
 - **Consistent Hashing by Hostname vs Full URL:** Partitioning strictly by `hostname` (not full URL) is mandatory for politeness—otherwise `example.com/1` and `example.com/2` land on different workers and violate the single-connection-per-host invariant.
-- **Hot Domain Mitigation (Wikipedia / GitHub / Reddit):** One massive domain with 50M pages still lives on one shard's politeness queue, which is *desired* because politeness caps that domain to ~0.5–2 req/s anyway! What matters is ensuring a huge domain's queued URLs spill cleanly to RocksDB disk on that shard rather than crashing the shard's RAM and starving the other 10,000 hosts assigned to the same shard.
+- **Hot Domain Mitigation (Wikipedia / GitHub / Reddit):** one massive domain with 50M pages still lives on one shard's politeness queue — which is *desired*, because politeness caps that domain to ~0.5–2 req/s anyway!
+  - **What matters:** a huge domain's queued URLs must spill cleanly to RocksDB disk on that shard, rather than crashing the shard's RAM and starving the other 10,000 hosts assigned to the same shard.
 - **Storage Engine Choices:**
   - **RocksDB (on NVMe) + Replicated Raft/Backup Checkpoints:** Local embedded KV store per crawler shard for billion-item queue spill and local URL index.
   - **Cassandra / ScyllaDB (`RF=3`):** Global metadata registry (`url_metadata`, `host_policies`) supporting `1,500+ writes/s` and fast range scans for recrawl scheduling.
@@ -451,19 +541,24 @@ Rather than running monolithic threads that fetch, parse, deduplicate, and uploa
 ## 16. Consistency Model
 
 - **Single-Writer Domain Ownership (Strong Local Ordering):** Within a crawler shard, a single politeness scheduler owns each hostname's `nextAllowedFetchMs` state—eliminating distributed locks per URL fetch.
-- **Eventual Consistency for Global URL Seen State:** If Shard A extracts a link to `hostB.com/page` and routes it via Kafka to Shard B, a few hundred milliseconds of propagation delay is completely benign; Shard B checks its local Bloom filter and RocksDB before scheduling.
-- **At-Least-Once Fetch Semantics:** If a worker crashes after fetching a URL but before committing the checkpoint, the lease expires and another worker re-fetches that URL safely because metadata updates and WARC indexing are idempotent on `(urlHash, crawlEpoch)`.
+- **Eventual Consistency for Global URL Seen State:** if Shard A extracts a link to `hostB.com/page` and routes it via Kafka to Shard B, a few hundred milliseconds of propagation delay is completely benign. Shard B checks its local Bloom filter and RocksDB before scheduling.
+- **At-Least-Once Fetch Semantics:** if a worker crashes after fetching a URL but before committing the checkpoint, the lease expires and another worker re-fetches that URL safely. Metadata updates and WARC indexing are idempotent on `(urlHash, crawlEpoch)`.
 
 ## 17. Failure Handling and Recovery
 
 - **Worker Process / Pod Crash:** Each shard maintains a write-ahead log (WAL) + RocksDB frontier snapshot synced every 30 seconds to durable disk/EBS or replicated partner node. On restart, in-flight URLs whose lease expired without `completeFetch()` are re-queued into Back Queues automatically.
-- **Target Website Outage / Slowloris Tarpit:** Enforce strict connect timeout (`3 s`), TLS handshake timeout (`3 s`), total response timeout (`15 s`), and max payload size (`5 MB`). Consecutive `5xx` or timeout failures trigger per-host **exponential backoff + circuit breaker** (`2s -> 10s -> 1m -> 1h -> 24h`) so broken hosts cannot tie up fetcher sockets!
-- **Split-Brain During Shard Rebalance:** When adding shards (16 -> 32), use explicit epoch-fenced consistent-hash ownership leases (`etcd`/ZooKeeper) so the old shard stops leasing a migrated host *before* the new shard starts fetching it.
+- **Target Website Outage / Slowloris Tarpit:** enforce strict timeouts and limits:
+  - Connect timeout (`3 s`), TLS handshake timeout (`3 s`), total response timeout (`15 s`), max payload size (`5 MB`).
+  - Consecutive `5xx` or timeout failures trigger per-host **exponential backoff + circuit breaker** (`2s -> 10s -> 1m -> 1h -> 24h`) — so broken hosts cannot tie up fetcher sockets!
+- **Split-Brain During Shard Rebalance:** when adding shards (16 -> 32), use explicit epoch-fenced consistent-hash ownership leases (`etcd`/ZooKeeper). The old shard then stops leasing a migrated host *before* the new shard starts fetching it.
 
 ## 18. Security Considerations
 
 - **SSRF (Server-Side Request Forgery) Defense:** Malicious web pages frequently embed `<a href="http://169.254.169.254/latest/meta-data/">` or HTTP `302` redirects to `127.0.0.1` or internal VPC IPs (`10.0.0.0/8`). **Critical mitigation:** Validate the *resolved IP address* right at socket connect time (not just hostname string!) against a strict RFC1918/link-local/loopback denylist before sending any HTTP bytes, preventing DNS-rebinding attacks!
-- **HTML Parser & Compression Bombs:** Run HTML parsing inside memory-capped sandboxes/workers, cap HTTP gzip decompression expansion ratio (e.g., reject `> 50 MB` decompressed stream from a `100 KB` zip bomb), and never execute untrusted JavaScript on primary workers.
+- **HTML Parser & Compression Bombs:** three rules:
+  - Run HTML parsing inside memory-capped sandboxes/workers.
+  - Cap HTTP gzip decompression expansion ratio (e.g., reject `> 50 MB` decompressed stream from a `100 KB` zip bomb).
+  - Never execute untrusted JavaScript on primary workers.
 - **Transparent Crawler Identity:** Identify the crawler via a truthful `User-Agent` header linking to a public crawl-policy URL and abuse-report contact so site operators can opt out cleanly.
 
 ## 19. Observability
@@ -473,8 +568,12 @@ Rather than running monolithic threads that fetch, parse, deduplicate, and uploa
   - `crawler_politeness_violations_total` (must strictly equal `0`—tracks if two requests to the same host occurred inside `crawlDelayMs`).
   - `crawler_frontier_depth_by_priority` & `crawler_oldest_high_priority_age_sec`.
   - `crawler_bloom_false_positive_rate` & `crawler_content_dedup_skip_ratio`.
-- **Structured Crawl Logs & Tracing:** Emit per-host aggregated metrics (`requests`, `bytes`, `robots_blocked`, `simhash_dups`) into Prometheus/ClickHouse; sample 1% of fetch lifecycles (DNS -> TCP -> TLS -> HTTP -> Parser -> WARC) via OpenTelemetry.
-- **Automated Alerts:** Alert if `2xx` yield drops below `60%`, `429/403` rate exceeds `5%`, frontier ingestion stalls (`0` pages parsed for 2 min), or WARC upload backlog exceeds local NVMe capacity (`> 75%`).
+- **Structured Crawl Logs & Tracing:** emit per-host aggregated metrics (`requests`, `bytes`, `robots_blocked`, `simhash_dups`) into Prometheus/ClickHouse. Sample 1% of fetch lifecycles (DNS -> TCP -> TLS -> HTTP -> Parser -> WARC) via OpenTelemetry.
+- **Automated Alerts:** raise an alert if:
+  - `2xx` yield drops below `60%`.
+  - `429/403` rate exceeds `5%`.
+  - Frontier ingestion stalls (`0` pages parsed for 2 min).
+  - WARC upload backlog exceeds local NVMe capacity (`> 75%`).
 
 ## 20. Trade-Offs and Alternatives
 
@@ -514,13 +613,14 @@ flowchart LR
   WarcWriter --> S3["Object Storage (WARC.zst Archive)"]
   Parser --> MetaDB
 ```
+
 </ArchitectureDiagram>
 
 ### Architecture Walkthrough
 
 - **Component responsibilities:** **Host Shard Router** deterministically pins each hostname to one shard. **URL Normalizer + Bloom Filter** rejects malformed traps and checks URL novelty in RAM before verifying rare Bloom hits against Cassandra. **Robots Cache Gate** and **Mercator Frontier** coordinate priority vs per-host politeness. **Async Fetchers** enforce SSRF IP blocking right after cached DNS resolution and stream HTML into Kafka. **Parsers** extract links (feeding back to the router) and compute SimHash before **WARC Batch Writers** flush compressed `1 GB` chunks to S3.
 - **Scaling behavior:** Increasing throughput from 1B to 10B pages/month scales linearly by expanding the number of host shards (e.g., 16 -> 128 shards) and adding Kafka parser partitions.
-- **Failure behavior:** If parsers stall, Kafka buffers raw pages smoothly; if a fetcher shard dies, leases expire and durable RocksDB frontier checkpoints resume from the last 30s snapshot without losing discovered queues.
+- **Failure behavior:** if parsers stall, Kafka buffers raw pages smoothly. If a fetcher shard dies, leases expire and durable RocksDB frontier checkpoints resume from the last 30s snapshot — without losing discovered queues.
 
 ## 22. Requirement Verification
 
@@ -532,11 +632,16 @@ flowchart LR
 ## 23. Interview Follow-Up Questions
 
 1. **How do you crawl modern Single-Page Applications (SPAs) built in React/Next/Vue without blowing up your compute budget?**
-   Maintain a **two-tier fetch pipeline**: 95%+ of pages go through cheap static HTTP fetchers (`~0.5 ms` CPU/page). Only pages matching heuristics (empty `<div id="root"></div>`, `<noscript>` warnings, or explicit priority domains) get routed to a capped **Headless Chromium Worker Pool** (`100×` higher CPU/RAM cost) with aggressive ad/font/image resource blocking!
+   Maintain a **two-tier fetch pipeline**:
+   - **Cheap tier:** 95%+ of pages go through static HTTP fetchers (`~0.5 ms` CPU/page).
+   - **Expensive tier:** only pages matching heuristics (empty `<div id="root"></div>`, `<noscript>` warnings, or explicit priority domains) get routed to a capped **Headless Chromium Worker Pool** (`100×` higher CPU/RAM cost), with aggressive ad/font/image resource blocking!
 2. **How do you decide *when* to re-crawl an already-seen page?**
-   Replace fixed intervals with an **Adaptive Recrawl Scheduler** tracking change history per URL (`SimHash` changed vs unchanged across prior visits). Frequently mutating news homepages drop down to `30-minute` intervals, whereas unchanged `2019` PDFs/docs back off exponentially up to `90 days`, always sending `If-None-Match` (`ETag`) / `If-Modified-Since` so `304 Not Modified` responses skip downloading and parsing bodies.
+   Replace fixed intervals with an **Adaptive Recrawl Scheduler** tracking change history per URL (`SimHash` changed vs unchanged across prior visits):
+   - **Frequently mutating news homepages:** drop down to `30-minute` intervals.
+   - **Unchanged `2019` PDFs/docs:** back off exponentially up to `90 days`.
+   - Always send `If-None-Match` (`ETag`) / `If-Modified-Since`, so `304 Not Modified` responses skip downloading and parsing bodies.
 3. **What happens if a Bloom filter fills up past 10B URLs and its false-positive rate degrades?**
-   Monitor Bloom filter saturation (`bitsSet / totalBits`). Before saturation crosses `50%`, switch to **Scalable Bloom Filters** (chaining a second larger filter slice) or rotate periodic time-windowed Bloom filters backed by Cassandra/RocksDB exact lookups so newly discovered URLs are never silently dropped.
+   Monitor Bloom filter saturation (`bitsSet / totalBits`). Before saturation crosses `50%`, switch to **Scalable Bloom Filters** (chaining a second larger filter slice), or rotate periodic time-windowed Bloom filters backed by Cassandra/RocksDB exact lookups. Newly discovered URLs are then never silently dropped.
 
 ## 24. Exercises and Worked Solutions
 
@@ -567,7 +672,10 @@ flowchart LR
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Root cause:</strong> A combinatorial <strong>crawler trap</strong> caused by dynamic session IDs (<code>sid</code>) and multi-parameter facet filters generating unbounded permutations of the same underlying catalog.</p>
-    <p><strong>Three defenses:</strong> (1) <strong>URL Normalization & Query Whitelisting:</strong> Strip known session/tracking parameters (<code>sid</code>, <code>jsessionid</code>, <code>utm_*</code>), sort query keys, and reject URLs exceeding 6–8 query parameters. (2) <strong>Per-Host Queue Budgets:</strong> Cap max pending/crawled URLs per host per epoch unless explicitly allowlisted as a giant authority site. (3) <strong>Content SimHash Circuit Breaker:</strong> Track consecutive near-duplicate SimHash hits per host; if 50 consecutive URLs on <code>shop.example.com</code> hash to near-identical content, pause deep link expansion on that query pattern automatically.</p>
+    <p><strong>Three defenses:</strong></p>
+    <p>(1) <strong>URL Normalization & Query Whitelisting:</strong> strip known session/tracking parameters (<code>sid</code>, <code>jsessionid</code>, <code>utm_*</code>), sort query keys, and reject URLs exceeding 6–8 query parameters.</p>
+    <p>(2) <strong>Per-Host Queue Budgets:</strong> cap max pending/crawled URLs per host per epoch, unless explicitly allowlisted as a giant authority site.</p>
+    <p>(3) <strong>Content SimHash Circuit Breaker:</strong> track consecutive near-duplicate SimHash hits per host. If 50 consecutive URLs on <code>shop.example.com</code> hash to near-identical content, pause deep link expansion on that query pattern automatically.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -584,7 +692,7 @@ flowchart LR
       <li><code>m = -(5 × 10^9 × -4.6052) / 0.48045 ≈ 4.793 × 10^10 bits</code>.</li>
       <li>Convert bits to bytes: <code>4.793 × 10^10 / 8 ≈ 5.99 × 10^9 bytes ≈ 6.0 GB RAM total</code> (roughly <code>9.59 bits/URL</code>, using <code>k = 7</code> hash functions).</li>
     </ul>
-    <p>Across 16 shards, that is only <strong>375 MB of RAM per shard</strong>, proving how relaxing Bloom false positives from <code>0.1%</code> to <code>1%</code> cuts memory by ~33% (at the minor cost of 1% extra RocksDB exact checks).</p>
+    <p>Across 16 shards, that is only <strong>375 MB of RAM per shard</strong>. Relaxing Bloom false positives from <code>0.1%</code> to <code>1%</code> cuts memory by ~33%, at the minor cost of 1% extra RocksDB exact checks.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

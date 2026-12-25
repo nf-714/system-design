@@ -22,7 +22,9 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-When database `p99` latency jumps from `8 ms` to `800 ms`, the knee-jerk reaction is often to throw an expensive Redis cluster in front of the database or resize the VM to twice the CPU cores. Yet very often, 90% of the pain comes from elementary inefficiencies inside how reads and writes traverse the connection pool, query planner, buffer pool, and storage engine.
+When database `p99` latency jumps from `8 ms` to `800 ms`, the knee-jerk reaction is often to throw an expensive Redis cluster in front of the database or resize the VM to twice the CPU cores.
+
+Yet very often, 90% of the pain comes from elementary inefficiencies. They sit inside how reads and writes traverse the connection pool, query planner, buffer pool, and storage engine.
 
 **Read and write optimization** optimizes the data path end to end—respecting hardware realities such as RAM vs. NVMe speeds, random vs. sequential disk I/O, B+Tree dirty-page churn vs. LSM-Tree compaction, and OS process overhead per connection.
 
@@ -30,9 +32,9 @@ When database `p99` latency jumps from `8 ms` to `800 ms`, the knee-jerk reactio
 
 Imagine a growing analytics and feed backend running on a `16 vCPU, 64 GB RAM` PostgreSQL node backed by a `16,000 IOPS` cloud NVMe volume (`ebs-gp3`). Under rising load, three symptoms appear simultaneously:
 
-1. **Deep pagination collapses reads:** Users scrolling to page 5,000 of their history trigger `SELECT * FROM events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20 OFFSET 100000`—reading and discarding `100,000` rows per click (`~20 MB` of buffers!).
+1. **Deep pagination collapses reads:** Users scrolling to page 5,000 of their history trigger `SELECT * FROM events WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20 OFFSET 100000`. This reads and discards `100,000` rows per click (`~20 MB` of buffers!).
 2. **Connection exhaustion:** A fleet of `40` stateless API pods each opens a pool of `50` DB connections (`2,000` open connections total). PostgreSQL spawns `2,000` OS backend processes (`~10 MB` private overhead each = `20 GB` RAM wasted!) and loses CPU time to context switching and `ProcArray` snapshot contention.
-3. **Random write IOPS saturation:** `8,000` random row updates per second across a `600 GB` B+Tree table whose active set exceeds the remaining `38 GB` buffer pool forces thousands of cold `8 KB` page reads and dirty `8 KB` page writes—hitting the `16,000 IOPS` ceiling and stalling the entire database!
+3. **Random write IOPS saturation:** The database takes `8,000` random row updates per second across a `600 GB` B+Tree table. The active set exceeds the remaining `38 GB` buffer pool. This forces thousands of cold `8 KB` page reads and dirty `8 KB` page writes, hitting the `16,000 IOPS` ceiling and stalling the entire database!
 
 Each bottleneck has a crisp first-principles engineering fix.
 
@@ -40,17 +42,54 @@ Each bottleneck has a crisp first-principles engineering fix.
 
 ### Read-Path Optimization Principles
 
-1. **Keep the Hot Working Set in RAM (Buffer Pool Residency):** An SSD random page read takes `~100–500 microseconds` (`0.1–0.5 ms`), whereas an in-memory buffer pool hit takes `~100 nanoseconds`—roughly **1,000x–5,000x faster**! Shrinking row width (vertical partitioning), dropping redundant secondary indexes, and preventing cold analytical scans from polluting the buffer pool directly boost hit ratios from 85% to 99.9%.
-2. **Replace `OFFSET` Pagination with Keyset (Cursor) Pagination:** `OFFSET K LIMIT N` forces the database to locate, walk, and discard `K` entries on every request (`O(K + N)` work). Keyset pagination passes the last item's `(created_at, id)` cursor (`WHERE (created_at, id) < ($cursor_ts, $cursor_id) ORDER BY created_at DESC, id DESC LIMIT N`), jumping straight to the target B+Tree leaf page in `O(log N + page_limit)` constant time regardless of page depth!
+1. **Keep the Hot Working Set in RAM (Buffer Pool Residency):** An SSD random page read takes `~100–500 microseconds` (`0.1–0.5 ms`). An in-memory buffer pool hit takes `~100 nanoseconds`, roughly **1,000x–5,000x faster**! Three actions directly boost hit ratios from 85% to 99.9%:
+   - Shrinking row width (vertical partitioning)
+   - Dropping redundant secondary indexes
+   - Preventing cold analytical scans from polluting the buffer pool
+2. **Replace `OFFSET` Pagination with Keyset (Cursor) Pagination:**
+   - **`OFFSET K LIMIT N`** forces the database to locate, walk, and discard `K` entries on every request (`O(K + N)` work).
+   - **Keyset pagination** passes the last item's `(created_at, id)` cursor (`WHERE (created_at, id) < ($cursor_ts, $cursor_id) ORDER BY created_at DESC, id DESC LIMIT N`). It jumps straight to the target B+Tree leaf page in `O(log N + page_limit)` constant time regardless of page depth!
 3. **Shrink Transferred & Touched Bytes (Covering Projections):** Never execute `SELECT *` when rendering a summary list. Narrow `SELECT id, title` paired with a covering index (`INCLUDE`) turns scattered random heap page reads into contiguous leaf scans.
-4. **Multiplex Connections via Transaction-Level Pooling:** Databases like PostgreSQL execute queries fastest when active concurrent connections roughly match `2x–4x` CPU cores (`32–128` active server slots). Placing a lightweight multiplexer (such as **PgBouncer** or **RDS Proxy**) between `2,000` app sockets and `64` server connections frees tens of gigabytes of RAM for the buffer pool and stops lock/CPU thrashing.
+4. **Multiplex Connections via Transaction-Level Pooling:** Databases like PostgreSQL execute queries fastest when active concurrent connections roughly match `2x–4x` CPU cores (`32–128` active server slots). Place a lightweight multiplexer (such as **PgBouncer** or **RDS Proxy**) between `2,000` app sockets and `64` server connections. This frees tens of gigabytes of RAM for the buffer pool and stops lock/CPU thrashing.
 
 ### Write-Path Optimization Principles
 
 1. **Batch Mutations & Leverage WAL Group Commit:** Sending `1,000` individual `INSERT` round-trips over TCP triggers `1,000` network round trips, `1,000` query plans, and up to `1,000` WAL flushes. Batching `1,000` rows into one multi-row `INSERT` or `COPY` stream amortizes parsing, index descent, and WAL `fsync` into one single commit (`10x–50x` throughput boost).
-2. **Understand B+Tree Random Write Amplification vs. LSM-Tree Sequential Append:** As we explored in Lesson 4, once a B+Tree index exceeds RAM, random inserts/updates trigger **1 random disk read (to fetch the cold 8–16 KB page) + 1 random disk write (dirty page flush) + WAL + doublewrite + secondary index random updates**. Switching write-heavy append/update workloads to an **LSM-Tree** engine converts all writes into sequential WAL + MemTable inserts + periodic sequential compaction, trading CPU compaction overhead for massive sustained write IOPS savings!
-3. **Replace Mass `DELETE`s with `DROP PARTITION`:** Deleting 50 million expired log rows via `DELETE FROM logs WHERE created_at < now() - interval '30 days'` generates 50M WAL records, 50M dead heap tuples (B+Tree vacuum storm), or 50M LSM tombstones. Range-partitioning by day/week lets you execute `DROP TABLE logs_2026_01_01`—an instant `O(1)` metadata unlink freeing gigabytes cleanly!
+2. **Understand B+Tree Random Write Amplification vs. LSM-Tree Sequential Append:**
+   - **B+Tree:** as we explored in Lesson 4, once the index exceeds RAM, random inserts/updates trigger **1 random disk read (to fetch the cold 8–16 KB page) + 1 random disk write (dirty page flush) + WAL + doublewrite + secondary index random updates**.
+   - **LSM-Tree:** switching write-heavy append/update workloads to an **LSM-Tree** engine converts all writes into sequential WAL + MemTable inserts + periodic sequential compaction. It trades CPU compaction overhead for massive sustained write IOPS savings!
+3. **Replace Mass `DELETE`s with `DROP PARTITION`:** Deleting 50 million expired log rows via `DELETE FROM logs WHERE created_at < now() - interval '30 days'` generates 50M WAL records. It also leaves 50M dead heap tuples (B+Tree vacuum storm) or 50M LSM tombstones.
+
+   Range-partitioning by day/week lets you execute `DROP TABLE logs_2026_01_01` instead. That is an instant `O(1)` metadata unlink freeing gigabytes cleanly!
 4. **Break Hot-Row Serialization & Defer Non-Critical Indexes:** Split hot shared counters (`(entity_id, shard_0..N)`) and remove unused secondary indexes so writes do less B+Tree maintenance work.
+
+```pixel
+title: Many small writes, one big one
+w = client 0,0.8 Writers
+b = queue 1.4,0.8 Buffer {0/6}
+l = log 1.4,2.1 Safety log {0/6}
+d = db 3,0.8 Table on disk
+w -- b
+w .. l
+b -- d
+# One write at a time | Sending every small change to disk alone means paying the full trip cost each time.
+w > b
+b > d: 1 row !warn
+@d warn "1 trip per row"
+# Collect them in memory | Changes gather in a buffer. Each one is also added to a log so a crash cannot lose it.
+w > b
++ w > l
+@b accent "filling" 6
+@l accent "already safe" 6
+@d none ""
+# Write them together | One trip to disk now carries the whole batch. The cost is shared.
+b > d: 6 rows !ok
+@b none "" 0
+@d ok "1 trip, 6 rows"
+# The catch | A bigger batch is cheaper, but rows wait longer before they reach the table. Tune size and waiting time together.
+@l none "" 0
+@b accent "size or time" 3
+```
 
 ## Practical Worked Examples
 
@@ -111,7 +150,9 @@ When troubleshooting and tuning a sluggish production database, execute changes 
 2. **Eliminate top N slow/high-QPS queries via `pg_stat_statements`:** Sort by `total_exec_time` (not just single slowest query!). Replace `OFFSET` pagination with keyset cursors, add targeted composite/covering indexes, and prune `SELECT *` columns.
 3. **Protect the buffer pool:** Route heavy analytical reporting queries (`COUNT/GROUP BY` over millions of rows) to a read replica or OLAP store so they stop evicting hot OLTP B+Tree pages.
 4. **Batch high-velocity writes and switch purges to partitions:** Group streaming telemetry/event inserts into 500–2,000 row batches (`COPY` or unnested array inserts), and convert retention deletes into daily/weekly range partitions (`DROP PARTITION`).
-5. **Re-evaluate storage engine physics if write working set exceeds RAM:** If random update IOPS still exhaust B+Tree limits even after tuning indexes and fill factors, migrate write-heavy partitions onto an **LSM-Tree** engine (RocksDB/MyRocks, ScyllaDB, Cassandra, Pebble/CockroachDB) or shard writes horizontally across nodes.
+5. **Re-evaluate storage engine physics if write working set exceeds RAM:** Random update IOPS may still exhaust B+Tree limits even after tuning indexes and fill factors. If so, either:
+   - Migrate write-heavy partitions onto an **LSM-Tree** engine (RocksDB/MyRocks, ScyllaDB, Cassandra, Pebble/CockroachDB).
+   - Shard writes horizontally across nodes.
 
 ## Architecture Diagram
 
@@ -132,6 +173,7 @@ flowchart LR
   Pool -->|"Group Commit + Sequential Append"| WAL["WAL + LSM MemTable / Partitioned Active Slice"]
   WAL -->|"O(1) Metadata Unlink"| Drop["Drop Expired Old Partitions (No Row DELETE)"]
 ```
+
 </ArchitectureDiagram>
 
 ### Diagram Breakdown
@@ -139,7 +181,9 @@ flowchart LR
 - **Component responsibilities:** `Connection Pooler` collapses 2,000 sparse client connections onto 64 hot server slots. `Hot Buffer Pool` maximizes in-RAM page residency because connection RAM waste and analytical pollution are eliminated. `Micro-Batcher` bundles high-frequency writes into single multi-row commits. `Time-Partitioned Active Slice` keeps only recent hot indexes inside RAM while letting old partitions drop cleanly.
 - **Data flow & communication patterns:** Read queries traverse `App -> Pooler -> Buffer Pool -> Covering Index Leaf` in single-digit milliseconds with `O(log N)` cursor seeks. Write bursts combine across `50 ms` micro-batches, amortizing TCP RTT, parser overhead, and WAL `fsync` via group commit.
 - **Scaling behavior:** Read latency remains constant across deep pagination (`page 1` vs. `page 100,000`) and active dataset size stays bounded inside RAM via time partitioning even as multi-year cold partitions sit quietly on disk.
-- **Failure behavior:** If a batch writer pod crashes mid-buffer before `flush()`, the client caller awaits the batch promise and receives an explicit timeout/failure rather than an optimistic fake success (keeping durability honest). Connection pool queues enforce explicit `query_wait_timeout` so database overload sheds load cleanly rather than piling unbounded memory into pods.
+- **Failure behavior:**
+  - **Batch writer pod crashes mid-buffer before `flush()`:** the client caller awaits the batch promise and receives an explicit timeout/failure rather than an optimistic fake success. This keeps durability honest.
+  - **Database overload:** connection pool queues enforce explicit `query_wait_timeout`, so load sheds cleanly rather than piling unbounded memory into pods.
 
 ## Engineering Trade-Offs
 
@@ -160,14 +204,19 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry practice:** **Slack**, **GitHub**, and **Notion** rely extensively on connection poolers (PgBouncer / Vitess / ProxySQL) in front of relational shards because thousands of stateless web workers would otherwise exhaust backend process memory before saturating disk IOPS.
-- **Keyset pagination in public APIs:** **Slack Web API** (`cursor` / `next_cursor`), **Stripe API** (`starting_after`), and **GitHub GraphQL API** (`after` cursors) standardized on cursor/keyset pagination specifically to eliminate deep `OFFSET` scans and shifting duplicate items when new records insert mid-scroll.
-- **LSM-Tree tuning in production:** **Discord** and **Meta (MyRocks)** tune compaction thresholds, block cache allocations, and Bloom filter bits per key explicitly to balance SSD lifetime (lower WAF prevents premature SSD flash wear-out!) against sub-10ms `p99` read SLAs.
-- **Teaching simplification vs. reality:** Diagrams often show time partitioning as effortless magic. In production PostgreSQL, creating 5,000 tiny daily partitions (`>1,000` partitions per table) bloats query planning time (`lock_manager` + metadata cache across partitions) unless queries always include a static partition pruning key or partition counts stay in the dozens/hundreds (e.g., weekly or monthly partitions).
+- **Verified industry practice:** **Slack**, **GitHub**, and **Notion** rely extensively on connection poolers (PgBouncer / Vitess / ProxySQL) in front of relational shards. Otherwise, thousands of stateless web workers would exhaust backend process memory before saturating disk IOPS.
+- **Keyset pagination in public APIs:** Three APIs standardized on cursor/keyset pagination: **Slack Web API** (`cursor` / `next_cursor`), **Stripe API** (`starting_after`), and **GitHub GraphQL API** (`after` cursors). They did so specifically to eliminate deep `OFFSET` scans and shifting duplicate items when new records insert mid-scroll.
+- **LSM-Tree tuning in production:** **Discord** and **Meta (MyRocks)** explicitly tune compaction thresholds, block cache allocations, and Bloom filter bits per key. They balance SSD lifetime (lower WAF prevents premature SSD flash wear-out!) against sub-10ms `p99` read SLAs.
+- **Teaching simplification vs. reality:** Diagrams often show time partitioning as effortless magic. In production PostgreSQL, creating 5,000 tiny daily partitions (`>1,000` partitions per table) bloats query planning time (`lock_manager` + metadata cache across partitions). To avoid that, either:
+  - Queries always include a static partition pruning key.
+  - Partition counts stay in the dozens/hundreds (e.g., weekly or monthly partitions).
 
 ## Code / Pseudocode Example
 
-Below are two production-grade patterns: (1) SQL keyset cursor pagination with a deterministic `(created_at, id)` tiebreaker + Postgres `UNNEST` batch insert, and (2) a TypeScript bounded micro-batcher that respects durability by awaiting the shared batch commit before resolving individual callers!
+Below are two production-grade patterns:
+
+1. SQL keyset cursor pagination with a deterministic `(created_at, id)` tiebreaker + Postgres `UNNEST` batch insert.
+2. A TypeScript bounded micro-batcher that respects durability by awaiting the shared batch commit before resolving individual callers!
 
 ```sql
 -- 1. Keyset Pagination Query (constant O(log N) performance at any scroll depth)
@@ -235,9 +284,15 @@ export class DurableWriteBatcher<T> {
 
 ### How This Code Works and Its Limitations
 
-- **Inputs & outputs:** The SQL query accepts a tuple cursor `(created_at, id)` and returns 25 subsequent events using an index seek rather than `OFFSET`. `UNNEST` ingests parallel typed arrays as one parsed statement. `DurableWriteBatcher.enqueue(item)` accepts a mutation and returns a `Promise<void>` that resolves **only after** `flushFn` commits the batch of up to `250` items (or `25 ms` elapses).
+- **Inputs & outputs:**
+  - **The SQL query** accepts a tuple cursor `(created_at, id)` and returns 25 subsequent events using an index seek rather than `OFFSET`.
+  - **`UNNEST`** ingests parallel typed arrays as one parsed statement.
+  - **`DurableWriteBatcher.enqueue(item)`** accepts a mutation and returns a `Promise<void>`. It resolves **only after** `flushFn` commits the batch of up to `250` items (or `25 ms` elapses).
 - **Why structured this way:** Including `id` in `(created_at, id) < ($2, $3)` breaks timestamp ties deterministically so rows sharing the exact same millisecond are never skipped or duplicated across pages. Resolving caller promises only *after* `flushFn` commits preserves durability semantics (no fake `200 OK` if the database crashes mid-batch!).
-- **Limitations:** Tuple comparison `(a, b) < ($1, $2)` requires identical sort directions (`DESC, DESC` or `ASC, ASC`) across both columns for PostgreSQL/MySQL B+Tree index optimization; mixing `created_at DESC, id ASC` breaks simple tuple-range index seeks. Also, `DurableWriteBatcher` only coalesces writes arriving at the same API process instance, and assumes batched failures can cleanly reject or retry all callers in the batch (so `flushFn` should use `ON CONFLICT DO NOTHING` or idempotent upserts!).
+- **Limitations:**
+  - **Sort directions:** tuple comparison `(a, b) < ($1, $2)` requires identical sort directions (`DESC, DESC` or `ASC, ASC`) across both columns for PostgreSQL/MySQL B+Tree index optimization. Mixing `created_at DESC, id ASC` breaks simple tuple-range index seeks.
+  - **Scope:** `DurableWriteBatcher` only coalesces writes arriving at the same API process instance.
+  - **Failures:** it assumes batched failures can cleanly reject or retry all callers in the batch. So `flushFn` should use `ON CONFLICT DO NOTHING` or idempotent upserts!
 
 ## Common Mistakes and Misconceptions
 
@@ -251,9 +306,18 @@ Exposing a public REST/GraphQL endpoint with `?page=99999` backed by `OFFSET` le
 
 ## Failure Scenarios
 
-1. **PgBouncer Transaction-Pooling Breakage with Prepared Statements:** Switching an app to transaction pooling (`pool_mode = transaction`) without configuring prepared statement support or disabling session-named statements causes `ERROR: prepared statement "s1" does not exist` because consecutive queries from one client land on different physical backend connections. Mitigation: use protocol-aware prepared-statement pooling (supported in modern PgBouncer >= 1.21) or disable named prepared statements at the driver layer.
-2. **Buffer Pool Thrashing from Cold Backfill Job:** A migration script runs `UPDATE users SET segment = 'standard'` across 80M rows at noon, dirtying 100% of the buffer pool, evicting hot checkout pages, and triggering massive checkpoint disk stalls. Mitigation: throttle backfills in 1,000-row batches with sleep pauses (`50–100 ms`), monitor checkpoint/IOPS metrics, and run heavy migrations off-peak.
-3. **Partition Pruning Failure (`Partition Explosion`):** An API queries `SELECT * FROM logs WHERE request_id = $1` on a table range-partitioned by `created_at` without passing a date range. The engine must probe every single daily partition index (`365` B+Tree descents per query!), turning a `1 ms` lookup into `80 ms`. Mitigation: always include the partition key in hot predicates or maintain a separate global lookup mapping `request_id -> created_at`.
+1. **PgBouncer Transaction-Pooling Breakage with Prepared Statements:**
+   - **Cause:** an app switches to transaction pooling (`pool_mode = transaction`) without configuring prepared statement support or disabling session-named statements.
+   - **Effect:** `ERROR: prepared statement "s1" does not exist`, because consecutive queries from one client land on different physical backend connections.
+   - **Mitigation:** use protocol-aware prepared-statement pooling (supported in modern PgBouncer >= 1.21) or disable named prepared statements at the driver layer.
+2. **Buffer Pool Thrashing from Cold Backfill Job:**
+   - **Cause:** a migration script runs `UPDATE users SET segment = 'standard'` across 80M rows at noon.
+   - **Effect:** it dirties 100% of the buffer pool, evicts hot checkout pages, and triggers massive checkpoint disk stalls.
+   - **Mitigation:** throttle backfills in 1,000-row batches with sleep pauses (`50–100 ms`), monitor checkpoint/IOPS metrics, and run heavy migrations off-peak.
+3. **Partition Pruning Failure (`Partition Explosion`):**
+   - **Cause:** an API queries `SELECT * FROM logs WHERE request_id = $1` on a table range-partitioned by `created_at` without passing a date range.
+   - **Effect:** the engine must probe every single daily partition index (`365` B+Tree descents per query!), turning a `1 ms` lookup into `80 ms`.
+   - **Mitigation:** always include the partition key in hot predicates, or maintain a separate global lookup mapping `request_id -> created_at`.
 
 ## Knowledge Checks
 
@@ -272,7 +336,8 @@ Exposing a public REST/GraphQL endpoint with `?page=99999` backed by `OFFSET` le
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B.</strong></p>
-    <p>With <code>OFFSET 40000</code>, every new post inserted at the top shifts row offsets downward by 1—causing item #20 from page 1 to slide into position #21 (top of page 2), creating duplicates! Keyset pagination seeks directly into the sorted B+Tree using the last item's deterministic <code>(created_at, id)</code> tuple, scanning only 20 rows in <code>O(log N)</code> regardless of scroll depth and remaining immune to newly inserted items above the cursor.</p>
+    <p><strong>Offset:</strong> with <code>OFFSET 40000</code>, every new post inserted at the top shifts row offsets downward by 1. Item #20 from page 1 slides into position #21 (top of page 2), creating duplicates!</p>
+    <p><strong>Keyset:</strong> this pagination seeks directly into the sorted B+Tree using the last item's deterministic <code>(created_at, id)</code> tuple. It scans only 20 rows in <code>O(log N)</code> regardless of scroll depth and remains immune to newly inserted items above the cursor.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -284,7 +349,12 @@ Exposing a public REST/GraphQL endpoint with `?page=99999` backed by `OFFSET` le
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>B+Tree demand: ~4,000 × 6 = 24,000 random IOPS.</strong></p>
-    <p>On standard cloud NVMe disks provisioned for 3,000–16,000 IOPS, 24,000 random IOPS immediately saturates the I/O queue and stalls commits. An <strong>LSM-Tree</strong> eliminates random read-before-write page fetches completely: writes append sequentially to the WAL and in-memory MemTable (zero random read IOPS during the write critical path!), then flush and merge large contiguous SSTable blocks sequentially in background compaction—fitting comfortably inside sequential SSD bandwidth.</p>
+    <p>On standard cloud NVMe disks provisioned for 3,000–16,000 IOPS, 24,000 random IOPS immediately saturates the I/O queue and stalls commits.</p>
+    <p>An <strong>LSM-Tree</strong> eliminates random read-before-write page fetches completely:</p>
+    <ul>
+      <li>Writes append sequentially to the WAL and in-memory MemTable (zero random read IOPS during the write critical path!).</li>
+      <li>Background compaction then flushes and merges large contiguous SSTable blocks sequentially, fitting comfortably inside sequential SSD bandwidth.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -296,7 +366,8 @@ Exposing a public REST/GraphQL endpoint with `?page=99999` backed by `OFFSET` le
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Switch to declarative daily time-range partitioning and drop expired partitions instead of deleting rows.</strong></p>
-    <p>Partition <code>metrics</code> by day (<code>PARTITION BY RANGE (ts)</code>). To expire data older than 14 days, execute <code>DROP TABLE metrics_2026_05_01</code> (or <code>DETACH PARTITION ... CONCURRENTLY</code> followed by <code>DROP</code>). Dropping a partition unlinks the underlying segment files in milliseconds (<code>O(1)</code> metadata operation) with zero row-by-row WAL traffic, zero dead tuples, zero vacuum IOPS storm, and zero fragmentation in active partitions.</p>
+    <p>Partition <code>metrics</code> by day (<code>PARTITION BY RANGE (ts)</code>). To expire data older than 14 days, execute <code>DROP TABLE metrics_2026_05_01</code> (or <code>DETACH PARTITION ... CONCURRENTLY</code> followed by <code>DROP</code>).</p>
+    <p>Dropping a partition unlinks the underlying segment files in milliseconds (<code>O(1)</code> metadata operation). There is zero row-by-row WAL traffic, zero dead tuples, zero vacuum IOPS storm, and zero fragmentation in active partitions.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -307,7 +378,14 @@ Exposing a public REST/GraphQL endpoint with `?page=99999` backed by `OFFSET` le
   prompt="Why can opening 3,000 direct client connections to a 16-vCPU PostgreSQL database reduce overall throughput even when most connections are idle?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>PostgreSQL spawns a separate OS backend process per connection (~10 MB memory each = ~30 GB RAM consumed just by processes, starving the buffer pool!). Additionally, when active queries run concurrently across thousands of connections, the engine suffers OS CPU context-switching thrash, spinlock/LWLock contention inspecting the large <code>ProcArray</code> for every MVCC snapshot, and disk I/O queue saturation. Multiplexing those 3,000 app sockets through a connection pooler like PgBouncer onto ~32–64 active backend slots restores both RAM and CPU efficiency.</p>
+    <p><strong>Memory:</strong> PostgreSQL spawns a separate OS backend process per connection (~10 MB memory each). That is ~30 GB RAM consumed just by processes, starving the buffer pool!</p>
+    <p><strong>CPU and disk:</strong> when active queries run concurrently across thousands of connections, the engine suffers:</p>
+    <ul>
+      <li>OS CPU context-switching thrash</li>
+      <li>Spinlock/LWLock contention inspecting the large <code>ProcArray</code> for every MVCC snapshot</li>
+      <li>Disk I/O queue saturation</li>
+    </ul>
+    <p>Multiplexing those 3,000 app sockets through a connection pooler like PgBouncer onto ~32–64 active backend slots restores both RAM and CPU efficiency.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

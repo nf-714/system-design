@@ -22,9 +22,18 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Phil Karlton's famous maxim—*"There are only two hard things in Computer Science: cache invalidation and naming things"*—survives decades later because cache invalidation is not a simple coding detail. Whenever state lives in two separate networked stores (your authoritative database and your distributed cache), no single-machine mutex or local ACID transaction can update both atomically across a network boundary.
+Phil Karlton's famous maxim—*"There are only two hard things in Computer Science: cache invalidation and naming things"*—survives decades later because cache invalidation is not a simple coding detail.
 
-Relying solely on a short TTL works for tolerant read views like view counts or trending lists, but breaks down for transactional workflows: when a customer updates their shipping address, revokes an OAuth token, publishes an article edit, or buys the last ticket in stock, seeing stale cached state immediately afterward violates **read-your-own-writes** and creates user-visible bugs or financial errors.
+The state lives in two separate networked stores: your authoritative database and your distributed cache. No single-machine mutex or local ACID transaction can update both atomically across a network boundary.
+
+Relying solely on a short TTL works for tolerant read views like view counts or trending lists. It breaks down for transactional workflows, such as when a customer:
+
+- Updates their shipping address
+- Revokes an OAuth token
+- Publishes an article edit
+- Buys the last ticket in stock
+
+Seeing stale cached state immediately afterward violates **read-your-own-writes** and creates user-visible bugs or financial errors.
 
 ## The Problem Before the Solution
 
@@ -35,10 +44,16 @@ Consider a SaaS billing service storing organization plans in PostgreSQL and cac
 
 Within days, support tickets pile up with baffling inconsistencies:
 
-1. **Out-of-order concurrent overwrites:** Admin A changes the plan to `pro` and Admin B changes it to `enterprise` 5 ms later. PostgreSQL commits `pro` then `enterprise` (`enterprise` wins). Because of brief network jitter on Pod A, Pod B's `SET` reaches Redis first, followed by Pod A's `SET`—silently reverting Redis back to `pro` for the next 59 minutes!
+1. **Out-of-order concurrent overwrites:** Admin A changes the plan to `pro` and Admin B changes it to `enterprise` 5 ms later.
+   - PostgreSQL commits `pro` then `enterprise` (`enterprise` wins).
+   - Because of brief network jitter on Pod A, Pod B's `SET` reaches Redis first, followed by Pod A's `SET`.
+   - Redis silently reverts back to `pro` for the next 59 minutes!
 2. **Phantom cache writes on rollback:** Another endpoint updates Redis *before* PostgreSQL commits, then hits a foreign-key constraint violation and rolls back the DB transaction. Now Redis serves an upgrade the customer never paid for.
 3. **Partial dual-write failures:** Pod A commits PostgreSQL and crashes (`SIGKILL` / OOM) right before sending `DEL` or `SET` to Redis. The database holds `enterprise`, while Redis serves `free` until TTL expires.
-4. **Slow reader resurrection:** Even after switching to `DB commit -> cache DEL`, a concurrent reader misses Redis, reads old `free` from a lagging read replica, gets paused by garbage collection for 80 ms while the writer updates DB and deletes Redis, and then writes stale `free` back into Redis!
+4. **Slow reader resurrection:** This happens even after switching to `DB commit -> cache DEL`.
+   - A concurrent reader misses Redis and reads old `free` from a lagging read replica.
+   - Garbage collection pauses the reader for 80 ms. Meanwhile the writer updates DB and deletes Redis.
+   - The reader then writes stale `free` back into Redis!
 
 Fixing these failure modes systematically requires understanding every race condition from first principles.
 
@@ -53,7 +68,7 @@ In a Cache-Aside architecture, you have two choices after mutating the database:
 
 Write-invalidate (`DEL`) is almost always safer for two reasons:
 
-1. **Eliminates write-write reordering corruption:** Deleting an entry is commutative and idempotent across concurrent updates (`W1` followed by `W2` both leave the key absent, so the next read fetches the true latest DB state).
+1. **Eliminates write-write reordering corruption:** Deleting an entry is commutative and idempotent across concurrent updates. `W1` followed by `W2` both leave the key absent, so the next read fetches the true latest DB state.
 2. **Avoids wasting cache memory on cold writes:** If a batch migration updates `500,000` user profiles that won't be read today, `DEL` removes stale entries without flooding RAM with cold payloads.
 
 ### The Concurrent Read-Write Race (and Read-Replica Amplification)
@@ -66,12 +81,20 @@ Even `Update DB -> Delete Cache` is *not* immune to races! Trace this exact inte
 4. **Writer `W`** commits `v2` to the Primary DB and issues `DEL item:7` in Redis (removing nothing, since `item:7` is still empty).
 5. **`R`** wakes up and executes `SET item:7 v1 EX 3600`.
 
-Now stale `v1` sits pinned in Redis for an entire hour! Note that switching the order to `Delete Cache -> Update DB` makes this race *dramatically worse*: any read arriving during the `10 ms` DB transaction window misses Redis, reads old `v1` from the DB *before* `W` commits `v2`, and writes `v1` into Redis right after `W` commits.
+Now stale `v1` sits pinned in Redis for an entire hour!
+
+Note that switching the order to `Delete Cache -> Update DB` makes this race *dramatically worse*. Take any read arriving during the `10 ms` DB transaction window:
+
+1. It misses Redis.
+2. It reads old `v1` from the DB *before* `W` commits `v2`.
+3. It writes `v1` into Redis right after `W` commits.
 
 How do engineers defeat this race?
 
-1. **Monotonic Version Guard (Compare-and-Set via Lua):** Store an explicit monotonic `version` (or `updated_at_micros` / DB LSN) inside every DB row and cache entry. Cache writes execute a tiny server-side Lua script: *"Only overwrite `key` if `incoming.version > cached.version` (or if no newer tombstone exists)."* A delayed reader holding `v1` is rejected when Redis already holds `v2` or a `v2` invalidation tombstone!
-2. **Lease / Generation Tokens:** Inspired by Meta's Memcached leases—on a cache miss, the cache grants a 64-bit lease token; any `DEL` invalidates the token so a slow reader returning later fails to populate the cache.
+1. **Monotonic Version Guard (Compare-and-Set via Lua):** Store an explicit monotonic `version` (or `updated_at_micros` / DB LSN) inside every DB row and cache entry.
+   - **The rule:** cache writes execute a tiny server-side Lua script: *"Only overwrite `key` if `incoming.version > cached.version` (or if no newer tombstone exists)."*
+   - **The effect:** a delayed reader holding `v1` is rejected when Redis already holds `v2` or a `v2` invalidation tombstone!
+2. **Lease / Generation Tokens:** Inspired by Meta's Memcached leases. On a cache miss, the cache grants a 64-bit lease token. Any `DEL` invalidates the token, so a slow reader returning later fails to populate the cache.
 3. **Delayed Double Delete (Heuristic):** Delete cache, update DB, wait `~500 ms` asynchronously, and delete again. Simple to bolt onto legacy code, though still imperfect if GC pauses or replica lag exceed the wait delay.
 4. **Primary Routing After Mutation (Read-Your-Own-Writes):** Bypass read replicas (or pin session reads to the primary DB for `~2 seconds` after a user writes) so cache refills never populate stale replica rows.
 
@@ -80,7 +103,40 @@ How do engineers defeat this race?
 Application-level `DEL` calls fail whenever the app crashes between DB commit and Redis `DEL`. The production cure is tying invalidation directly to the database commit log:
 
 - **Transactional Outbox:** Within the *same* ACID database transaction that mutates `orders`, insert an invalidation event into an `outbox` table. A background relay polls/streams the outbox and executes `DEL` with retries until Redis acknowledges.
-- **Change Data Capture (CDC):** A connector (such as Debezium) tails PostgreSQL's Write-Ahead Log (WAL) or MySQL's binlog, publishes ordered per-key change events onto a partitioned Kafka topic, and idempotent consumer workers apply `DEL` (or versioned updates) to Redis. Because all mutations for `key = 42` map to the same Kafka partition, invalidation order matches database commit order!
+- **Change Data Capture (CDC):**
+  1. A connector (such as Debezium) tails PostgreSQL's Write-Ahead Log (WAL) or MySQL's binlog.
+  2. It publishes ordered per-key change events onto a partitioned Kafka topic.
+  3. Idempotent consumer workers apply `DEL` (or versioned updates) to Redis.
+
+  All mutations for `key = 42` map to the same Kafka partition, so invalidation order matches database commit order!
+
+```pixel
+title: Making sure the delete really happens
+a = server 0,0.8 App
+d = db 1.4,0.8 Database
+o = log 1.4,2.1 Change log {0/4}
+r = server 2.8,1.6 Invalidator
+c = cache 3.8,0.5 Cache
+a -- d
+d -- o
+o -- r
+r -- c
+# Two steps, one can fail | The app saves the new price, then crashes before telling the cache. The cache stays wrong.
+a > d: price = 12 !ok
+@d ok "12"
+@a off "crashed"
+@c bad "still 10"
+# Let the database remember | The database already records each change in its own log, in the same step as the save.
+@a none ""
+d > o: price changed !ok
+@o ok "cannot be missed" 1
+# A separate worker reads the log | It does not depend on the app being alive. If it stops, it continues from where it left off.
+o > r: price changed
+@r accent "reads in order"
+# Then clears the cache | It retries until the delete works. The next reader loads 12.
+r > c: DEL price !ok
+@c ok "empty, will reload"
+```
 
 ### O(1) Versioned Key Epochs (Bulk Fan-Out Invalidation)
 
@@ -136,8 +192,8 @@ Trace how a **CDC-driven, version-guarded invalidation pipeline** handles both n
 1. **Database Commit:** Client `PATCH /products/42` commits `price = 2999, version = 18` inside a single PostgreSQL transaction. The client returns `200 OK` immediately (using a read-your-own-writes session cookie or returning the updated entity in the response body).
 2. **WAL Capture:** PostgreSQL appends the committed record `{ id: 42, price: 2999, version: 18 }` to its Write-Ahead Log. Debezium reads the WAL slot within `~30 ms` and publishes the event to Kafka topic `db.products` keyed by `product_id = 42`.
 3. **Ordered Worker Execution:** A cache invalidator consumer reading that partition calls a Redis Lua script with `(key="product:42", minVersion=18)`.
-4. **Atomic Version Tombstone or Delete:** If Redis currently holds `version <= 18` (or nothing), the Lua script either deletes `product:42` and writes a short-lived tombstone `{ tombstoneVersion: 18 }` (`EX 30`) so no slow reader holding `version = 17` can resurrect stale data.
-5. **Slow Reader Defense:** Suppose a slow reader from `t - 80 ms` finishes reading `version = 17` from a lagging replica and tries to write `product:42` via the same monotonic Lua CAS script. Redis compares `17 <= 18` (tombstone version) and **rejects** the stale cache write! The next reader pulls `version = 18` cleanly.
+4. **Atomic Version Tombstone or Delete:** If Redis currently holds `version <= 18` (or nothing), the Lua script either deletes `product:42` and writes a short-lived tombstone `{ tombstoneVersion: 18 }` (`EX 30`). No slow reader holding `version = 17` can then resurrect stale data.
+5. **Slow Reader Defense:** Suppose a slow reader from `t - 80 ms` finishes reading `version = 17` from a lagging replica. It tries to write `product:42` via the same monotonic Lua CAS script. Redis compares `17 <= 18` (tombstone version) and **rejects** the stale cache write! The next reader pulls `version = 18` cleanly.
 
 ## Architecture Diagram
 
@@ -164,6 +220,7 @@ sequenceDiagram
   Reader->>Cache: 7. SET product:42 v17 (Stale Resurrection!)
   Note over Cache: Without monotonic version check, v17 sticks until TTL
 ```
+
 </ArchitectureDiagram>
 
 Now examine the production **CDC + Monotonic CAS + L1 Pub/Sub Invalidation Architecture** that eliminates dropped invalidations and stale resurrection:
@@ -219,9 +276,11 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified Facebook/Meta architecture (NSDI 2013 — *Scaling Memcache at Facebook*):** Meta documented two famous invalidation defenses in production: (1) **Memcached Leases**, where a cache miss hands the client a 64-bit lease token that Memcached invalidates upon any `delete`, rejecting stale sets from slow readers; and (2) **McSqueal / Wormhole**, an asynchronous MySQL binlog-tailing pipeline that issues regional and cross-region cache invalidations directly from database commits rather than relying on fragile web-tier dual writes.
-- **Verified CDN / Edge invalidation:** Fastly and Cloudflare popularized **Surrogate-Key** tag invalidation (a reverse index mapping `tag -> cached URLs`), allowing a single API purge call (`POST /purge/tag/course-99`) to invalidate thousands of edge pages in sub-second time.
-- **Teaching simplification:** In real multi-region active-active setups, cross-datacenter CDC replication adds `50–150 ms` of WAN propagation delay, meaning users routed to a secondary region briefly observe old values unless sticky session routing or global consensus is used.
+- **Verified Facebook/Meta architecture (NSDI 2013 — *Scaling Memcache at Facebook*):** Meta documented two famous invalidation defenses in production:
+  - **Memcached Leases:** a cache miss hands the client a 64-bit lease token. Memcached invalidates it upon any `delete`, which rejects stale sets from slow readers.
+  - **McSqueal / Wormhole:** an asynchronous MySQL binlog-tailing pipeline. It issues regional and cross-region cache invalidations directly from database commits rather than relying on fragile web-tier dual writes.
+- **Verified CDN / Edge invalidation:** Fastly and Cloudflare popularized **Surrogate-Key** tag invalidation, a reverse index mapping `tag -> cached URLs`. A single API purge call (`POST /purge/tag/course-99`) invalidates thousands of edge pages in sub-second time.
+- **Teaching simplification:** In real multi-region active-active setups, cross-datacenter CDC replication adds `50–150 ms` of WAN propagation delay. Users routed to a secondary region briefly observe old values unless sticky session routing or global consensus is used.
 
 ## Code / Pseudocode Example
 
@@ -320,17 +379,22 @@ export async function handleCdcInvalidation(
 
 - **Inputs & outputs:** `setIfNewerVersion` takes `(key, payload, version, ttlMs)` and returns `true` only if the version strictly advances over any unexpired value or tombstone. `invalidateWithTombstone` records the latest committed version (`newVersion`) as a short-lived tombstone (`30 s`) so `get()` treats it as a miss while rejecting older `setIfNewerVersion` writes.
 - **Design rationale:** Unlike simple `DEL` (which leaves the key empty so a delayed reader holding `v17` succeeds), a versioned tombstone retains the high-water mark `v18` temporarily until delayed readers drain.
-- **Limitations:** In production Redis, `setIfNewerVersion` and `invalidateWithTombstone` **must** execute inside server-side Lua scripts (or Redis Functions) to guarantee atomicity between reading the stored version and writing the new value—running check-then-set from client code across two network calls reintroduces the race! Also note that Redis Pub/Sub is fire-and-forget, so L1 caches still require a short local TTL (`5–15 s`).
+- **Limitations:**
+  - **Atomicity:** in production Redis, `setIfNewerVersion` and `invalidateWithTombstone` **must** execute inside server-side Lua scripts (or Redis Functions). This guarantees atomicity between reading the stored version and writing the new value. Running check-then-set from client code across two network calls reintroduces the race!
+  - **Pub/Sub delivery:** Redis Pub/Sub is fire-and-forget, so L1 caches still require a short local TTL (`5–15 s`).
 
 ## Common Mistakes and Misconceptions
 
 <Warning title="Never Update or Invalidate Cache Before Committing the Database Transaction">
-If you call <code>DEL</code> or <code>SET</code> before <code>COMMIT</code>, any concurrent reader arriving during the uncommitted transaction immediately re-reads the pre-commit row and caches it—or if the transaction rolls back, your cache holds uncommitted phantom state.
+Calling <code>DEL</code> or <code>SET</code> before <code>COMMIT</code> fails in two ways:
+
+- Any concurrent reader arriving during the uncommitted transaction immediately re-reads the pre-commit row and caches it.
+- If the transaction rolls back, your cache holds uncommitted phantom state.
 </Warning>
 
 - **Using Redis Pub/Sub as your sole reliable invalidation bus:** Redis Pub/Sub delivers zero persistence and drops messages whenever a subscriber disconnects or buffers overflow. Use Kafka/Streams/Outbox for L2 correctness, and treat Pub/Sub strictly as a latency optimization for L1 near-caches.
 - **Running `KEYS prefix:*` or `SCAN` to invalidate related keys:** `KEYS *` freezes single-threaded Redis; even `SCAN` requires scanning millions of keys on every write. Use explicit versioned epochs (`INCR`) or reverse tag sets instead.
-- **Assuming read replicas are safe for immediate cache-miss refills:** Calling `DEL` right after primary commit, followed immediately by another service reading a `200 ms`-lagging replica to refill Redis, locks the stale replica row into Redis for the full TTL.
+- **Assuming read replicas are safe for immediate cache-miss refills:** One service calls `DEL` right after primary commit. Another service immediately reads a `200 ms`-lagging replica to refill Redis. This locks the stale replica row into Redis for the full TTL.
 
 ## Failure Scenarios
 
@@ -355,7 +419,8 @@ If you call <code>DEL</code> or <code>SET</code> before <code>COMMIT</code>, any
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — Slow reader / lagging replica resurrection.</strong></p>
-    <p>Because <code>DEL</code> leaves the Redis slot empty, there is no version barrier stopping an in-flight slow reader (which read <code>v1</code> before the commit or from a lagging replica) from executing <code>SET key v1 EX 3600</code> after the writer finishes. Defending against this requires monotonic version checks (Lua CAS + versioned tombstones), lease tokens, or primary-pinned refills.</p>
+    <p><strong>The gap:</strong> <code>DEL</code> leaves the Redis slot empty, so there is no version barrier. An in-flight slow reader (which read <code>v1</code> before the commit or from a lagging replica) can execute <code>SET key v1 EX 3600</code> after the writer finishes.</p>
+    <p><strong>The defense:</strong> use monotonic version checks (Lua CAS + versioned tombstones), lease tokens, or primary-pinned refills.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -369,7 +434,7 @@ If you call <code>DEL</code> or <code>SET</code> before <code>COMMIT</code>, any
     <ul>
       <li><strong>Explicit deletion:</strong> <code>200 edits/s × 1,500 keys = 300,000 DEL ops/second</code> (plus maintaining reverse-index sets of 1,500 keys per seller).</li>
       <li><strong>Epoch indirection (<code>INCR seller:88:epoch</code>):</strong> Only <code>200 INCR ops/second</code>—a <strong>1,500× write reduction</strong>.</li>
-      <li><strong>Main trade-off:</strong> Reads must resolve the current epoch first (adding 1 lookup unless pipelined/cached in L1), and orphaned views under older epochs remain in RAM until their TTL expires or LRU evicts them.</li>
+      <li><strong>Main trade-off:</strong> Reads must resolve the current epoch first, adding 1 lookup unless pipelined/cached in L1. Orphaned views under older epochs also remain in RAM until their TTL expires or LRU evicts them.</li>
     </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
@@ -394,7 +459,7 @@ If you call <code>DEL</code> or <code>SET</code> before <code>COMMIT</code>, any
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>The issue is an <strong>asynchronous invalidation race against Read-Your-Own-Writes (RYOW)</strong>: the browser's redirect hits the API in ~20 ms before Debezium's 150 ms WAL-to-Redis pipeline finishes.</p>
     <ul>
-      <li><strong>Fix 1 (Synchronous fast-path best-effort invalidation + versioned tombstone):</strong> Keep CDC as the guaranteed safety net, and also emit a fast non-blocking or fire-and-forget monotonic tombstone/invalidate from the API right after commit (cutting typical invalidation lag from 150 ms to ~2 ms).</li>
+      <li><strong>Fix 1 (Synchronous fast-path best-effort invalidation + versioned tombstone):</strong> Keep CDC as the guaranteed safety net. Also emit a fast non-blocking or fire-and-forget monotonic tombstone/invalidate from the API right after commit. This cuts typical invalidation lag from 150 ms to ~2 ms.</li>
       <li><strong>Fix 2 (Short-lived RYOW bypass token):</strong> On mutation, set a short-lived cookie/header (e.g. <code>ryow_until=now+2s</code> or expected <code>minVersion</code>). For that single user over the next 2 seconds, reads bypass stale L1/L2 versions older than <code>minVersion</code> and fall back directly to the primary DB.</li>
     </ul>
   </ExpandableAnswer>

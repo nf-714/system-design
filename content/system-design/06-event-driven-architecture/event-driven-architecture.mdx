@@ -24,7 +24,9 @@ After completing this lesson, you will be able to:
 
 In traditional request-driven systems, services coordinate synchronously: when Checkout completes a purchase, it issues REST or gRPC calls to Inventory, Billing, Loyalty, Fraud, and Email sequentially. As the company grows, that Checkout endpoint accumulates a brittle chain of tight runtime dependencies—if Loyalty slows down or Email crashes, Checkout latency spikes or fails altogether.
 
-**Event-Driven Architecture (EDA)** inverts that coupling. Instead of commanding downstream services what to do synchronously, a producer emits immutable **domain facts** (*what happened*, such as `OrderPlaced` or `PaymentCaptured`) onto an event bus. Any number of downstream consumers subscribe independently at their own pace. Yet without rigorous atomicity guarantees, schema contracts, and workflow observability, event-driven architectures quickly degrade into missing events ("ghost writes") and unmaintainable "distributed pinball machines."
+**Event-Driven Architecture (EDA)** inverts that coupling. A producer no longer commands downstream services what to do synchronously. Instead it emits immutable **domain facts** (*what happened*, such as `OrderPlaced` or `PaymentCaptured`) onto an event bus. Any number of downstream consumers subscribe independently at their own pace.
+
+Yet this needs rigorous atomicity guarantees, schema contracts, and workflow observability. Without them, event-driven architectures quickly degrade into missing events ("ghost writes") and unmaintainable "distributed pinball machines."
 
 ## The Problem Before the Solution
 
@@ -37,9 +39,9 @@ await kafka.publish("orders.placed", evt);  // Commit 2: Kafka Broker
 
 At low traffic during QA testing, both lines succeed within milliseconds. Under production concurrency, this **dual-write** across two independent systems (without distributed two-phase commit) fails in two catastrophic ways:
 
-1. **Silent dropped events (DB succeeds, broker fails):** The Order Service commits `order #8841` to PostgreSQL, then experiences a pod OOM crash, GC pause, or brief Kafka leader election timeout right before `kafka.publish` executes. The customer's order exists in the database—**but Warehouse Fulfillment and Email Confirmation never hear about it**.
-2. **Ghost events (Broker succeeds, DB rolls back):** If the developer reverses the order (`kafka.publish` first, then `db.insert`), a downstream constraint error (`UNIQUE` violation or deadlock) rolls back the PostgreSQL transaction *after* the `OrderPlaced` event already shipped warehouse inventory and charged a credit card for an order that doesn't exist!
-3. **Synchronous callback coupling:** Even when events publish reliably, teams often emit bare IDs (`{ orderId: "8841" }`), forcing 6 downstream microservices to immediately fire 6 synchronous `GET /orders/8841` callbacks right back at the Order database during peak spikes—defeating temporal decoupling entirely!
+1. **Silent dropped events (DB succeeds, broker fails):** The Order Service commits `order #8841` to PostgreSQL. Then it hits a pod OOM crash, GC pause, or brief Kafka leader election timeout right before `kafka.publish` executes. The customer's order exists in the database, **but Warehouse Fulfillment and Email Confirmation never hear about it**.
+2. **Ghost events (Broker succeeds, DB rolls back):** Suppose the developer reverses the order (`kafka.publish` first, then `db.insert`). A downstream constraint error (`UNIQUE` violation or deadlock) rolls back the PostgreSQL transaction. By then the `OrderPlaced` event has *already* shipped warehouse inventory and charged a credit card for an order that doesn't exist!
+3. **Synchronous callback coupling:** Even when events publish reliably, teams often emit bare IDs (`{ orderId: "8841" }`). This forces 6 downstream microservices to immediately fire 6 synchronous `GET /orders/8841` callbacks right back at the Order database during peak spikes. That defeats temporal decoupling entirely!
 
 Solving these issues requires making state updates and event emission **atomically consistent** via the **Transactional Outbox**, while carefully designing event payloads and schemas.
 
@@ -59,17 +61,50 @@ Because you cannot atomically commit to both PostgreSQL and Kafka without expens
 
 1. **Atomic Local Commit:** Inside `BEGIN ... COMMIT`, the service writes business rows (`INSERT INTO orders ...`) **and** writes an event row into an `outbox_events` table in the **exact same database**. Either both commit together or both roll back together—zero ghost events, zero lost events.
 2. **Asynchronous Relay (Two Options):**
-   - **Polling Publisher:** A background relay worker periodically queries `SELECT * FROM outbox_events WHERE published_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED`, publishes to Kafka, and marks rows published or deletes them. Simple to deploy, works on any SQL DB, but adds continuous polling queries, index bloat, and `50–500 ms` polling lag.
+   - **Polling Publisher:** A background relay worker periodically queries `SELECT * FROM outbox_events WHERE published_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED`. It publishes to Kafka, then marks rows published or deletes them.
+     - **Pros:** simple to deploy, works on any SQL DB.
+     - **Cons:** adds continuous polling queries, index bloat, and `50–500 ms` polling lag.
    - **Change Data Capture (CDC) via Transaction Log Tailing:** Tools like **Debezium** connect as a logical replication consumer to PostgreSQL's Write-Ahead Log (WAL) or MySQL's binlog. Every committed `INSERT` into `outbox_events` streams sequentially out of the WAL to Kafka in `5–25 ms` with **zero `SELECT` polling load** on your transactional tables!
 
 <Callout type="important" title="Outbox Guarantees At-Least-Once, Not Exactly-Once">
-Whether you use polling or Debezium CDC, if the relay crashes *after* publishing an event to Kafka but *before* committing its WAL LSN offset (or deleting the outbox row), it will re-publish the exact same <code>event_id</code> on restart. Downstream consumers MUST always stay <strong>idempotent</strong> by deduplicating on <code>event_id</code>.
+This applies whether you use polling or Debezium CDC. Suppose the relay crashes *after* publishing an event to Kafka but *before* committing its WAL LSN offset (or deleting the outbox row). It will re-publish the exact same <code>event_id</code> on restart. Downstream consumers MUST always stay <strong>idempotent</strong> by deduplicating on <code>event_id</code>.
 </Callout>
+
+```pixel
+title: Saving and announcing in one step
+s = server 0,0.8 Order service
+d = db 1.6,0 Orders table
+o = log 1.6,1.8 Outbox table {0/4}
+r = server 3,1.8 Relay
+b = queue 4,0.6 Broker {0/4}
+s -- d
+s -- o
+o -- r
+r -- b
+# Two separate steps are risky | The service saves the order, then crashes before telling anyone. Shipping never hears about it.
+s > d: save order
+@d ok "order 5"
+@s off "crashed"
+@b bad "never told"
+# Write both in one transaction | The event goes into an outbox table in the same database. Both are saved, or neither is.
+@s ok "one transaction"
+@b none ""
+s > d: order 5 !ok
++ s > o: "order 5 placed" !ok
+@o ok "" 1
+# A relay delivers it | A separate process reads the outbox and sends events to the broker, retrying until it works.
+o > r: order 5 placed
+r > b: order 5 placed !ok
+@b ok "" 1
+# It may send twice | If the relay crashes after sending, it will send again. So consumers must ignore repeats.
+r > b: order 5 again !warn
+@b warn "ignore repeats" 2
+```
 
 ### Choreography vs. Orchestration
 
 - **Choreography:** Services react autonomously to domain events without a central coordinator (`OrderPlaced -> InventoryReserved -> PaymentCaptured -> ShipmentScheduled`). Excellent for simple, loosely coupled fan-out (e.g., triggering Analytics, Audit, Search Indexing, and Notifications independently). Dangerous when multi-step workflows need complex branching, timeouts, and Saga compensation—debugging turns into tracing scattered rules across 8 repositories.
-- **Orchestration:** A dedicated workflow orchestrator (e.g., Temporal or an explicit Checkout Saga Coordinator) listens to events/replies and issues explicit commands for complex multi-step state machines, while using choreography for peripheral side effects.
+- **Orchestration:** A dedicated workflow orchestrator (e.g., Temporal or an explicit Checkout Saga Coordinator) listens to events/replies. It issues explicit commands for complex multi-step state machines, while using choreography for peripheral side effects.
 
 ### Schema Evolution Without Lockstep Deploys
 
@@ -114,12 +149,15 @@ Trace a resilient **Transactional Outbox + CDC + ECST** order flow end to end:
 
 1. **Client submits `POST /orders`:** The Order Service opens a single PostgreSQL ACID transaction (`BEGIN`).
 2. **Dual write inside one ACID boundary:** The Order Service executes `INSERT INTO orders (...)` and `INSERT INTO outbox_events (event_id, aggregate_id, event_type, schema_version, payload)` inside that same transaction, then commits (`COMMIT`). Notice `outbox_events` carries a self-contained **ECST payload** (`items`, `totalCents`, `currency`, `userId`) validated against Schema Registry v1.
-3. **Zero-query WAL capture:** PostgreSQL writes both inserts sequentially to its Write-Ahead Log (WAL). Debezium streams the WAL over a logical replication slot, filters for `outbox_events` inserts, applies its `EventRouter` transform (mapping `aggregate_id` -> Kafka partition key so all events for the same order preserve order!), attaches headers (`event_id`, `schema_version`), and produces durably (`acks=all`) to Kafka topic `orders.events.v1`.
+3. **Zero-query WAL capture:** PostgreSQL writes both inserts sequentially to its Write-Ahead Log (WAL). Debezium then:
+   - Streams the WAL over a logical replication slot and filters for `outbox_events` inserts.
+   - Applies its `EventRouter` transform, mapping `aggregate_id` -> Kafka partition key so all events for the same order preserve order!
+   - Attaches headers (`event_id`, `schema_version`) and produces durably (`acks=all`) to Kafka topic `orders.events.v1`.
 4. **Independent consumer fan-out:**
    - **Search Service** updates its local OpenSearch index directly from the ECST payload (zero callback to Order Service).
    - **Analytics Service** streams records into ClickHouse/Iceberg for near-real-time revenue dashboards.
-   - **Checkout Orchestrator** (or Choreography saga workers) reserves inventory and triggers payment capture, recording `event_id` inside a local `processed_events` table in the same DB transaction as its state update to enforce strict idempotency.
-5. **Outbox lifecycle cleanup:** Because Kafka holds durable history (`7–30 days`), a scheduled partition manager drops older hourly `outbox_events` partitions only *after* checking that Debezium's confirmed replication slot LSN has safely passed that partition's creation time.
+   - **Checkout Orchestrator** (or Choreography saga workers) reserves inventory and triggers payment capture. It records `event_id` inside a local `processed_events` table in the same DB transaction as its state update, to enforce strict idempotency.
+5. **Outbox lifecycle cleanup:** Kafka holds durable history (`7–30 days`), so a scheduled partition manager can drop older hourly `outbox_events` partitions. It does so only *after* checking that Debezium's confirmed replication slot LSN has safely passed that partition's creation time.
 
 ## Architecture Diagram
 
@@ -147,6 +185,7 @@ sequenceDiagram
   Kafka-->>CDC: "Broker ACK"
   CDC->>PG: "Confirm Replication Slot LSN Flush"
 ```
+
 </ArchitectureDiagram>
 
 Next, examine the full **Event-Driven Microservices Mesh** combining Schema Registry contracts, ECST fan-out, and Saga orchestration vs. choreography:
@@ -181,7 +220,12 @@ flowchart LR
 
 - **Communication patterns:** Commands (`POST /orders`) remain synchronous only to the authoritative owner; cross-domain propagation uses asynchronous keyed pub/sub (`orders.events.v1`).
 - **Scaling behavior:** Adding a new Fraud Detection or Fraud ML Feature consumer requires **zero code changes** to the Order Service—just deploy a new Kafka consumer group reading `orders.events.v1`.
-- **Failure behavior:** If Kafka becomes unavailable for 10 minutes, `POST /orders` still commits cleanly into PostgreSQL (`orders + outbox_events`), Debezium pauses at the last unacknowledged WAL LSN, and once Kafka recovers, Debezium catches up seamlessly from the WAL. **Critical operational risk:** if Debezium stays offline for hours while PostgreSQL holds an inactive logical replication slot, un-recycled WAL segments can fill the PostgreSQL primary disk! Monitor replication slot lag (`pg_replication_slots`) aggressively with hard alerts.
+- **Failure behavior:** If Kafka becomes unavailable for 10 minutes:
+  - `POST /orders` still commits cleanly into PostgreSQL (`orders + outbox_events`).
+  - Debezium pauses at the last unacknowledged WAL LSN.
+  - Once Kafka recovers, Debezium catches up seamlessly from the WAL.
+
+  **Critical operational risk:** suppose Debezium stays offline for hours while PostgreSQL holds an inactive logical replication slot. Un-recycled WAL segments can fill the PostgreSQL primary disk! Monitor replication slot lag (`pg_replication_slots`) aggressively with hard alerts.
 
 ## Engineering Trade-Offs
 
@@ -202,9 +246,11 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified production architecture (Debezium Outbox Pattern & Netflix / Shopify):** Debezium's **Outbox Event Router** (`io.debezium.transforms.outbox.EventRouter`) is widely used across fintech and e-commerce platforms (such as **Shopify** and **Wix**) to publish reliable domain events directly from MySQL binlogs and PostgreSQL WAL without coupling HTTP endpoints to Kafka broker availability.
-- **Verified failure incident pattern (PostgreSQL WAL Disk Exhaustion):** Multiple public postmortems (including engineering blogs from **GitLab** and **Zalando**) highlight the danger of orphaned PostgreSQL logical replication slots when a CDC consumer disconnects—PostgreSQL retains every WAL file until consumed, filling primary disks to 100% if `max_slot_wal_keep_size` and slot-lag alerts are absent.
-- **Teaching simplification:** Simple diagrams depict one flat `orders.events` topic. In high-compliance production enterprises, teams often separate **internal raw CDC table streams** (which expose private database schemas) from **curated Outbox Domain Event topics** (which expose stable, versioned public contracts) so refactoring an internal column never breaks external teams.
+- **Verified production architecture (Debezium Outbox Pattern & Netflix / Shopify):** Debezium's **Outbox Event Router** (`io.debezium.transforms.outbox.EventRouter`) is widely used across fintech and e-commerce platforms (such as **Shopify** and **Wix**). It publishes reliable domain events directly from MySQL binlogs and PostgreSQL WAL without coupling HTTP endpoints to Kafka broker availability.
+- **Verified failure incident pattern (PostgreSQL WAL Disk Exhaustion):** Multiple public postmortems (including engineering blogs from **GitLab** and **Zalando**) highlight the danger of orphaned PostgreSQL logical replication slots when a CDC consumer disconnects. PostgreSQL retains every WAL file until consumed. If `max_slot_wal_keep_size` and slot-lag alerts are absent, this fills primary disks to 100%.
+- **Teaching simplification:** Simple diagrams depict one flat `orders.events` topic. In high-compliance production enterprises, teams often separate two things, so refactoring an internal column never breaks external teams:
+  - **internal raw CDC table streams**, which expose private database schemas.
+  - **curated Outbox Domain Event topics**, which expose stable, versioned public contracts.
 
 ## Code / Pseudocode Example
 
@@ -343,9 +389,14 @@ export async function handleOrderPlacedIdempotently(
 
 ### How This Code Works and Its Limitations
 
-- **Inputs & outputs:** `placeOrderWithOutbox` atomically writes the order and an ECST JSON contract into PostgreSQL; `relayOutboxBatch` claims unpublished rows without lock contention (`SKIP LOCKED`), publishes keyed by `aggregate_id`, and marks them published; `handleOrderPlacedIdempotently` deduplicates replays atomically alongside the business mutation.
+- **Inputs & outputs:**
+  - `placeOrderWithOutbox` atomically writes the order and an ECST JSON contract into PostgreSQL.
+  - `relayOutboxBatch` claims unpublished rows without lock contention (`SKIP LOCKED`), publishes keyed by `aggregate_id`, and marks them published.
+  - `handleOrderPlacedIdempotently` deduplicates replays atomically alongside the business mutation.
 - **Design rationale:** Keying Kafka messages by `aggregate_id` ensures events for the same order hit the same Kafka partition in commit order. Separating `relayOutboxBatch` inside a transaction ensures if `publishDurable` fails mid-batch, the rows unlock cleanly—while downstream `processed_events` handles any partial duplicates emitted before failure.
-- **Limitations:** In `relayOutboxBatch`, calling `publishDurable` sequentially inside a DB transaction holds row locks across network I/O; at scale, batch-produce asynchronously to Kafka (`Promise.all` per partition order) or replace polling entirely with WAL-tailing Debezium CDC so zero database locks are held during network sends. Also note `processed_events` needs TTL partitioning (e.g., 30-day partitions) so the deduplication index does not grow unboundedly.
+- **Limitations:**
+  - In `relayOutboxBatch`, calling `publishDurable` sequentially inside a DB transaction holds row locks across network I/O. At scale, batch-produce asynchronously to Kafka (`Promise.all` per partition order). Or replace polling entirely with WAL-tailing Debezium CDC, so zero database locks are held during network sends.
+  - `processed_events` needs TTL partitioning (e.g., 30-day partitions) so the deduplication index does not grow unboundedly.
 
 ## Common Mistakes and Misconceptions
 
@@ -354,15 +405,24 @@ Attaching CDC directly to your core <code>orders</code> table and sharing that r
 </Warning>
 
 - **Assuming the Transactional Outbox delivers "exactly once":** Outbox + CDC guarantees **at-least-once** emission (`0` lost events), *not* exactly-once! Crash windows between broker ACK and offset/row update will emit duplicates; idempotency at the consumer is still mandatory.
-- **Forgetting `max_slot_wal_keep_size` with PostgreSQL CDC:** Leaving an abandoned Debezium replication slot on a primary database causes PostgreSQL to accumulate WAL segments indefinitely until the primary disk hits 100% and halts all production writes.
-- **Choreographing complex multi-step business sagas blindly:** Pure choreography scales nicely for decoupled observers (Search, Analytics, Email), but encoding a 7-step checkout/refund state machine via scattered `if event == X emit Y` handlers creates circular loops and impossible debugging. Use explicit orchestration for core multi-step state machines.
-- **Publishing thin Event Notifications for high-fan-out bursts:** If 10 downstream services immediately call `GET /orders/{id}` upon receiving `{ orderId }`, a 5,000 orders/s burst instantly generates `50,000 QPS` of synchronous read amplification right against the Order DB! Prefer ECST payloads for high-fan-out consumers.
+- **Forgetting `max_slot_wal_keep_size` with PostgreSQL CDC:** Leaving an abandoned Debezium replication slot on a primary database causes PostgreSQL to accumulate WAL segments indefinitely. Eventually the primary disk hits 100% and halts all production writes.
+- **Choreographing complex multi-step business sagas blindly:** Pure choreography scales nicely for decoupled observers (Search, Analytics, Email). But encoding a 7-step checkout/refund state machine via scattered `if event == X emit Y` handlers creates circular loops and impossible debugging. Use explicit orchestration for core multi-step state machines.
+- **Publishing thin Event Notifications for high-fan-out bursts:** Suppose 10 downstream services immediately call `GET /orders/{id}` upon receiving `{ orderId }`. A 5,000 orders/s burst instantly generates `50,000 QPS` of synchronous read amplification right against the Order DB! Prefer ECST payloads for high-fan-out consumers.
 
 ## Failure Scenarios
 
-1. **Orphaned CDC Replication Slot Disk Outage:** A staging or crashed Debezium connector stops acknowledging WAL LSNs for 6 hours during peak traffic (`13.5 MB/s` WAL = `~291 GB` retained WAL), exhausting the PostgreSQL SSD and crashing the primary database! **Mitigation:** Configure PostgreSQL `max_slot_wal_keep_size` (e.g., `50 GB`), alert aggressively on slot lag bytes (`pg_wal_lsn_diff`), and preserve a secondary fallback recovery path (rebuilding from outbox/snapshot if slot invalidates).
-2. **Broken Schema Deployment ("Poison Schema"):** A producer deploys a breaking rename (`totalCents` -> `amountCents`) without bumping the version or passing CI Schema Registry checks. Every downstream consumer fails deserialization simultaneously! **Mitigation:** Block CI merges via Schema Registry compatibility verification (`BACKWARD` / `FULL_TRANSITIVE`), maintain dual-write compatibility windows across major versions, and isolate bad events to DLQs.
-3. **Outbox Table Autovacuum Freeze Under Polling:** High-throughput polling relays updating/deleting millions of outbox rows per day accumulate heavy table bloat, degrading `SELECT ... LIMIT 100` from `1 ms` to `800 ms`. **Mitigation:** Partition `outbox_events` by hour (`RANGE (created_at)`) and execute instant `DROP TABLE` on confirmed partitions, or rely on WAL-tailing CDC where rows never require `UPDATE` cycles.
+1. **Orphaned CDC Replication Slot Disk Outage:**
+   - **Cause:** a staging or crashed Debezium connector stops acknowledging WAL LSNs for 6 hours during peak traffic (`13.5 MB/s` WAL = `~291 GB` retained WAL).
+   - **Effect:** this exhausts the PostgreSQL SSD and crashes the primary database!
+   - **Mitigation:** Configure PostgreSQL `max_slot_wal_keep_size` (e.g., `50 GB`) and alert aggressively on slot lag bytes (`pg_wal_lsn_diff`). Preserve a secondary fallback recovery path (rebuilding from outbox/snapshot if slot invalidates).
+2. **Broken Schema Deployment ("Poison Schema"):**
+   - **Cause:** a producer deploys a breaking rename (`totalCents` -> `amountCents`) without bumping the version or passing CI Schema Registry checks.
+   - **Effect:** every downstream consumer fails deserialization simultaneously!
+   - **Mitigation:** Block CI merges via Schema Registry compatibility verification (`BACKWARD` / `FULL_TRANSITIVE`), maintain dual-write compatibility windows across major versions, and isolate bad events to DLQs.
+3. **Outbox Table Autovacuum Freeze Under Polling:**
+   - **Cause:** high-throughput polling relays updating/deleting millions of outbox rows per day accumulate heavy table bloat.
+   - **Effect:** `SELECT ... LIMIT 100` degrades from `1 ms` to `800 ms`.
+   - **Mitigation:** Partition `outbox_events` by hour (`RANGE (created_at)`) and execute instant `DROP TABLE` on confirmed partitions. Or rely on WAL-tailing CDC, where rows never require `UPDATE` cycles.
 
 ## Knowledge Checks
 
@@ -393,7 +453,7 @@ Attaching CDC directly to your core <code>orders</code> table and sharing that r
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Event Notification</strong> sends only a minimal pointer (e.g., <code>{`{ orderId: "8841" }`}</code>), forcing all 8 downstream services to issue synchronous HTTP/gRPC callbacks (<code>GET /orders/8841</code>) to retrieve order attributes. During a flash sale, every single order multiplies into 8 simultaneous read queries against the Order Service and its database—re-coupling availability and risking cascading overload.</p>
-    <p><strong>ECST</strong> embeds the needed state snapshot directly inside the event payload so consumers operate purely from local materialized state—remaining completely available even if the Order Service suffers downtime, at the cost of larger network/broker payloads and eventual consistency.</p>
+    <p><strong>ECST</strong> embeds the needed state snapshot directly inside the event payload, so consumers operate purely from local materialized state. They remain completely available even if the Order Service suffers downtime. The cost is larger network/broker payloads and eventual consistency.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -420,8 +480,14 @@ Attaching CDC directly to your core <code>orders</code> table and sharing that r
   prompt="Your company uses PostgreSQL + Debezium CDC on an outbox table. Overnight, the Debezium Kafka Connect cluster loses credentials and stalls for 8 hours while traffic keeps flowing normally. What critical database risk emerges, and what two safeguards prevent a total outage?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p><strong>Critical risk: Primary PostgreSQL disk exhaustion from retained WAL segments.</strong> Because PostgreSQL logical replication slots prevent the database from recycling WAL files until Debezium confirms the LSN has been consumed, 8 hours of busy writes will accumulate tens or hundreds of gigabytes of un-recycled WAL files until the primary disk reaches 100% and halts all writes.</p>
-    <p><strong>Safeguards:</strong> (1) Set PostgreSQL <code>max_slot_wal_keep_size</code> so Postgres automatically invalidates an abandoned slot before disk exhaustion kills the primary database; (2) configure paging alerts on <code>pg_replication_slots</code> retained WAL bytes well ahead of that cap; and (3) retain outbox partition backups temporarily (e.g., 24h) so if a slot ever invalidates, a one-off polling backfill can safely recover unpublished outbox rows.</p>
+    <p><strong>Critical risk: Primary PostgreSQL disk exhaustion from retained WAL segments.</strong></p>
+    <p>PostgreSQL logical replication slots prevent the database from recycling WAL files until Debezium confirms the LSN has been consumed. So 8 hours of busy writes will accumulate tens or hundreds of gigabytes of un-recycled WAL files. Eventually the primary disk reaches 100% and halts all writes.</p>
+    <p><strong>Safeguards:</strong></p>
+    <ol>
+      <li>Set PostgreSQL <code>max_slot_wal_keep_size</code> so Postgres automatically invalidates an abandoned slot before disk exhaustion kills the primary database.</li>
+      <li>Configure paging alerts on <code>pg_replication_slots</code> retained WAL bytes well ahead of that cap.</li>
+      <li>Retain outbox partition backups temporarily (e.g., 24h). If a slot ever invalidates, a one-off polling backfill can then safely recover unpublished outbox rows.</li>
+    </ol>
   </ExpandableAnswer>
 </PracticeQuestion>
 

@@ -22,7 +22,9 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-In Lesson 2, we saw that Dependency Inversion (DIP) puts interfaces between business logic and infrastructure. However, simply slapping an `interface` keyword above a database driver or payment SDK does not create a good abstraction. If your `StorageInterface` exposes AWS S3 bucket ACL flags, ETag quoting quirks, and raw HTTP `403` SDK errors, callers are still tightly coupled to S3—you only added an extra layer of indirection without gaining portability or clarity.
+In Lesson 2, we saw that Dependency Inversion (DIP) puts interfaces between business logic and infrastructure. However, simply slapping an `interface` keyword above a database driver or payment SDK does not create a good abstraction.
+
+Suppose your `StorageInterface` exposes AWS S3 bucket ACL flags, ETag quoting quirks, and raw HTTP `403` SDK errors. Callers are still tightly coupled to S3. You only added an extra layer of indirection without gaining portability or clarity.
 
 An **abstraction** earns its complexity only when it hides messy operational mechanics behind a clean, stable **contract**. In production systems, the quality of your interface seams determines whether swapping storage backends, failing over between third-party vendors, or running deterministic unit tests takes ten minutes or three painful sprints.
 
@@ -40,17 +42,47 @@ interface S3Wrapper {
 Six months later, three real production problems expose how shallow and leaky this abstraction is:
 
 1. **Vendor lock-in inside business logic:** Twenty services build S3 `Bucket` strings, S3-specific `ACL: "private"` enums, and catch `err.Code === "NoSuchKey"` directly inside billing, export, and avatar handlers. Migrating EU tenant blobs to Google Cloud Storage or Cloudflare R2 requires editing all twenty services.
-2. **OOM crashes on large files:** Because `putObject` and `getObject` accept and return full `Buffer` objects in RAM rather than streams, 40 concurrent downloads of 200 MB PDFs spike pod memory by `8 GB` and trigger Kubernetes `OOMKilled` crashes.
-3. **Fake vs. production drift:** Engineers build a fast `MockS3Wrapper` for unit tests that stores `Map<string, Buffer>` and throws `new Error("missing")`—missing S3's conditional overwrite semantics (`If-None-Match`), causing an unexpected race bug in production when two workers write the same export key simultaneously.
+2. **OOM crashes on large files:** `putObject` and `getObject` accept and return full `Buffer` objects in RAM rather than streams. So 40 concurrent downloads of 200 MB PDFs spike pod memory by `8 GB` and trigger Kubernetes `OOMKilled` crashes.
+3. **Fake vs. production drift:** Engineers build a fast `MockS3Wrapper` for unit tests that stores `Map<string, Buffer>` and throws `new Error("missing")`. It misses S3's conditional overwrite semantics (`If-None-Match`). This causes an unexpected race bug in production when two workers write the same export key simultaneously.
 
 ## First-Principles Explanation
 
 ### Deep vs. Shallow Abstractions
 
-Computer scientist John Ousterhout (*A Philosophy of Software Design*) models an abstraction as a rectangle whose **top edge** is its interface (cognitive cost for callers) and whose **area** is the functionality implemented underneath:
+Computer scientist John Ousterhout (*A Philosophy of Software Design*) models an abstraction as a rectangle:
+
+- Its **top edge** is its interface (cognitive cost for callers).
+- Its **area** is the functionality implemented underneath.
 
 - **Deep Abstraction:** Narrow, intuitive interface hiding substantial real complexity (for example, `ObjectStore.putIfAbsent(key, stream, opts)` hiding multipart chunking, exponential retries, SigV4 auth, checksums, and error normalization).
 - **Shallow Abstraction:** Complex or noisy interface hiding almost nothing (for example, `UserRepo.findBySqlWhereClause(sql: string)` or a 1-line wrapper mirroring every SDK parameter verbatim). Shallow abstractions add indirection *without* reducing complexity.
+
+```pixel
+title: A small door to a big room
+c = client 0,1 Caller
+s = gate 1.6,0 Shallow module
+d = gate 1.6,2 Deep module
+sh = stack 3.2,0.2 Hidden work {1/7}
+dh = stack 3.2,2.2 Hidden work {7/7}
+c -- s
+c -- d
+s -- sh
+d -- dh
+# Shallow | Many methods, and each one does almost nothing. You still have to understand everything.
+c > s: open, seek, lock...
+@s warn "10 methods"
+@sh warn "very little" 1
+# Deep | One simple call hides a lot: retries, caching, and cleanup.
+c > d: save(file)
+@d ok "1 method"
+@dh ok "a lot" 7
+# Change what is behind the door | Swap the storage engine. Callers of the deep module never notice.
+@dh accent "all new inside"
+@c ok "no change"
+# Leaking breaks it | If save() also asks callers for a disk block number, the door shows the room. Now they depend on the inside again.
+@d bad "asks block no."
+@c bad "must know inside"
+```
 
 ### Anatomy of a Production-Grade Contract
 
@@ -59,7 +91,7 @@ Every boundary interface communicating across process, disk, or network boundari
 1. **Domain-Owned Language:** Parameters and return types use your system's concepts (`BlobKey`, `PutOptions`, `BlobMetadata`), never vendor jargon (`Bucket`, `ETag`, `DynamoAttributeValue`).
 2. **Normalized Error Taxonomy:** Infrastructure adapters catch vendor-specific errors (`NoSuchKey`, `ECONNRESET`, HTTP `429`, HTTP `412`) and map them into clean domain outcomes (`BlobNotFoundError`, `BlobPreconditionFailedError`, `BlobTransientError`). Callers decide retry vs. user `404` based on domain semantics, not vendor strings.
 3. **Resource & Operational Controls:** Network/disk ports should accept an optional `AbortSignal` (or `Context` deadline) and stream large payloads rather than assuming infinite RAM or infinite wait times.
-4. **Anti-Corruption Layer (ACL):** Positioned right at external integration boundaries (payment PSPs, legacy SOAP APIs, webhook schemas), an ACL translates external messy payloads and weird enums into pure, validated domain types before they enter your core services.
+4. **Anti-Corruption Layer (ACL):** Positioned right at external integration boundaries (payment PSPs, legacy SOAP APIs, webhook schemas). An ACL translates external messy payloads and weird enums into pure, validated domain types before they enter your core services.
 
 <Callout type="important" title="The Rule of Three for Internal Abstractions">
 Do not create an interface for every pure internal helper class with only one implementation and no external I/O. Wait until (a) the seam crosses an external I/O, clock, or randomness boundary, or (b) you have 2–3 genuine behavioral variants (Rule of Three). Over-abstracting stable internal logic makes debugging harder without improving flexibility.
@@ -67,7 +99,7 @@ Do not create an interface for every pure internal helper class with only one im
 
 ### Preventing Fake Drift With Contract Test Suites
 
-In-memory fakes make unit tests fast, but if a fake silently behaves differently from PostgreSQL or S3 on edge cases (like empty keys, concurrent `If-None-Match` conflicts, or missing keys), your tests pass while production corrupts data.
+In-memory fakes make unit tests fast. But a fake may silently behave differently from PostgreSQL or S3 on edge cases (like empty keys, concurrent `If-None-Match` conflicts, or missing keys). Then your tests pass while production corrupts data.
 
 A **Contract Test Suite** is a shared parameterized test function `runBlobStoreContractTests(createStore)` executed against *both* `InMemoryBlobStore` (on every commit in milliseconds) and `S3BlobStore` / `LocalStack` (in CI integration runs). Both implementations must satisfy identical assertions for missing reads, conditional writes, cancellations, and error classes.
 
@@ -79,7 +111,7 @@ Let's quantify both the **memory hazard** of poorly designed buffer interfaces a
 Suppose an API server with a **1 GB RAM limit** (leaving ~600 MB usable heap after Node/V8 baseline) handles export downloads of **150 MB** archive files at **10 concurrent requests**.
 
 - **Buffered interface (`get(key): Promise<Buffer>`):** All 10 downloads materialize `150 MB` simultaneously in memory before writing to the HTTP socket (`10 × 150 MB = 1,500 MB`). Heap overflows immediately -> `OOMKilled` pod crash loops!
-- **Streaming interface (`getStream(key): Promise<ReadableStream<Uint8Array>>`):** Each request streams `64 KB` chunks from storage directly to the client response socket (`10 × 64 KB = 640 KB` total buffer memory)—reducing memory pressure by over **2,300×** while also dropping Time-to-First-Byte (`TTFB`).
+- **Streaming interface (`getStream(key): Promise<ReadableStream<Uint8Array>>`):** Each request streams `64 KB` chunks from storage directly to the client response socket (`10 × 64 KB = 640 KB` total buffer memory). This reduces memory pressure by over **2,300×** while also dropping Time-to-First-Byte (`TTFB`).
 </WorkedExample>
 
 <Calculation title="Memory Footprint & Error Mapping Blast Radius" summary="1,500 MB OOM -> 0.64 MB streaming · 20 callers -> 1 ACL seam">
@@ -99,7 +131,11 @@ Suppose an API server with a **1 GB RAM limit** (leaving ~600 MB usable heap aft
 Follow these five steps when designing an interface seam around any external resource or complex subsystem:
 
 1. **Define Caller Intent First:** Ask what the domain service actually needs (`putIfAbsent`, `getStream`, `delete`), not what methods the underlying SDK happens to export.
-2. **Design a Minimal Typed Error Hierarchy:** Classify failures by how callers react: *not found* (show 404 or fallback), *conflict/precondition* (abort duplicate write), *invalid input* (bug, do not retry), and *transient failure* (eligible for bounded retry/circuit breaker).
+2. **Design a Minimal Typed Error Hierarchy:** Classify failures by how callers react:
+   - *not found*: show 404 or fallback.
+   - *conflict/precondition*: abort duplicate write.
+   - *invalid input*: bug, do not retry.
+   - *transient failure*: eligible for bounded retry/circuit breaker.
 3. **Bake Operational Safety Into Signatures:** Add `signal?: AbortSignal` for timeout cancellation and use streaming/pagination primitives (`AsyncIterable` / `ReadableStream`) whenever payload or row count is unbounded.
 4. **Build the Anti-Corruption Adapter:** Implement the interface in an isolated adapter module that converts domain arguments to vendor requests, wraps timeouts, and translates SDK errors into your domain error types.
 5. **Write One Shared Contract Test Suite:** Assert identical success, conflict, missing-key, and cancellation behavior across both your in-memory fake and real integration adapter.
@@ -151,8 +187,10 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry practice:** **Go's standard library** famously demonstrates deep, minimal abstractions: `io.Reader` has a single method (`Read(p []byte) (n int, err error)`), yet composes effortlessly across HTTP bodies, gzip compression, encryption ciphers, and file descriptors. In payment architectures at companies like **Shopify** and **Adyen integrations**, teams explicitly build payment **Anti-Corruption Layers** normalizing dozens of PSP status codes into uniform states (`AUTHORIZED`, `CAPTURED`, `DECLINED_SOFT`, `DECLINED_HARD`) so retry engines never branch on vendor strings.
-- **Teaching simplification vs. production reality:** Classroom diagrams often draw one abstract `DatabaseRepository` promising you can "swap PostgreSQL for MongoDB in five minutes." In reality, relational transactions, indexing models, and aggregation semantics rarely swap transparently; the primary day-to-day payoff of ports in production is **isolating business logic from external SDK churn, enabling fast in-memory contract tests, and normalizing error/timeout behavior**.
+- **Verified industry practice:**
+  - **Go's standard library** famously demonstrates deep, minimal abstractions. `io.Reader` has a single method (`Read(p []byte) (n int, err error)`), yet composes effortlessly across HTTP bodies, gzip compression, encryption ciphers, and file descriptors.
+  - In payment architectures at companies like **Shopify** and **Adyen integrations**, teams explicitly build payment **Anti-Corruption Layers**. These normalize dozens of PSP status codes into uniform states (`AUTHORIZED`, `CAPTURED`, `DECLINED_SOFT`, `DECLINED_HARD`) so retry engines never branch on vendor strings.
+- **Teaching simplification vs. production reality:** Classroom diagrams often draw one abstract `DatabaseRepository` promising you can "swap PostgreSQL for MongoDB in five minutes." In reality, relational transactions, indexing models, and aggregation semantics rarely swap transparently. The primary day-to-day payoff of ports in production is **isolating business logic from external SDK churn, enabling fast in-memory contract tests, and normalizing error/timeout behavior**.
 
 ## Code / Pseudocode Example
 
@@ -329,7 +367,9 @@ export class InMemoryBlobStore implements BlobStoragePort {
 
 - **Inputs & outputs:** `BlobStoragePort` accepts normalized domain inputs (`key`, `Uint8Array`, `PutOptions` with `ifAbsent` and `AbortSignal`) and returns normalized `BlobMetadata` or throws domain-specific exceptions (`BlobNotFoundError`, `BlobAlreadyExistsError`, `BlobTransientError`).
 - **Design rationale:** Notice how `CloudBlobAdapter.delete` normalizes S3's `NoSuchKey` into an idempotent no-op matching `InMemoryBlobStore.delete`. That eliminates subtle discrepancies between local tests and cloud behavior. Defensive byte copying (`new Uint8Array(payload)`) in `InMemoryBlobStore` prevents callers from mutating stored bytes after `put()`.
-- **Limitations:** For simplicity, this TypeScript example uses `Uint8Array` buffers; for multi-hundred-megabyte video or export blobs in production, `put` and `get` should accept and return `ReadableStream<Uint8Array>` (or `AsyncIterable<Uint8Array>`) so memory stays `O(chunkSize)` rather than `O(fileSize)`. Also, contract tests should verify both `InMemoryBlobStore` and `CloudBlobAdapter` against an emulated bucket in CI.
+- **Limitations:**
+  - For simplicity, this TypeScript example uses `Uint8Array` buffers. For multi-hundred-megabyte video or export blobs in production, `put` and `get` should accept and return `ReadableStream<Uint8Array>` (or `AsyncIterable<Uint8Array>`). Memory then stays `O(chunkSize)` rather than `O(fileSize)`.
+  - Contract tests should verify both `InMemoryBlobStore` and `CloudBlobAdapter` against an emulated bucket in CI.
 
 ## Common Mistakes and Misconceptions
 
@@ -388,7 +428,7 @@ If `BlobStoragePort` hides S3 parameter names cleanly but allows raw `S3ServiceE
   >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Anti-pattern:</strong> A <strong>leaky abstraction</strong>—PayPal and Stripe adapter internals escaped through <code>rawGatewayPayload</code>, forcing business code to parse vendor-specific strings.</p>
-    <p><strong>Refactor:</strong> Build an Anti-Corruption Layer inside each PSP adapter that translates gateway failure reasons into a closed domain enum—such as <code>DECLINED_FIXABLE</code> (expired card, insufficient funds), <code>FRAUD_BLOCKED</code>, or <code>GATEWAY_TRANSIENT</code>—so checkout workflows handle all providers uniformly.</p>
+    <p><strong>Refactor:</strong> Build an Anti-Corruption Layer inside each PSP adapter that translates gateway failure reasons into a closed domain enum. Examples are <code>DECLINED_FIXABLE</code> (expired card, insufficient funds), <code>FRAUD_BLOCKED</code>, or <code>GATEWAY_TRANSIENT</code>. Checkout workflows then handle all providers uniformly.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

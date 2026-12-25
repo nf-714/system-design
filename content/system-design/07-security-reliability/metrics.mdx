@@ -24,15 +24,21 @@ After completing this lesson, you will be able to:
 
 Structured logs record every discrete request event, making them ideal for answering *"what happened to checkout `req_9481`?"* However, scanning terabytes of JSON records to render a live 30-day graph of error rates or `p99` API latency across 200 pods is prohibitively slow and expensive.
 
-**Metrics** solve this by compressing system behavior into compact numeric **time series** updated in memory and aggregated over regular intervals. Instead of storing one record per request, a metric tracks how counters increment, how resource saturation rises and falls, and how request latencies distribute across histogram buckets—enabling sub-second dashboards and real-time threshold alerts at predictable, tiny storage footprints.
+**Metrics** solve this by compressing system behavior into compact numeric **time series** updated in memory and aggregated over regular intervals. They do not store one record per request. Instead, a metric tracks:
+
+- How counters increment.
+- How resource saturation rises and falls.
+- How request latencies distribute across histogram buckets.
+
+This enables sub-second dashboards and real-time threshold alerts at predictable, tiny storage footprints.
 
 ## The Problem Before the Solution
 
 Imagine launching a multi-pod checkout API and instrumenting it with naive monitoring habits:
 
-1. **Averaging latencies and quantiles:** Your dashboard displays `avg(response_time_ms) = 28 ms`, or takes the mean of per-pod `p99` summaries. Meanwhile, 5% of users wait `3,200 ms` on cold cache misses! Even worse, if Pod A handles 2,000 req/s at `30 ms` and Pod B handles 10 req/s at `900 ms`, averaging their `p99` values falsely reports `465 ms`!
+1. **Averaging latencies and quantiles:** Your dashboard displays `avg(response_time_ms) = 28 ms`, or takes the mean of per-pod `p99` summaries. Meanwhile, 5% of users wait `3,200 ms` on cold cache misses! Even worse, suppose Pod A handles 2,000 req/s at `30 ms` and Pod B handles 10 req/s at `900 ms`. Averaging their `p99` values falsely reports `465 ms`!
 2. **Gauge blindness between scrapes:** Tracking `db_active_connections` with a 30-second scrape misses brief 2-second pool exhaustion bursts that drop hundreds of requests between snapshots.
-3. **The midnight OOM crash (Cardinality Explosion):** An engineer adds `user_id` or raw un-templated URL paths (`/v1/orders/892104`) as a Prometheus metric label to debug VIP latency. Within 25 minutes, active time-series count shoots from 45,000 to 5.6 million—consuming over 22 GB of Go heap, crashing the Prometheus server (`OOMKilled`), and blinding on-call engineers right during peak traffic.
+3. **The midnight OOM crash (Cardinality Explosion):** An engineer adds `user_id` or raw un-templated URL paths (`/v1/orders/892104`) as a Prometheus metric label to debug VIP latency. Within 25 minutes, active time-series count shoots from 45,000 to 5.6 million. That consumes over 22 GB of Go heap and crashes the Prometheus server (`OOMKilled`). On-call engineers are blinded right during peak traffic.
 
 Solving these pitfalls requires understanding metric primitives, statistical aggregation math, and TSDB memory physics.
 
@@ -53,11 +59,43 @@ Notice the golden rule: **every distinct combination of label values creates a b
 - **Counter:** A monotonically increasing cumulative number (`http_requests_total`, `bytes_sent_total`) that resets to `0` only on process restart. Never inspect raw counter values directly; evaluate rates (`rate(http_requests_total[5m])`) which handle counter resets automatically.
 - **Gauge:** An instantaneous value that moves up or down (`in_flight_requests`, `queue_depth`, `memory_used_bytes`). Safe to `avg`, `min`, or `max` across pods, though short sub-scrape spikes require companion counters or histograms.
 - **Summary (Client-Side Quantile):** Computes `p50`/`p99` locally inside each application process. **Mathematically non-aggregatable across pods:** you cannot take `avg(p99)` or `max(p99)` across a 40-pod cluster to get true cluster-wide `p99`.
-- **Histogram (Cumulative Buckets / Exponential DDSketch):** Classifies observations into cumulative counters (`le="0.01"`, `le="0.05"`, `le="0.25"`, `le="+Inf"`), plus `_sum` and `_count`. Because every bucket is a **linear counter**, you can cleanly sum buckets across all 40 pods (`sum by (le) (rate(http_request_duration_seconds_bucket[5m]))`) and compute accurate fleet-wide `p95`/`p99` quantiles via linear interpolation—or use **OpenTelemetry Exponential / Prometheus Native Histograms** for logarithmic precision without creating 20 separate bucket series!
+- **Histogram (Cumulative Buckets / Exponential DDSketch):** Classifies observations into cumulative counters (`le="0.01"`, `le="0.05"`, `le="0.25"`, `le="+Inf"`), plus `_sum` and `_count`.
+  - Every bucket is a **linear counter**. So you can cleanly sum buckets across all 40 pods (`sum by (le) (rate(http_request_duration_seconds_bucket[5m]))`) and compute accurate fleet-wide `p95`/`p99` quantiles via linear interpolation.
+  - Or use **OpenTelemetry Exponential / Prometheus Native Histograms** for logarithmic precision without creating 20 separate bucket series!
 
 <Callout type="info" title="Two Frameworks for What to Measure: RED and USE">
 For **request-driven microservices**, apply the **RED** method: **R**ate (requests/sec), **E**rrors (failed requests/sec), and **D**uration (latency histogram). For **infrastructure resources** (CPU cores, NVMe queues, connection pools, NIC buffers), apply **USE**: **U**tilization (% busy), **S**aturation (queued work waiting), and **E**rrors (hardware/dropped packets).
 </Callout>
+
+```pixel
+title: Why you cannot average a p99
+a = server 0,0 Server A
+b = server 0,1.8 Server B
+pa = bar 1.4,0.2 A's p99 {1/8}
+pb = bar 1.4,2 B's p99 {8/8}
+w = doc 2.8,0.2 Averaged
+h = doc 2.8,2 Merged buckets
+a -- pa
+b -- pb
+pa -- w
+pb -- h
+# Two servers | A is quick and handles almost all traffic. B is slow and handles very little.
+@pa ok "10 ms" 1
+@pb bad "1,000 ms" 8
+@a none "990 requests"
+@b none "10 requests"
+# Averaging them invents a number | (10 + 1,000) / 2 = 505 ms. No user had that experience, and it ignores how many requests each server had.
+pa > w: 10
++ pb > w: 1,000
+@w bad "505 ms, wrong"
+# Keep the counts instead | A histogram stores how many requests fell into each time range. Counts can be added.
+pa > h: counts
++ pb > h: counts
+@h accent "adding counts"
+# Then work out the percentile | From the combined counts you get the real p99 for all users.
+@h ok "true p99"
+@w off "do not use"
+```
 
 ### 3. TSDB Internals: Why Series Count Drives RAM While Samples Drive Disk
 
@@ -65,12 +103,17 @@ High-performance TSDBs (Prometheus TSDB, VictoriaMetrics, Grafana Mimir) achieve
 
 - **Delta-of-delta timestamp compression:** Scrape intervals arrive predictably (`15 s`, `15 s`, `15 s`), so storing `(t_n - t_{n-1}) - (t_{n-1} - t_{n-2})` compresses most 64-bit timestamps down to **1 single bit**!
 - **XOR floating-point compression:** Consecutive metric values change slowly; XORing adjacent IEEE-754 doubles yields mostly zero bits, shrinking samples to **~1.3–2.0 bytes per sample** on disk.
-- **Why active series explode RAM:** While samples on disk are tiny, the TSDB must hold an **in-memory inverted index** (mapping every `label=value` token to posting lists of `series_id`s), a **symbol table**, and an open **head chunk buffer** for *every currently active series* (typically `~3–6 KB` of heap RAM per series, depending on label length and TSDB implementation). Creating millions of distinct series—or high **series churn** (short-lived pods or dynamic IDs cycling constantly)—exhausts RAM even before disk fills!
+- **Why active series explode RAM:** While samples on disk are tiny, the TSDB must hold these for *every currently active series*:
+  - An **in-memory inverted index** (mapping every `label=value` token to posting lists of `series_id`s).
+  - A **symbol table**.
+  - An open **head chunk buffer**.
+
+  This is typically `~3–6 KB` of heap RAM per series, depending on label length and TSDB implementation. Creating millions of distinct series exhausts RAM even before disk fills! So does high **series churn** (short-lived pods or dynamic IDs cycling constantly).
 
 ### 4. Pull (Scrape) vs. Push (OTLP / StatsD) Collection
 
 - **Pull Model (Prometheus):** Collectors discover targets via Kubernetes/Consul service discovery and scrape `/metrics` HTTP endpoints every `15–30 s`. Pull automatically detects crashed nodes (`up == 0`), provides natural scraper-side backpressure, and keeps endpoints simple and stateless.
-- **Push Model (StatsD, OTLP Push, Remote Write):** Short-lived serverless functions (AWS Lambda), ephemeral batch cron jobs, and firewalled edge agents push metrics to an OpenTelemetry Collector or StatsD daemon before exiting, avoiding missed short runs.
+- **Push Model (StatsD, OTLP Push, Remote Write):** Used by short-lived serverless functions (AWS Lambda), ephemeral batch cron jobs, and firewalled edge agents. They push metrics to an OpenTelemetry Collector or StatsD daemon before exiting, avoiding missed short runs.
 
 ## Practical Worked Examples
 
@@ -129,10 +172,13 @@ Follow these six steps to design clean, scalable metrics telemetry:
 
 1. **Standardize metric naming & units:** Use `<namespace>_<metric>_<unit>_<suffix>` (`checkout_request_duration_seconds`, `db_pool_connections_active`), sticking to base SI units (`seconds`, `bytes`) rather than mixing `ms` and `s`.
 2. **Enforce strict label cardinality budgets:** Allow low-cardinality, bounded enums (`method`, `route_template`, `status_class`, `region`, `tier`). **Ban** `user_id`, `email`, `ip`, `request_id`, `trace_id`, and raw un-parameterized URLs from metric labels (those belong in logs and traces!).
-3. **Select exact types:** Use `Counter` for totals/errors, `Gauge` for point-in-time resources, and `Histogram` (with buckets aligned to your SLO latency thresholds, e.g., `0.05`, `0.1`, `0.25`, `0.5`, `1.0`, `2.5` seconds—or Native Exponential Histograms) for durations and payload sizes.
+3. **Select exact types:**
+   - Use `Counter` for totals/errors.
+   - Use `Gauge` for point-in-time resources.
+   - Use `Histogram` for durations and payload sizes. Align its buckets to your SLO latency thresholds (e.g., `0.05`, `0.1`, `0.25`, `0.5`, `1.0`, `2.5` seconds), or use Native Exponential Histograms.
 4. **Add client-side cardinality guards & scrape relabeling:** Cap distinct label combinations inside the application SDK and use Prometheus `metric_relabel_configs` to drop runaway high-cardinality labels before ingestion into the TSDB head block.
 5. **Pre-compute expensive fleet queries with Recording Rules:** Evaluate heavy `sum(rate(...[5m]))` dashboards once every 15–30 seconds into pre-aggregated recording metrics (`job:http_requests:rate5m`) so 50 Grafana viewers don't overload the TSDB query engine.
-6. **Federation & remote-write long-term retention:** Ship compressed blocks via Remote Write to Thanos, Grafana Mimir, or VictoriaMetrics, using automated downsampling (`15s` raw -> `5m` rollup -> `1h` rollup) for cheap multi-year trend queries.
+6. **Federation & remote-write long-term retention:** Ship compressed blocks via Remote Write to Thanos, Grafana Mimir, or VictoriaMetrics. Use automated downsampling (`15s` raw -> `5m` rollup -> `1h` rollup) for cheap multi-year trend queries.
 
 ## Architecture Diagram
 
@@ -152,6 +198,7 @@ flowchart LR
   Compactor --> S3["Object Storage (13-Month Retention)"]
   Store --> Grafana["Grafana Dashboards & PromQL"]
 ```
+
 </ArchitectureDiagram>
 
 Compare the internal memory impact of **bounded vs. unbounded label schemas** inside the TSDB head block:
@@ -199,13 +246,20 @@ flowchart TD
 
 ## Real-World Engineering Context
 
-- **Verified landmark design — Gorilla TSDB (Facebook, VLDB 2015):** Demonstrated how delta-of-delta timestamp encoding plus XOR floating-point compression stores 16-byte `(timestamp, double)` points in roughly **1.37 bytes per sample** in memory—making 10+ billion time-series queries sub-second.
-- **Verified production systems — Prometheus, Thanos, and Grafana Mimir:** Single-node Prometheus vertically scales cleanly up to several million active series, while Thanos and Mimir shard ingestion horizontally across Kubernetes rings backed by object storage. Prometheus 2.40+/3.0 introduced **Native Histograms (sparse exponential buckets)** specifically to prevent multi-bucket cardinality explosions.
+- **Verified landmark design — Gorilla TSDB (Facebook, VLDB 2015):** Demonstrated how delta-of-delta timestamp encoding plus XOR floating-point compression stores 16-byte `(timestamp, double)` points in roughly **1.37 bytes per sample** in memory. This makes 10+ billion time-series queries sub-second.
+- **Verified production systems — Prometheus, Thanos, and Grafana Mimir:**
+  - Single-node Prometheus vertically scales cleanly up to several million active series.
+  - Thanos and Mimir shard ingestion horizontally across Kubernetes rings backed by object storage.
+  - Prometheus 2.40+/3.0 introduced **Native Histograms (sparse exponential buckets)** specifically to prevent multi-bucket cardinality explosions.
 - **Teaching simplification:** Our memory calculation used a clean constant `4 KB/series`. Real Prometheus head RAM varies from `~2.5 KB` to `12+ KB` per series depending on label string lengths, chunk rotation frequency, and Go garbage-collector `GOGC` headroom.
 
 ## Code / Pseudocode Example
 
-Below is TypeScript implementing a thread-safe/async-safe **`MetricsRegistry`** with **`Counter`**, **`Gauge`**, and **`Histogram`**, enforcing **label sanitization** and a **strict cardinality circuit breaker** (routing excess dynamic label combinations into `__overflow__` instead of crashing the TSDB), plus valid Prometheus exposition text formatting.
+Below is TypeScript implementing a thread-safe/async-safe **`MetricsRegistry`** with **`Counter`**, **`Gauge`**, and **`Histogram`**. It enforces:
+
+- **label sanitization**
+- A **strict cardinality circuit breaker**, routing excess dynamic label combinations into `__overflow__` instead of crashing the TSDB
+- Valid Prometheus exposition text formatting
 
 ```ts
 export type Labels = Record<string, string>;
@@ -367,7 +421,9 @@ export class HistogramMetric {
 
 - **Inputs & outputs:** Each metric class accepts bounded label dictionaries and numeric values (`inc`, `set`, `observe`), generating standard Prometheus exposition text (`_bucket`, `_sum`, `_count` lines for histograms) ready for `/metrics` scraping.
 - **Design rationale:** `CardinalityGuard` caps distinct label combinations per metric inside application memory, collapsing unexpected dynamic values into a single `__cardinality_overflow__="true"` series so an instrumentation bug alerts operators instead of OOM-crashing Prometheus.
-- **Limitations:** Histogram quantile accuracy depends on bucket spacing around your actual SLO threshold (if buckets jump from `0.1` to `1.0`, linear interpolation near `0.25` introduces error); also, aggregating `toPrometheus()` across thousands of label sets synchronously on `/metrics` allocates strings—high-QPS runtimes pre-allocate typed arrays or use Prometheus Native Histograms.
+- **Limitations:**
+  - Histogram quantile accuracy depends on bucket spacing around your actual SLO threshold. If buckets jump from `0.1` to `1.0`, linear interpolation near `0.25` introduces error.
+  - Aggregating `toPrometheus()` across thousands of label sets synchronously on `/metrics` allocates strings. High-QPS runtimes pre-allocate typed arrays or use Prometheus Native Histograms.
 
 ## Common Mistakes and Misconceptions
 
@@ -375,14 +431,20 @@ export class HistogramMetric {
 Adding <code>user_id</code>, <code>email</code>, <code>order_id</code>, or un-normalized URL paths as Prometheus labels multiplies time-series counts by millions, exhausting TSDB head memory and breaking scrapes across the entire cluster. Put high-cardinality IDs in structured logs and distributed trace attributes instead.
 </Warning>
 
-- **Using `rate()` windows shorter than `4×` the scrape interval:** At a `15 s` scrape interval, `rate(http_requests_total[15s])` contains only 0 or 1 sample deltas and returns empty gaps if a single scrape runs 200 ms late. Use at least `[1m]` or `[2m]` (`>= 4 × scrape_interval`).
+- **Using `rate()` windows shorter than `4×` the scrape interval:** At a `15 s` scrape interval, `rate(http_requests_total[15s])` contains only 0 or 1 sample deltas. It returns empty gaps if a single scrape runs 200 ms late. Use at least `[1m]` or `[2m]` (`>= 4 × scrape_interval`).
 - **Forgetting that histograms multiply series counts:** Adding 10 labels isn't 1× series—on a 14-bucket histogram, every new label value multiplies series count by **16×** (`14` buckets + `+Inf` + `_sum` + `_count`)!
 - **Pre-aggregating quantiles inside application pods:** Reporting a per-pod `Summary` `p99` gauge cannot be combined accurately across 20 pods or across multiple time windows.
 
 ## Failure Scenarios
 
-1. **Silent Scrape Timeout Cascade:** A sudden cardinality spike inflates `/metrics` HTTP response payloads from `80 KB` to `28 MB`; scraping exceeds `scrape_timeout: 10s`, so Prometheus marks targets `DOWN` (`up == 0`) right when traffic peaks. **Mitigation:** Enforce SDK cardinality guards, enable gzip scrape compression, and trim unused histogram buckets.
-2. **High Series Churn from Ephemeral Labels:** Tagging metrics with `container_id` or `job_run_uuid` in a cluster spinning up 2,000 short-lived jobs/hour creates 2,000 brand-new dead series every hour that bloat the TSDB inverted index until block compaction finishes. **Mitigation:** Strip transient pod/run IDs for batch jobs or aggregate via a stateful OTel Collector before TSDB ingestion.
+1. **Silent Scrape Timeout Cascade:**
+   - **Cause:** a sudden cardinality spike inflates `/metrics` HTTP response payloads from `80 KB` to `28 MB`, so scraping exceeds `scrape_timeout: 10s`.
+   - **Effect:** Prometheus marks targets `DOWN` (`up == 0`) right when traffic peaks.
+   - **Mitigation:** Enforce SDK cardinality guards, enable gzip scrape compression, and trim unused histogram buckets.
+2. **High Series Churn from Ephemeral Labels:**
+   - **Cause:** metrics are tagged with `container_id` or `job_run_uuid` in a cluster spinning up 2,000 short-lived jobs/hour.
+   - **Effect:** this creates 2,000 brand-new dead series every hour that bloat the TSDB inverted index until block compaction finishes.
+   - **Mitigation:** Strip transient pod/run IDs for batch jobs or aggregate via a stateful OTel Collector before TSDB ingestion.
 3. **Counter Reset Spike Without `rate()`:** Plotting raw `increase()` or subtracting samples manually during a pod deployment reads a drop from `1,000,000` to `0` as huge negative errors or distorted spikes. **Mitigation:** Always query counters with `rate()` or `increase()` and export monotonic totals properly.
 
 ## Knowledge Checks
@@ -426,7 +488,12 @@ Adding <code>user_id</code>, <code>email</code>, <code>order_id</code>, or un-no
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Root cause:</strong> An unbounded dimension entered a metric label—most commonly raw request URLs containing query parameters/UTM campaign tags (e.g., <code>path="/promo?click_id=98123"</code>), raw client IPs, or dynamic <code>campaign_id</code>/<code>user_id</code> tokens.</p>
-    <p><strong>Immediate mitigation:</strong> Add a Prometheus <code>metric_relabel_configs</code> rule with <code>action: labeldrop</code> (or drop the runaway metric name temporarily) and reload Prometheus config so the next head block stops ingesting millions of new series, then trigger a clean compaction/restart if WAL replay OOMs.</p>
+    <p><strong>Immediate mitigation:</strong></p>
+    <ol>
+      <li>Add a Prometheus <code>metric_relabel_configs</code> rule with <code>action: labeldrop</code> (or drop the runaway metric name temporarily).</li>
+      <li>Reload Prometheus config so the next head block stops ingesting millions of new series.</li>
+      <li>Trigger a clean compaction/restart if WAL replay OOMs.</li>
+    </ol>
     <p><strong>Permanent fix:</strong> Normalize HTTP paths to static route templates (<code>/promo/:slug</code>) before setting labels, add a client-side <code>CardinalityGuard</code> cap in the metrics SDK, and enforce CI/CD metric cardinality checks on staging traffic.</p>
   </ExpandableAnswer>
 </PracticeQuestion>

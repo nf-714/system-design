@@ -5,6 +5,8 @@ import rehypeSlug from "rehype-slug";
 import rehypePrettyCode from "rehype-pretty-code";
 import type { Options as PrettyCodeOptions } from "rehype-pretty-code";
 import { remarkMermaid } from "./remark-mermaid";
+import { remarkPixel } from "./remark-pixel";
+import { remarkCalculation } from "./remark-calculation";
 import { mdxComponents } from "@/components/mdx/mdx-components";
 
 const prettyCodeOptions: PrettyCodeOptions = {
@@ -21,7 +23,7 @@ const prettyCodeOptions: PrettyCodeOptions = {
 export async function renderMdxContent(source: string) {
   const { default: Content } = await evaluate(source, {
     ...(runtime as Parameters<typeof evaluate>[1]),
-    remarkPlugins: [remarkGfm, remarkMermaid],
+    remarkPlugins: [remarkGfm, remarkMermaid, remarkPixel, remarkCalculation],
     rehypePlugins: [rehypeSlug, [rehypePrettyCode, prettyCodeOptions]],
     useMDXComponents: () => mdxComponents,
   });

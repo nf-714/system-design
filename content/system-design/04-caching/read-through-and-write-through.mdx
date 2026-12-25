@@ -22,7 +22,14 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-In **Cache-Aside**, every application service explicitly checks the cache, queries the database on misses, writes back to the cache, and deletes stale keys after mutations. As organizations scale to dozens of services accessing shared entities, duplicating that orchestration logic across every service causes drift: one team forgets invalidation, another changes serialization formats, and a third skips TTL bounds.
+In **Cache-Aside**, every application service does four jobs itself:
+
+1. Explicitly checks the cache.
+2. Queries the database on misses.
+3. Writes back to the cache.
+4. Deletes stale keys after mutations.
+
+As organizations scale to dozens of services accessing shared entities, duplicating that orchestration logic across every service causes drift. One team forgets invalidation, another changes serialization formats, and a third skips TTL bounds.
 
 **Read-Through** and **Write-Through** caching invert control by turning the cache itself (or an inline data-access proxy sitting directly in front of storage) into the **single logical interface** for reads and writes. Applications read and write exclusively through the cache API, while the cache layer coordinates with the backing database via registered loader and writer adapters.
 
@@ -63,16 +70,47 @@ Write-Through rarely runs in isolation. On a cache eviction or cold startup, an 
 - **Always-warm writes:** Newly created or modified entries are immediately cached without waiting for a post-invalidation cold miss.
 - **Stronger read-after-write freshness:** Because every mutation updates the cache inline with the database commit, subsequent readers immediately see the new value (`0.8 ms`) instead of hitting invalidation cold-miss penalties.
 
+```pixel
+title: Letting the cache talk to the database
+a = server 0,0.7 App
+c = cache 1.6,0.7 Cache
+d = db 3.2,0.7 Database
+a -- c
+c -- d
+# The app sees only the cache | In this pattern your code never calls the database directly.
+@a accent "knows only cache"
+# Read-through | On a miss, the cache loads the value itself, keeps it, and returns it.
+a > c: get item 5
+c > d: load item 5 !warn
+d > c: item 5 !ok
+c > a: item 5 !ok
+@c ok "item 5"
+# Write-through | A write goes to the cache, which passes it to the database before saying "done".
+a > c: item 5 = blue
+c > d: item 5 = blue
+d > c: saved !ok
+c > a: done !ok
+@c ok "blue"
+@d ok "blue"
+# They match | Reads after a write find the new value in both places. The price is that each write waits for two stores.
+@a ok "simple code"
+@c warn "slower writes"
+```
+
 ### 4. Architectural Constraints and Trade-Offs
 
 Inline caching introduces three non-trivial costs:
 
 - **Write latency penalty:** Every write must pay **both** cache RTT and synchronous database transaction latency before acknowledging the client.
-- **No cross-store ACID two-phase commit:** Even inside one cache provider, updating RAM and committing SQL are separate actions. If you update cache memory first and the SQL transaction fails a `UNIQUE` constraint, cache holds phantom data; therefore, **commit to the database first, then update cache RAM** (with compensating `DEL` or version fencing on cache failure).
-- **Cold-write pollution:** Because *every* mutation passes through the cache, bulk inserts or cold write-once rows (such as historical order invoices) enter cache RAM and displace genuinely hot items unless filtered or written selectively.
+- **No cross-store ACID two-phase commit:** Even inside one cache provider, updating RAM and committing SQL are separate actions. If you update cache memory first and the SQL transaction fails a `UNIQUE` constraint, cache holds phantom data. Therefore, **commit to the database first, then update cache RAM** (with compensating `DEL` or version fencing on cache failure).
+- **Cold-write pollution:** *Every* mutation passes through the cache. Bulk inserts or cold write-once rows (such as historical order invoices) therefore enter cache RAM and displace genuinely hot items unless filtered or written selectively.
 
 <Callout type="note" title="Redis and Memcached Do Not Provide Read/Write-Through Natively">
-Neither Memcached nor open-source Redis embeds a built-in SQL driver to query PostgreSQL on a miss. Production teams implement Read-Through and Write-Through either by using managed inline appliances like **AWS DynamoDB Accelerator (DAX)**, distributed data grids like **Hazelcast (`MapLoader` / `MapStore`)** and **Ehcache**, or by deploying a dedicated **Data Access Layer (DAL) microservice** that exposes a unified `get`/`put` RPC over Redis + DB.
+Neither Memcached nor open-source Redis embeds a built-in SQL driver to query PostgreSQL on a miss. Production teams implement Read-Through and Write-Through in one of three ways:
+
+- Managed inline appliances like **AWS DynamoDB Accelerator (DAX)**
+- Distributed data grids like **Hazelcast (`MapLoader` / `MapStore`)** and **Ehcache**
+- A dedicated **Data Access Layer (DAL) microservice** that exposes a unified `get`/`put` RPC over Redis + DB
 </Callout>
 
 ## Practical Worked Examples
@@ -142,6 +180,7 @@ flowchart LR
   Writer -->|"2. Sync Commit First"| DB
   Writer -.->|"3. Update RAM on DB Commit"| Mem
 ```
+
 </ArchitectureDiagram>
 
 ### Architectural Breakdown
@@ -172,8 +211,8 @@ flowchart LR
 ## Real-World Engineering Context
 
 - **Verified production implementation — AWS DynamoDB Accelerator (DAX):** DAX sits directly inline in front of DynamoDB using the exact same DynamoDB SDK API calls. Read hits return in **microseconds**; read misses automatically execute Read-Through against DynamoDB; and `PutItem`/`UpdateItem`/`DeleteItem` execute **Write-Through**, persisting to DynamoDB synchronously while updating DAX's item cache before returning to the caller.
-- **Verified production implementation — JVM Data Grids (Hazelcast & Ehcache):** Financial and enterprise Java platforms embed `MapLoader` / `MapStore` (Hazelcast) or `CacheLoaderWriter` (JCache / Ehcache 3) directly inside the distributed cache nodes so application code calls `map.get(id)` and `map.put(id, val)` seamlessly without touching JDBC directly.
-- **Teaching simplification note:** In custom Node.js, Go, or Python stacks using standard Redis, "Read-Through / Write-Through" is usually implemented as a **shared internal Data Access Layer (DAL) package or gRPC repository service** rather than inside the Redis C binary itself.
+- **Verified production implementation — JVM Data Grids (Hazelcast & Ehcache):** Financial and enterprise Java platforms embed `MapLoader` / `MapStore` (Hazelcast) or `CacheLoaderWriter` (JCache / Ehcache 3) directly inside the distributed cache nodes. Application code calls `map.get(id)` and `map.put(id, val)` seamlessly without touching JDBC directly.
+- **Teaching simplification note:** In custom Node.js, Go, or Python stacks using standard Redis, "Read-Through / Write-Through" does not live inside the Redis C binary itself. It is usually implemented as a **shared internal Data Access Layer (DAL) package or gRPC repository service**.
 
 ## Code / Pseudocode Example
 
@@ -261,18 +300,22 @@ export class InlineCacheProvider<V> {
 ## Common Mistakes and Misconceptions
 
 <Warning title="Updating Cache RAM Before DB Commit in Write-Through">
-Writing to the cache first and calling the database second looks tempting ("fail fast in RAM"), but if the database rejects the transaction due to a foreign-key error, constraint check, or deadlock, you must roll back the cache—and concurrent readers who arrived during that millisecond have already read uncommitted phantom state! Always commit to the authoritative DB first.
+Writing to the cache first and calling the database second looks tempting ("fail fast in RAM"). But the database may reject the transaction due to a foreign-key error, constraint check, or deadlock. You must then roll back the cache—and concurrent readers who arrived during that millisecond have already read uncommitted phantom state!
+
+Always commit to the authoritative DB first.
 </Warning>
 
-- **Confusing Write-Through with strong cross-node linearizability:** Write-Through keeps the cache much fresher than lazy Cache-Aside, yet without version fencing or cache locks, two concurrent writes can still interleave between DB commit and cache update.
-- **Forgetting TTLs on Write-Through entries:** Even with inline updates, external admin scripts, DB migrations, or compensating `DEL` failures can leave drift; keep a sensible TTL (`5–30 minutes`) as a self-healing safety net.
+- **Confusing Write-Through with strong cross-node linearizability:** Write-Through keeps the cache much fresher than lazy Cache-Aside. Yet without version fencing or cache locks, two concurrent writes can still interleave between DB commit and cache update.
+- **Forgetting TTLs on Write-Through entries:** Even with inline updates, external admin scripts, DB migrations, or compensating `DEL` failures can leave drift. Keep a sensible TTL (`5–30 minutes`) as a self-healing safety net.
 - **Using Write-Through for high-volume write-once telemetry:** Logs, clickstream events, and archival receipts pollute RAM and evict hot user objects without ever generating read hits.
 
 ## Failure Scenarios
 
-1. **Backing Database Latency Spike Blocks All Writes:** Because Write-Through is synchronous, if PostgreSQL experiences a checkpoint stall or lock contention pushing write latency from `10 ms` to `4,000 ms`, every `put()` call inside the inline cache blocks for 4 seconds—exhausting proxy worker threads and cascading into `504 Gateway Timeout` errors across callers.
+1. **Backing Database Latency Spike Blocks All Writes:** Write-Through is synchronous, so a slow database slows every write.
+   - **Cause:** PostgreSQL experiences a checkpoint stall or lock contention, pushing write latency from `10 ms` to `4,000 ms`.
+   - **Effect:** every `put()` call inside the inline cache blocks for 4 seconds. This exhausts proxy worker threads and cascades into `504 Gateway Timeout` errors across callers.
 2. **Cache-Update Failure After DB Commit:** PostgreSQL commits a price change (`$10 -> $25`), and immediately a transient TCP blip drops the inline cache's `SET` call. If the compensating `DEL` also fails, Read-Through continues serving `$10` from the cache until TTL expires.
-3. **Cache Restart + Synchronous Write-Through Contention:** If an inline cache restarts empty while both heavy reads (Read-Through misses) and synchronous Write-Through updates execute concurrently, missing `setIfNewer` version checks allow slow Read-Through loads to overwrite brand-new Write-Through commits!
+3. **Cache Restart + Synchronous Write-Through Contention:** An inline cache restarts empty while both heavy reads (Read-Through misses) and synchronous Write-Through updates execute concurrently. If `setIfNewer` version checks are missing, slow Read-Through loads can overwrite brand-new Write-Through commits!
 
 ## Knowledge Checks
 
@@ -328,8 +371,8 @@ Writing to the cache first and calling the database second looks tempting ("fail
   <ExpandableAnswer title="Show Answer & Reasoning">
     <ul>
       <li><strong>Immediate post-write reads/sec:</strong> <code>1,000 writes/sec × 40% = 400 reads/sec</code> targeting newly modified keys.</li>
-      <li><strong>Under Cache-Aside (<code>DEL</code>):</strong> Every write deleted the cache key, so all <code>400 reads/sec</code> suffer a cold cache miss and hit the database at <code>11 ms</code>, generating <strong>400 extra DB read QPS</strong> (plus <code>400</code> re-fill writes to cache).</li>
-      <li><strong>Under Write-Through:</strong> Every write updated the cache inline, so all <code>400 reads/sec</code> hit warm RAM in <code>1 ms</code>, reducing post-write DB read traffic to <strong>0 extra DB read QPS</strong>—at a tiny <code>0.5 ms</code> extra latency per write.</li>
+      <li><strong>Under Cache-Aside (<code>DEL</code>):</strong> Every write deleted the cache key. All <code>400 reads/sec</code> suffer a cold cache miss and hit the database at <code>11 ms</code>. That generates <strong>400 extra DB read QPS</strong> (plus <code>400</code> re-fill writes to cache).</li>
+      <li><strong>Under Write-Through:</strong> Every write updated the cache inline, so all <code>400 reads/sec</code> hit warm RAM in <code>1 ms</code>. Post-write DB read traffic drops to <strong>0 extra DB read QPS</strong>, at a tiny <code>0.5 ms</code> extra latency per write.</li>
     </ul>
   </ExpandableAnswer>
 </PracticeQuestion>

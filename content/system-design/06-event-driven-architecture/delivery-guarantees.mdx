@@ -24,14 +24,18 @@ After completing this lesson, you will be able to:
 
 "Does Kafka guarantee exactly-once delivery?" This is one of the highest-signal interview questions in distributed systems because naive answers reveal fundamental misunderstandings about networks and failure boundaries.
 
-Across an asynchronous network, **no messaging system can prevent a message from being transmitted more than once if failures happen**. A consumer might process a payment, commit to PostgreSQL, and crash one millisecond before sending `ACK` back to the broker—forcing the broker to redeliver that message. What production architectures actually achieve is **at-least-once delivery paired with idempotent state transitions**, producing **effectively-once (exactly-once) processing outcomes** without data loss or duplicate side effects.
+Across an asynchronous network, **no messaging system can prevent a message from being transmitted more than once if failures happen**. A consumer might process a payment, commit to PostgreSQL, and crash one millisecond before sending `ACK` back to the broker. The broker is then forced to redeliver that message.
+
+What production architectures actually achieve is **at-least-once delivery paired with idempotent state transitions**. This produces **effectively-once (exactly-once) processing outcomes** without data loss or duplicate side effects.
 
 ## The Problem Before the Solution
 
 Imagine building a digital wallet service that credits a user's balance when an `OrderRefunded` event arrives, and also publishes a `LedgerCredited` event to notify downstream fraud and notification pipelines. Consider what goes wrong under two intuitive—but broken—implementations:
 
 1. **Broken Commit-Before-Work (Silent Data Loss):** A consumer pulls `OrderRefunded`, commits the offset immediately so it won't re-read the record on crash, and then calls PostgreSQL to credit `$50`. The pod gets OOM-killed right before the SQL transaction runs. Because the offset already advanced, the `$50` refund **vanishes silently forever**.
-2. **Broken Dual Write (Phantom Events / Lost Events):** An API updates `orders SET status = 'REFUNDED'` in PostgreSQL (`COMMIT`) and then calls `kafka.send("OrderRefunded")`. If the pod crashes or the broker times out after SQL `COMMIT`, the order is refunded in PostgreSQL, yet **no event ever reaches Kafka**! Conversely, publishing to Kafka *before* SQL `COMMIT` emits an `OrderRefunded` event for a transaction that later rolls back on a database deadlock!
+2. **Broken Dual Write (Phantom Events / Lost Events):** An API updates `orders SET status = 'REFUNDED'` in PostgreSQL (`COMMIT`) and then calls `kafka.send("OrderRefunded")`. Either order can break:
+   - **SQL first:** if the pod crashes or the broker times out after SQL `COMMIT`, the order is refunded in PostgreSQL, yet **no event ever reaches Kafka**!
+   - **Kafka first:** publishing to Kafka *before* SQL `COMMIT` emits an `OrderRefunded` event for a transaction that later rolls back on a database deadlock!
 
 To solve both bugs cleanly, you must understand delivery semantics from first principles across **producers**, **brokers**, **consumers**, and **databases**.
 
@@ -44,8 +48,48 @@ Remember the **Two Generals Problem**: two separate processes communicating over
 - **At-Most-Once (0 or 1 times):** Producer uses `acks=0` (no retries), or consumer commits offset / ACKs *before* executing side effects. Fast, zero duplicates, **loses messages on transient crashes or packet drops**. Appropriate for loss-tolerant clickstream counters or real-time debug logs.
 - **At-Least-Once (1 or more times):** Producer retries on timeout until durable broker confirmation (`acks=all`), and consumer commits offset / ACKs **strictly after** side effects persist durably. **Never loses committed messages**, but **duplicates are guaranteed to occur** during network timeouts or worker restarts.
 - **Exactly-Once Processing ("Effectively-Once"):** Ensures the **business outcome** happens once even if messages arrive multiple times. You must separate two very different scopes:
-  1. **Closed-world Broker EOS (e.g., Kafka Streams `consume -> transform -> produce` inside Kafka):** Combines an **idempotent producer** (Broker deduplicates retries using `ProducerID + SequenceNumber`) with an atomic **Transaction Coordinator** (`read_committed` + atomic offset + output commit). Works *only* when both input and output live inside the same Kafka cluster!
-  2. **Open-world End-to-End EOS (Broker + PostgreSQL / External HTTP APIs):** Requires **Transactional Outbox** on the producer side (eliminating dual writes) plus **At-Least-Once Delivery + Idempotent Consumer** on the receiver side (eliminating duplicate side effects).
+  1. **Closed-world Broker EOS (e.g., Kafka Streams `consume -> transform -> produce` inside Kafka):** Combines two parts:
+     - An **idempotent producer** (Broker deduplicates retries using `ProducerID + SequenceNumber`).
+     - An atomic **Transaction Coordinator** (`read_committed` + atomic offset + output commit).
+
+     Works *only* when both input and output live inside the same Kafka cluster!
+  2. **Open-world End-to-End EOS (Broker + PostgreSQL / External HTTP APIs):** Requires both:
+     - **Transactional Outbox** on the producer side (eliminating dual writes).
+     - **At-Least-Once Delivery + Idempotent Consumer** on the receiver side (eliminating duplicate side effects).
+
+```pixel
+title: Confirm before or after the work?
+q = queue 0,0.8 Queue {1/3}
+w = server 1.6,0.8 Worker
+d = db 3.2,0.8 Database
+q -- w
+w -- d
+# Confirm first | The worker says "got it" before doing the work.
+q > w: add $5
+w > q: got it !ok
+@q none "deleted" 0
+@w accent "about to work"
+# Crash: the message is lost | The queue already deleted it. This is at-most-once: never twice, sometimes never.
+@w off "crashed"
+@d bad "$0, lost"
+# Now confirm last | The worker does the work, then confirms.
+@w accent "works first"
+@q accent "" 1
+q > w: add $5
+w > d: +$5 !ok
+@d ok "$5"
+# Crash: the message comes back | It died after the work but before confirming, so the queue sends it again. This is at-least-once.
+@w warn "restarted"
+q > w: add $5
+w > d: +$5 !bad
+@d bad "$10, twice"
+# Make the repeat harmless | Save the message id together with the change. The second time, the id is already there and nothing happens.
+w > d: id 7 seen? !ok
+w > q: got it !ok
+@w ok ""
+@q ok "" 0
+@d ok "$5, id 7"
+```
 
 ### 2. Fixing Producer Dual Writes: The Transactional Outbox Pattern
 
@@ -53,7 +97,7 @@ Because PostgreSQL and Kafka cannot cheaply share one distributed ACID lock with
 
 1. Within `BEGIN ... COMMIT` on PostgreSQL, the service updates the domain table (`UPDATE orders ...`) **AND** inserts the domain event into an `outbox_events` table in the same database.
 2. Either **both** commit together or **both** roll back together—making partial dual-write loss mathematically impossible!
-3. An asynchronous **Outbox Relay** (either a low-volume poller or a **Change Data Capture (CDC)** connector like Debezium tailing PostgreSQL's Write-Ahead Log) reads newly committed `outbox_events` rows in commit order and publishes them to Kafka/RabbitMQ with retries (`at-least-once`).
+3. An asynchronous **Outbox Relay** reads newly committed `outbox_events` rows in commit order and publishes them to Kafka/RabbitMQ with retries (`at-least-once`). The relay is either a low-volume poller or a **Change Data Capture (CDC)** connector like Debezium tailing PostgreSQL's Write-Ahead Log.
 
 ### 3. Fixing Consumer Duplicates: Idempotent Processing
 
@@ -65,7 +109,12 @@ Two primary mechanisms enforce idempotency:
 - **Natural / Versioned State Guards:** Update state conditionally (`UPDATE accounts SET balance = balance + 50, version = version + 1 WHERE id = $1 AND version = $2`, or `UPDATE orders SET status = 'PAID' WHERE id = $1 AND status = 'PENDING'`).
 
 <Callout type="important" title="Kafka Idempotent Producer Is NOT End-to-End Exactly-Once">
-Setting `enable.idempotence=true` in Kafka only stops the **producer-to-broker network retry** from appending duplicate records to a Kafka partition. If your application service handles an HTTP retry from a mobile app and calls `producer.send()` twice with two new calls, or if your consumer calls Stripe twice after a consumer rebalance, Kafka's producer sequence ID cannot save you. End-to-end safety always requires business-level idempotency keys!
+Setting `enable.idempotence=true` in Kafka only stops the **producer-to-broker network retry** from appending duplicate records to a Kafka partition. Kafka's producer sequence ID cannot save you in these cases:
+
+- Your application service handles an HTTP retry from a mobile app and calls `producer.send()` twice with two new calls.
+- Your consumer calls Stripe twice after a consumer rebalance.
+
+End-to-end safety always requires business-level idempotency keys!
 </Callout>
 
 ## Practical Worked Examples
@@ -89,12 +138,17 @@ Let's compare the **latency, database IOPS, and partition storage cost** of **At
 **Approach B — Kafka Transactions (`isolation.level=read_committed`) + External DB:**
 - Kafka Coordinator adds `InitPid`, `AddPartitionsToTxn`, `AddOffsetsToTxn`, and `EndTxn` control markers across logs (`+10–25 ms` commit latency per batch window)
 - `read_committed` consumers stall behind the **Last Stable Offset (LSO)** whenever any producer has an open uncommitted transaction
-- **Crucial catch:** Even with Kafka EOS turned on, writing to an external PostgreSQL DB + committing to Kafka still cannot be atomic without `2PC`—meaning you **still need the `processed_events` idempotency key** anyway!
+- **Crucial catch:** Even with Kafka EOS turned on, writing to an external PostgreSQL DB + committing to Kafka still cannot be atomic without `2PC`. You **still need the `processed_events` idempotency key** anyway!
 
 </Calculation>
 
 <WorkedExample title="Why Polling DELETE Destroys High-Volume Outbox Tables">
-At `20,000 writes/sec`, executing `DELETE FROM outbox_events WHERE published = true` leaves `1.728 billion` dead tuples per day in PostgreSQL MVCC heap pages—triggering massive autovacuum I/O storms that starve checkout queries. Production high-throughput outboxes avoid `DELETE` entirely: either tail the PostgreSQL WAL via **CDC (Debezium)** with a tiny daily-partitioned table whose old partitions are cleanly dropped with `DROP TABLE`, or store outbox rows unindexed in append-only partitions purged via `DROP PARTITION`.
+At `20,000 writes/sec`, executing `DELETE FROM outbox_events WHERE published = true` leaves `1.728 billion` dead tuples per day in PostgreSQL MVCC heap pages. That triggers massive autovacuum I/O storms that starve checkout queries.
+
+Production high-throughput outboxes avoid `DELETE` entirely. They either:
+
+- Tail the PostgreSQL WAL via **CDC (Debezium)** with a tiny daily-partitioned table whose old partitions are cleanly dropped with `DROP TABLE`.
+- Store outbox rows unindexed in append-only partitions purged via `DROP PARTITION`.
 </WorkedExample>
 
 ## Step-by-Step Walkthrough
@@ -126,6 +180,7 @@ flowchart LR
   Worker -->|"5. Single ACID Tx (Dedup Key + Stock Update)"| InvDB["Inventory DB"]
   Worker -->|"6. Commit Offset ONLY After DB Commit"| Broker
 ```
+
 </ArchitectureDiagram>
 
 ### Component Responsibilities and Behavior
@@ -137,7 +192,7 @@ flowchart LR
 
 ### Failure Behavior
 
-- If the **broker goes down for 5 minutes**, `Order API` continues committing orders and outbox rows cleanly (`0 ms` broker impact); once the broker returns, `CDC Relay` catches up automatically from its WAL LSN offset.
+- If the **broker goes down for 5 minutes**, `Order API` continues committing orders and outbox rows cleanly (`0 ms` broker impact). Once the broker returns, `CDC Relay` catches up automatically from its WAL LSN offset.
 - If the **Inventory Consumer crashes** between `InvDB` commit and broker offset commit, the redelivered message hits `ON CONFLICT (event_id) DO NOTHING`, ensuring stock is deducted **strictly once**.
 
 ## Engineering Trade-Offs
@@ -158,13 +213,20 @@ flowchart LR
 ## Real-World Engineering Context
 
 - **Kafka KIP-98 (Idempotent Producer & Transactions):** Confluent/Apache Kafka introduced `enable.idempotence=true` (now enabled by default in modern Kafka clients!) and the Transactional API to provide atomic multi-partition writes and `consume -> process -> produce` pipelines *inside* Kafka. However, Kafka maintainers explicitly document that EOS does **not** extend automatically across external databases or REST APIs.
-- **Stripe & Payment Gateways:** Stripe enforces end-to-end idempotency via client-supplied `Idempotency-Key` headers backed by atomic server-side storage storing the first request's parameters and response payload—proving that business-layer idempotency keys, not transport-layer magic, protect financial correctness.
+- **Stripe & Payment Gateways:** Stripe enforces end-to-end idempotency via client-supplied `Idempotency-Key` headers. They are backed by atomic server-side storage of the first request's parameters and response payload. This proves that business-layer idempotency keys, not transport-layer magic, protect financial correctness.
 - **Debezium Outbox Event Router:** Widely used in production microservice stacks (PostgreSQL/MySQL + Debezium + Kafka) to eliminate dual writes cleanly without distributed 2PC locks.
-- **Teaching simplification note:** Notice our worked example assumed external side effects stay inside `Inventory DB`. When a consumer calls an *external third-party HTTP API* (like sending an SMS via Twilio that lacks an idempotency key), true exactly-once execution is impossible; engineers can only choose between **at-most-once** (mark `sent` before calling) or **at-least-once** (call first, risk duplicate SMS on crash right before marking `sent`), preferring third-party providers that accept explicit `Idempotency-Key` headers!
+- **Teaching simplification note:** Notice our worked example assumed external side effects stay inside `Inventory DB`. Suppose a consumer calls an *external third-party HTTP API* that lacks an idempotency key (like sending an SMS via Twilio). True exactly-once execution is then impossible. Engineers can only choose between:
+  - **at-most-once**: mark `sent` before calling.
+  - **at-least-once**: call first, risk duplicate SMS on crash right before marking `sent`.
+
+  Prefer third-party providers that accept explicit `Idempotency-Key` headers!
 
 ## Code / Pseudocode Example
 
-Below is TypeScript demonstrating both halves of end-to-end reliability: an **Outbox Order Producer** (writing domain state + outbox record atomically) and an **Idempotent Consumer** (enforcing `ON CONFLICT` deduplication inside the same transaction before committing offsets).
+Below is TypeScript demonstrating both halves of end-to-end reliability:
+
+- An **Outbox Order Producer** writes domain state + outbox record atomically.
+- An **Idempotent Consumer** enforces `ON CONFLICT` deduplication inside the same transaction before committing offsets.
 
 ```ts
 interface TransactionClient {
@@ -229,23 +291,37 @@ export async function handleOrderCreatedIdempotently(
 ### How This Code Works and Its Limitations
 
 - **Inputs and outputs:** `createOrderWithOutbox` takes `(db, orderId, userId, amountCents)` and commits both the order and an outbox row atomically. `handleOrderCreatedIdempotently` takes an incoming event and a `commitOffset` callback, returning `"applied"` on first execution or `"duplicate_skipped"` on redeliveries, advancing the broker offset strictly after the database transaction finishes.
-- **Design rationale:** Relying on the database's native ACID isolation (`ON CONFLICT DO NOTHING` on a primary/unique index) makes concurrent duplicate deliveries safe even if two workers process the exact same `eventId` at the exact same millisecond—one commits, the other blocks briefly on the unique index lock and cleanly gets `rowCount === 0`!
-- **Limitations:** First, `processed_events` grows indefinitely unless partitioned by time (e.g., daily partitions dropped after `7–30 days`)—and if a super-old dead-letter replay arrives *after* the retention window expires, deduplication misses it! Second, when updating a non-transactional external REST API inside `withTransaction`, holding a DB transaction open during slow HTTP calls locks rows and causes connection exhaustion; external API calls require an outbox/state-machine pattern (`PENDING -> SENT`) combined with provider-side `Idempotency-Key` headers.
+- **Design rationale:** Relying on the database's native ACID isolation (`ON CONFLICT DO NOTHING` on a primary/unique index) makes concurrent duplicate deliveries safe. This holds even if two workers process the exact same `eventId` at the exact same millisecond. One commits; the other blocks briefly on the unique index lock and cleanly gets `rowCount === 0`!
+- **Limitations:**
+  1. `processed_events` grows indefinitely unless partitioned by time (e.g., daily partitions dropped after `7–30 days`). If a super-old dead-letter replay arrives *after* the retention window expires, deduplication misses it!
+  2. Updating a non-transactional external REST API inside `withTransaction` holds a DB transaction open during slow HTTP calls. That locks rows and causes connection exhaustion. External API calls require an outbox/state-machine pattern (`PENDING -> SENT`) combined with provider-side `Idempotency-Key` headers.
 
 ## Common Mistakes and Misconceptions
 
 <Warning title="Calling an External HTTP API Inside an Open Database Transaction">
-Inserting into `processed_events`, calling an external payment/email API taking `800 ms`, and only then calling `COMMIT` stalls database locks, exhausts DB connection pools (`max_connections`), and still leaves you broken if the DB commit fails *after* the external API already charged the card! Never hold DB transactions open across network calls.
+The dangerous sequence is:
+
+1. Insert into `processed_events`.
+2. Call an external payment/email API taking `800 ms`.
+3. Only then call `COMMIT`.
+
+This stalls database locks and exhausts DB connection pools (`max_connections`). It still leaves you broken if the DB commit fails *after* the external API already charged the card! Never hold DB transactions open across network calls.
 </Warning>
 
 - **Assuming "Exactly-Once" means zero duplicates ever cross the wire:** Network timeouts *always* create duplicate deliveries; exactly-once processing means your **state transition ignores duplicates safely**.
-- **Using a Redis cache (`SETNX`) alone as an idempotency store for financial data:** If Redis evicts keys under memory pressure or loses the last second of async replication on failover, duplicate financial charges slip through! Authoritative deduplication belongs in durable ACID storage alongside the mutated state.
-- **Auto-committing Kafka offsets every 5 seconds in the background (`enable.auto.commit=true`):** Periodic timer auto-commits routinely advance offsets for messages still sitting in an in-flight batch that crashes 200 ms later—silently degrading at-least-once to at-most-once data loss.
+- **Using a Redis cache (`SETNX`) alone as an idempotency store for financial data:** Redis may evict keys under memory pressure or lose the last second of async replication on failover. Duplicate financial charges then slip through! Authoritative deduplication belongs in durable ACID storage alongside the mutated state.
+- **Auto-committing Kafka offsets every 5 seconds in the background (`enable.auto.commit=true`):** Periodic timer auto-commits routinely advance offsets for messages still sitting in an in-flight batch that crashes 200 ms later. This silently degrades at-least-once to at-most-once data loss.
 
 ## Failure Scenarios
 
 1. **Duplicate Delivery After `Outbox` Relay Crash:** Debezium reads `evt_881` from PostgreSQL WAL, publishes it to Kafka, and crashes right before recording LSN `881` in Kafka Connect offsets. Upon restart, Debezium re-reads and publishes `evt_881` again. **Mitigation:** Consumer checks `processed_events` unique constraint and safely skips the second copy (`0` corrupt side effects).
-2. **Idempotency Window Expiration Replay:** `processed_events` retains keys for `7 days`, then an operator accidentally replays a `14-day-old` Dead Letter Queue batch. Because the 14-day-old keys were already purged, `ON CONFLICT` misses and double-credits users! **Mitigation:** Store an immutable monotonic state guard directly on the domain entity where possible (`WHERE status = 'PENDING'`), reject events older than the dedup retention horizon (`timestamp < now - 7d`) for manual review, or keep long-lived composite ledger keys (`unique(order_id, operation_type)`).
+2. **Idempotency Window Expiration Replay:**
+   - **Cause:** `processed_events` retains keys for `7 days`, then an operator accidentally replays a `14-day-old` Dead Letter Queue batch.
+   - **Effect:** the 14-day-old keys were already purged, so `ON CONFLICT` misses and double-credits users!
+   - **Mitigation:** use one of these:
+     - Store an immutable monotonic state guard directly on the domain entity where possible (`WHERE status = 'PENDING'`).
+     - Reject events older than the dedup retention horizon (`timestamp < now - 7d`) for manual review.
+     - Keep long-lived composite ledger keys (`unique(order_id, operation_type)`).
 3. **Stuck Kafka Consumer `read_committed` LSO Stall:** A transactional producer crashes mid-transaction without calling `abortTransaction()`, holding open `transaction.timeout.ms = 15 minutes`. Every `read_committed` consumer on that partition freezes completely for 15 minutes waiting for the LSO to advance! **Mitigation:** Keep producer `transaction.timeout.ms` tight (`10–60 s`) and monitor `LastStableOffsetLag` metrics.
 
 ## Knowledge Checks
@@ -265,7 +341,11 @@ Inserting into `processed_events`, calling an external payment/email API taking 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — PostgreSQL still receives duplicates if the consumer crashes between DB commit and offset commit.</strong></p>
-    <p><code>enable.idempotence=true</code> deduplicates retries between the <em>producer and broker</em>, and Kafka transactions make commits atomic <em>within Kafka partitions</em>. They do not wrap external PostgreSQL transactions. If the consumer commits to PostgreSQL and crashes 5 ms before updating Kafka's <code>__consumer_offsets</code>, the next consumer re-reads that message—making an atomic <code>processed_events</code> unique guard or conditional state transition inside PostgreSQL mandatory.</p>
+    <ul>
+      <li><code>enable.idempotence=true</code> deduplicates retries between the <em>producer and broker</em>.</li>
+      <li>Kafka transactions make commits atomic <em>within Kafka partitions</em>.</li>
+    </ul>
+    <p>They do not wrap external PostgreSQL transactions. If the consumer commits to PostgreSQL and crashes 5 ms before updating Kafka's <code>__consumer_offsets</code>, the next consumer re-reads that message. This makes an atomic <code>processed_events</code> unique guard or conditional state transition inside PostgreSQL mandatory.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -277,7 +357,12 @@ Inserting into `processed_events`, calling an external payment/email API taking 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p>The dual-write bug happens because PostgreSQL and Kafka are two independent storage engines; committing one and then calling the other leaves a crash window where one succeeds and the other fails.</p>
-    <p>The <strong>Transactional Outbox</strong> removes the cross-system commit entirely: the application writes both the domain row and the <code>outbox_events</code> row into the <strong>same PostgreSQL database</strong> inside a single local ACID transaction. Once PostgreSQL commits, a separate asynchronous relay (CDC WAL reader or poller) pushes outbox rows to Kafka with at-least-once retries until acknowledged—guaranteeing zero lost events and zero phantom events from rolled-back transactions.</p>
+    <p>The <strong>Transactional Outbox</strong> removes the cross-system commit entirely:</p>
+    <ol>
+      <li>The application writes both the domain row and the <code>outbox_events</code> row into the <strong>same PostgreSQL database</strong> inside a single local ACID transaction.</li>
+      <li>Once PostgreSQL commits, a separate asynchronous relay (CDC WAL reader or poller) pushes outbox rows to Kafka with at-least-once retries until acknowledged.</li>
+    </ol>
+    <p>This guarantees zero lost events and zero phantom events from rolled-back transactions.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -290,10 +375,15 @@ Inserting into `processed_events`, calling an external payment/email API taking 
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Two failures break check-then-act outside a transaction:</strong></p>
     <ol>
-      <li><strong>Concurrent duplicate execution:</strong> If two workers receive the same event concurrently (e.g., after a visibility timeout expiry), both run <code>SELECT</code> simultaneously, both see zero rows, and <strong>both send the HTTP POST</strong> before either inserts!</li>
+      <li><strong>Concurrent duplicate execution:</strong> Suppose two workers receive the same event concurrently (e.g., after a visibility timeout expiry). Both run <code>SELECT</code> simultaneously and both see zero rows. Then <strong>both send the HTTP POST</strong> before either inserts!</li>
       <li><strong>Crash window after HTTP POST:</strong> If Worker 1 sends the HTTP POST and crashes before executing <code>INSERT INTO processed_events</code>, the redelivered message runs the HTTP POST a second time.</li>
     </ol>
-    <p><strong>Fix:</strong> Claim an atomic lock row first (<code>INSERT INTO webhook_deliveries (id, status) VALUES ($1, 'IN_PROGRESS') ON CONFLICT DO NOTHING</code>), pass an explicit <code>Idempotency-Key</code> header to the external endpoint if supported, execute the HTTP call, and update status to <code>'SUCCEEDED'</code>.</p>
+    <p><strong>Fix:</strong></p>
+    <ol>
+      <li>Claim an atomic lock row first (<code>INSERT INTO webhook_deliveries (id, status) VALUES ($1, 'IN_PROGRESS') ON CONFLICT DO NOTHING</code>).</li>
+      <li>Pass an explicit <code>Idempotency-Key</code> header to the external endpoint if supported, and execute the HTTP call.</li>
+      <li>Update status to <code>'SUCCEEDED'</code>.</li>
+    </ol>
   </ExpandableAnswer>
 </PracticeQuestion>
 

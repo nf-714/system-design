@@ -13,9 +13,24 @@ origin: "newly-authored"
 
 ## Introduction
 
-Every public or internal API is a shared resource with finite capacity, and every population of clients includes at least one bad actor and one buggy deployment. **Rate limiting** is the control plane that decides, per client and per unit time, how much of the API each caller may consume. It protects three different things at once: the *service* (from overload and cascading failure), the *fair clients* (from a noisy neighbor absorbing all capacity), and the *contract* (quota tiers, free-tier limits, partnership agreements).
+Every public or internal API is a shared resource with finite capacity. Every population of clients includes at least one bad actor and one buggy deployment. **Rate limiting** is the control plane that decides, per client and per unit time, how much of the API each caller may consume.
 
-Rate limiting is also a distributed-systems problem in disguise. The moment you run more than one API instance behind a load balancer, your counters live on multiple machines, and the naive read-increment-write loop opens race conditions. The moment you add Redis for shared state, you inherit its failure modes—and a limiter that fails *open* under a Redis outage is a protection that disappears exactly when the system is already struggling. This lesson covers the algorithms (fixed window, sliding window log and counter, token bucket, leaky bucket) with worked rate math, then the distributed implementation (Redis + Lua atomicity, local counters with async sync), and finally the client contract: `429` responses, `Retry-After` headers, and fairness.
+It protects three different things at once:
+
+- The *service*, from overload and cascading failure.
+- The *fair clients*, from a noisy neighbor absorbing all capacity.
+- The *contract*: quota tiers, free-tier limits, partnership agreements.
+
+Rate limiting is also a distributed-systems problem in disguise.
+
+- **More than one API instance behind a load balancer:** your counters live on multiple machines, and the naive read-increment-write loop opens race conditions.
+- **Redis for shared state:** you inherit its failure modes. A limiter that fails *open* under a Redis outage is a protection that disappears exactly when the system is already struggling.
+
+This lesson covers three parts:
+
+1. The algorithms (fixed window, sliding window log and counter, token bucket, leaky bucket) with worked rate math.
+2. The distributed implementation (Redis + Lua atomicity, local counters with async sync).
+3. The client contract: `429` responses, `Retry-After` headers, and fairness.
 
 This lesson assumes the resilience context from [Retries and Exponential Backoff](/courses/system-design/05-distributed-systems/retries-and-exponential-backoff) and [Circuit Breakers](/courses/system-design/05-distributed-systems/circuit-breakers): rate limiting is the *server-side* complement to client-side resilience. When a client is throttled, what it does next determines whether your limiter calmed the storm or amplified it.
 
@@ -23,11 +38,17 @@ This lesson assumes the resilience context from [Retries and Exponential Backoff
 
 A startup runs 12 API instances behind a load balancer. A customer's monitoring agent has a bug: instead of polling every 60 seconds, it polls every 50 milliseconds, and it fans out to 8 parallel workers. Traffic spikes from 40 requests/second to 640 requests/second from a single API key, representing 60% of total platform traffic.
 
-Without rate limiting, the damage unfolds as you have seen in the fault-tolerance material: connection pools saturate, database queries queue, and every *other* customer's p99 latency triples. The bad client is not malicious—its retry logic was written by a well-meaning engineer who never saw your capacity numbers. You need to explain to that customer's monitoring agent (and to the other 4,000 customers) that the API has a budget.
+Without rate limiting, the damage unfolds as you have seen in the fault-tolerance material. Connection pools saturate, database queries queue, and every *other* customer's p99 latency triples.
+
+The bad client is not malicious. Its retry logic was written by a well-meaning engineer who never saw your capacity numbers. You need to explain to that customer's monitoring agent (and to the other 4,000 customers) that the API has a budget.
 
 The first attempt is per-instance limiting: each of the 12 instances allows 10 requests/second per API key. Simple in-memory counters. Two problems appear immediately:
 
-1. **Aggregate limit is wrong by construction:** the load balancer spreads the noisy client's 640 req/s roughly evenly, so each instance sees ~53 req/s from it—far above 10, and every instance throttles it. But for a normal client making 5 req/s, one unlucky instance may see all 5 requests in the same second while another sees 0: perfectly legitimate clients get randomly throttled depending on routing. The effective limit is neither 10/s nor 120/s—it is unpredictable.
+1. **Aggregate limit is wrong by construction:**
+   - **Noisy client:** the load balancer spreads its 640 req/s roughly evenly, so each instance sees ~53 req/s from it. That is far above 10, and every instance throttles it.
+   - **Normal client making 5 req/s:** one unlucky instance may see all 5 requests in the same second while another sees 0. Perfectly legitimate clients get randomly throttled depending on routing.
+
+   The effective limit is neither 10/s nor 120/s. It is unpredictable.
 2. **Burst boundary math:** with a fixed 1-second window, the noisy client can be shaped into "allowed" bursts of twice the intended rate simply by aligning its traffic to window boundaries. The limit is softer than it looks.
 
 The team needs counters that are *global* across instances and *smooth* across window boundaries—which means shared state, which means Redis, which means atomicity, which is where the real engineering begins.
@@ -36,24 +57,69 @@ The team needs counters that are *global* across instances and *smooth* across w
 
 ### The Four Classic Algorithms
 
-**Fixed window counter.** Divide time into fixed windows (e.g., minute-aligned buckets); maintain a counter per client per window; reject when the counter exceeds the limit. One Redis `INCR` plus an expiry, so it is cheap and simple. Its defect is the **boundary burst**: a limit of 100/minute allows 100 requests at the end of window N *and* 100 more at the start of window N+1—200 requests within a few seconds. The guaranteed rate is the limit only on window-aligned averages.
+**Fixed window counter.** Divide time into fixed windows (e.g., minute-aligned buckets). Maintain a counter per client per window, and reject when the counter exceeds the limit. It takes one Redis `INCR` plus an expiry, so it is cheap and simple.
 
-**Sliding window log.** Store a timestamp per allowed request (e.g., a Redis sorted set) and count how many fall within the last 60 seconds; reject when the count reaches the limit, evicting expired entries. This gives a *precise* sliding limit with no boundary burst—but memory grows with the number of allowed requests per window (a 10,000/minute client stores up to 10,000 timestamps), making it expensive at scale.
+Its defect is the **boundary burst**. A limit of 100/minute allows 100 requests at the end of window N *and* 100 more at the start of window N+1. That is 200 requests within a few seconds. The guaranteed rate is the limit only on window-aligned averages.
 
-**Sliding window counter.** The standard compromise (used in many production limiters): compute a weighted estimate from the two adjacent fixed windows. If the current window is 40% elapsed and the previous window counted `P` requests while the current counts `C`, the estimated sliding count is `C + P * (1 - 0.40)`—the previous window's requests *fade out* proportionally as time passes. It approximates the sliding log with exactly two counters and no per-request storage.
+**Sliding window log.** Store a timestamp per allowed request (e.g., a Redis sorted set) and count how many fall within the last 60 seconds. Reject when the count reaches the limit, evicting expired entries.
 
-**Token bucket.** The bucket holds up to `capacity` tokens, refilled continuously at `rate` tokens/second; each request consumes one token, and an empty bucket rejects (or delays). Two parameters cleanly separate **average rate** (refill rate) from **burst tolerance** (capacity)—which is how real traffic actually behaves (a page load firing 8 parallel API calls should succeed even though the sustained rate would forbid it). Token buckets are the algorithm behind most production limiters, including large CDN and API platforms.
+This gives a *precise* sliding limit with no boundary burst. But memory grows with the number of allowed requests per window (a 10,000/minute client stores up to 10,000 timestamps), making it expensive at scale.
 
-**Leaky bucket (two variants, often conflated).** The *counter-as-a-queue* variant shapes traffic to a *perfectly constant* outflow rate: requests enter a queue (bucket) and are drained at a fixed rate; a full queue rejects. Unlike the token bucket, which forgives bursts, the leaky bucket as a shaper enforces strict evenness—ideal for protecting a downstream that cannot tolerate bursts (a fragile batch importer), less ideal for interactive APIs. The *counter-only* variant is simply "allow `rate` requests per second, no bursts," often used in proxies. **GCRA** (the Generic Cell Rate Algorithm, used in Redis modules like `redis-cell`) is a leaky-bucket formulation implemented with a single timestamp comparison—elegant, but conceptually the same shaping idea.
+**Sliding window counter.** This is the standard compromise, used in many production limiters. It computes a weighted estimate from the two adjacent fixed windows.
+
+Suppose the current window is 40% elapsed. The previous window counted `P` requests and the current counts `C`. The estimated sliding count is `C + P * (1 - 0.40)`. The previous window's requests *fade out* proportionally as time passes. It approximates the sliding log with exactly two counters and no per-request storage.
+
+**Token bucket.** The bucket holds up to `capacity` tokens, refilled continuously at `rate` tokens/second. Each request consumes one token, and an empty bucket rejects (or delays).
+
+Two parameters cleanly separate **average rate** (refill rate) from **burst tolerance** (capacity). That is how real traffic actually behaves: a page load firing 8 parallel API calls should succeed even though the sustained rate would forbid it. Token buckets are the algorithm behind most production limiters, including large CDN and API platforms.
+
+**Leaky bucket (two variants, often conflated).**
+
+- **The *counter-as-a-queue* variant** shapes traffic to a *perfectly constant* outflow rate. Requests enter a queue (bucket) and are drained at a fixed rate; a full queue rejects. The token bucket forgives bursts, but the leaky bucket as a shaper enforces strict evenness. It is ideal for protecting a downstream that cannot tolerate bursts (a fragile batch importer), and less ideal for interactive APIs.
+- **The *counter-only* variant** is simply "allow `rate` requests per second, no bursts," often used in proxies.
+
+**GCRA** (the Generic Cell Rate Algorithm, used in Redis modules like `redis-cell`) is a leaky-bucket formulation implemented with a single timestamp comparison. It is elegant, but conceptually the same shaping idea.
+
+```pixel
+title: The token bucket
+f = clock 0,0 Refill timer
+b = stack 1.6,1 Bucket {5/5}
+u = client 0,2 Client
+g = gate 3,1 Limiter
+s = server 4,2 API
+f -- b
+u -- g
+b -- g
+g -- s
+# The bucket starts full | It holds five tokens. Each request must spend one.
+@b ok "5 tokens"
+# A burst is allowed | Four requests arrive together. There are enough tokens, so all of them pass at once.
+u > g: 4 requests
+b > g: 4 tokens
+g > s: 4 pass !ok
+@b accent "1 token" 1
+# Then it runs dry | Three more arrive but only one token is left. One passes and two are rejected.
+u > g: 3 requests
+g > s: 1 passes !ok
+g > u: 429 for 2 !bad
+@b bad "empty" 0
+# Tokens drip back | The timer adds tokens at a steady rate. That rate is your long-term limit.
+f > b: +1
+f > b: +1
+@b warn "2 tokens" 2
+# Two numbers to choose | Bucket size decides how big a burst may be. Refill rate decides the average. They are separate settings.
+@b ok "size = burst" 5
+@f accent "rate = average"
+```
 
 ### Worked Comparison: The Same Limit, Four Behaviors
 
 Suppose the limit is **100 requests/minute**. Watch each algorithm handle a client that sends 100 requests in the last 10 seconds of minute M, then 100 more in the first 10 seconds of minute M+1:
 
 - **Fixed window:** all 200 succeed. The boundary burst passed completely (this is the failure mode that motivates the sliding algorithms).
-- **Sliding window log / true sliding counter:** at the moment the second burst starts, the requests from the previous minute are still inside the trailing 60-second window, so the second burst is throttled almost immediately.
-- **Token bucket** (capacity 100, refill 100/min = 1.67 tokens/s): the first burst empties the bucket; during the next 10 seconds only ~16.7 tokens accrue, so the second burst is cut off after ~17 requests. Bursts are allowed *only* to the extent the bucket has accrued credit.
-- **Leaky bucket** (drain 100/min): the second burst queues and drains at 1.67 req/s—the client perceives uniform throttling rather than fast-fail, which is the wrong default for APIs (queueing amplifies latency) and the right one for smoothing writes into a fragile dependency.
+- **Sliding window log / true sliding counter:** at the moment the second burst starts, the requests from the previous minute are still inside the trailing 60-second window. The second burst is throttled almost immediately.
+- **Token bucket** (capacity 100, refill 100/min = 1.67 tokens/s): the first burst empties the bucket. During the next 10 seconds only ~16.7 tokens accrue, so the second burst is cut off after ~17 requests. Bursts are allowed *only* to the extent the bucket has accrued credit.
+- **Leaky bucket** (drain 100/min): the second burst queues and drains at 1.67 req/s. The client perceives uniform throttling rather than fast-fail. That is the wrong default for APIs (queueing amplifies latency) and the right one for smoothing writes into a fragile dependency.
 
 ### Distributed Rate Limiting: The Race Condition
 
@@ -65,13 +131,23 @@ count = count + 1               # compute locally
 SET rate:user_9 count           # write
 ```
 
-Two instances executing this concurrently both read `count = 99`, both write `100`—two requests consumed one slot, and the effective limit silently drifts upward under concurrency. This is a textbook **read-modify-write race**, and it is *amplified* by load: the more traffic a client sends, the more it benefits from the race, so your worst abusers get the loosest limits.
+Two instances executing this concurrently both read `count = 99` and both write `100`. Two requests consumed one slot, and the effective limit silently drifts upward under concurrency.
+
+This is a textbook **read-modify-write race**, and it is *amplified* by load. The more traffic a client sends, the more it benefits from the race, so your worst abusers get the loosest limits.
 
 The fixes, in increasing order of correctness:
 
-1. **`INCR` + `EXPIRE` as two commands:** `INCR` is atomic, but the *pair* is not—if the process crashes between `INCR` and `EXPIRE`, the counter lives forever without a TTL (leaking keys), and worse, the check of the returned value against the limit still happens on the client after the fact.
+1. **`INCR` + `EXPIRE` as two commands:** `INCR` is atomic, but the *pair* is not.
+   - If the process crashes between `INCR` and `EXPIRE`, the counter lives forever without a TTL (leaking keys).
+   - Worse, the check of the returned value against the limit still happens on the client after the fact.
 2. **`MULTI`/`EXEC` transactions:** batch the commands, but Redis transactions do not read intermediate results, so conditional logic ("reject if over limit") still cannot live inside the transaction.
-3. **Lua scripts: the standard answer.** Redis executes a Lua script atomically with respect to all other commands—no other command interleaves mid-script. The check-and-decrement, the TTL placement, the sliding-window math, the token-bucket refill computation: all of it runs as one atomic unit per key. This is why essentially every serious Redis-based limiter (including well-known open-source middleware) is a Lua script.
+3. **Lua scripts: the standard answer.** Redis executes a Lua script atomically with respect to all other commands, so no other command interleaves mid-script. All of this runs as one atomic unit per key:
+   - The check-and-decrement
+   - The TTL placement
+   - The sliding-window math
+   - The token-bucket refill computation
+
+   This is why essentially every serious Redis-based limiter (including well-known open-source middleware) is a Lua script.
 
 ### Local Counters + Async Sync: Trading Strictness for Latency
 
@@ -80,7 +156,12 @@ A Redis round-trip on every request adds ~1 ms (plus tail spikes) and makes Redi
 - Each instance keeps a **local token bucket** sized as `global_limit / sync_period` worth of tokens, allowing immediate accept/reject decisions in memory.
 - A background job **syncs with Redis** (or with a coordination service) every sync period: instances report consumption and receive an updated share of the global budget.
 
-The approximation admits bounded overshoot: `instance_count * local_rate` can exceed the global limit for the length of one sync period under adversarial timing. For most fairness and abuse-prevention use cases, an overshoot of a few percent for one second is acceptable; for hard contractual limits (partners billed per call), strict Redis-or-Lua limiting per request remains the answer. This trade-off mirrors the CP/AP decision from [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem) in miniature: strictness costs latency and a hard dependency; approximation buys availability and speed.
+The approximation admits bounded overshoot: `instance_count * local_rate` can exceed the global limit for the length of one sync period under adversarial timing.
+
+- **Most fairness and abuse-prevention use cases:** an overshoot of a few percent for one second is acceptable.
+- **Hard contractual limits** (partners billed per call): strict Redis-or-Lua limiting per request remains the answer.
+
+This trade-off mirrors the CP/AP decision from [CAP Theorem](/courses/system-design/05-distributed-systems/cap-theorem) in miniature. Strictness costs latency and a hard dependency; approximation buys availability and speed.
 
 ### `429`, Headers, and Client Fairness
 
@@ -89,7 +170,12 @@ The server-side limit is only half the contract; the response determines whether
 - **Status `429 Too Many Requests`** is the correct rejection status (it is retryable, unlike `403`).
 - **`Retry-After`** tells the client how long to wait—seconds for simple policies, or an HTTP-date. Without it, clients default to immediate retries, and the [Retries and Exponential Backoff](/courses/system-design/05-distributed-systems/retries-and-exponential-backoff) lesson's amplification math applies in full: a throttled client fleet retrying immediately can *increase* load during overload.
 - **`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`** (the GitHub convention, with many platform variants) let well-behaved clients self-regulate—checking remaining quota before firing a batch of calls.
-- **Fairness dimension choices:** per-API-key is the norm (it isolates noisy neighbors), per-IP is the fallback for unauthenticated traffic (with the known NAT/carrier-grade-NAT problem: thousands of innocent users behind one IP), and per-user/per-tenant scopes apply in multi-tenant products. Tiered limits (free: 60/min, paid: 1,000/min) turn the limiter into the product's enforcement layer.
+- **Fairness dimension choices:**
+  - **per-API-key** is the norm (it isolates noisy neighbors).
+  - **per-IP** is the fallback for unauthenticated traffic. It has the known NAT/carrier-grade-NAT problem: thousands of innocent users behind one IP.
+  - **per-user/per-tenant** scopes apply in multi-tenant products.
+
+  Tiered limits (free: 60/min, paid: 1,000/min) turn the limiter into the product's enforcement layer.
 
 ## Practical Worked Examples
 
@@ -170,8 +256,8 @@ Design a production limiter for the noisy-monitoring-agent scenario, step by ste
 1. **Classify the limit type:** abuse prevention + fairness for API traffic with interactive burst patterns → **token bucket** per API key. Hard contractual partner limits → strict per-request Redis check.
 2. **Choose parameters:** measured normal client peak is 12 requests in a burst; sustained legitimate use is under 2 req/s. Set capacity = 30, refill = 5/s per key (300/min) — comfortably above legitimate bursts, far below the 640 req/s of the buggy agent.
 3. **Placement:** enforce at the API gateway layer (before auth-heavy work) so throttled requests cost almost nothing—this is the *primary* scalability win of rate limiting, connecting to the [API Gateways](/courses/system-design/02-networking/api-gateways) material.
-4. **Shared state:** token buckets in Redis, mutated by a Lua script (compute refill from elapsed time, decrement, return the verdict and remaining tokens in one atomic call); keys expire after a few minutes of inactivity.
-5. **Fail mode:** Redis outage → per-instance local buckets at 1/12 of the global rate, chosen deliberately over failing open (the platform would rather throttle everyone slightly than let the buggy agent eat the API during a Redis incident—this is the fail-closed/fail-open decision made per product area).
+4. **Shared state:** token buckets live in Redis, mutated by a Lua script. In one atomic call it computes refill from elapsed time, decrements, and returns the verdict and remaining tokens. Keys expire after a few minutes of inactivity.
+5. **Fail mode:** Redis outage → per-instance local buckets at 1/12 of the global rate. This was chosen deliberately over failing open. The platform would rather throttle everyone slightly than let the buggy agent eat the API during a Redis incident. This fail-closed/fail-open decision is made per product area.
 6. **Client contract:** emit `429` + `Retry-After` + `X-RateLimit-Remaining`; the buggy agent's SDK then backs off instead of retrying at full speed.
 7. **Response budget:** the buggy agent at 640 req/s is now rejected with a sub-millisecond response before touching the database; capacity for the other 4,000 customers is restored.
 
@@ -193,6 +279,7 @@ flowchart TD
   F -->|"allow (approximate)"| A
   F -->|"reject (approximate)"| R
 ```
+
 </ArchitectureDiagram>
 
 ### Component Responsibilities and Behavior
@@ -225,7 +312,7 @@ flowchart TD
 - **Verified: nginx and Envoy.** nginx's `limit_req` implements leaky-bucket-style request-rate limiting (with a burst allowance and `nodelay` semantics); Envoy provides both fixed-window-style local limiting and a Redis-backed global rate-limit service integration.
 - **Verified: token buckets in the cloud.** AWS API Gateway throttling and many CDN edge limiters are documented token-bucket implementations (rate + burst parameters), which is why their configuration UIs ask for exactly those two numbers.
 - **Verified: Redis Lua atomicity.** Redis guarantees scripts execute atomically—no other command runs mid-script—and `redis-cell` implements GCRA as an extension module. Open-source middleware for Express, Rails, and other frameworks embed the same Lua-script pattern for sliding-window and token-bucket limits.
-- **Hypothetical for contrast:** the noisy monitoring agent in this lesson is a composite teaching scenario, but its mechanics mirror real documented incidents where a misconfigured SDK loop (combined with retry-on-429 without honoring `Retry-After`) drove a platform's traffic.
+- **Hypothetical for contrast:** the noisy monitoring agent in this lesson is a composite teaching scenario. Its mechanics mirror real documented incidents where a misconfigured SDK loop drove a platform's traffic (combined with retry-on-429 without honoring `Retry-After`).
 
 ## Code / Pseudocode Example
 
@@ -262,9 +349,15 @@ return { allowed, math.floor(tokens) }
 
 ### How This Code Works and Its Limitations
 
-- **Inputs and outputs:** the caller passes the key (per client scope), capacity, refill rate, current time in ms, and the token cost; the script returns whether the request is allowed plus remaining tokens (for `X-RateLimit-Remaining`). The refill is *computed from elapsed time* rather than maintained by a timer—so the bucket costs zero work while the client is idle, and `ts` is the only state.
+- **Inputs and outputs:**
+  - **Inputs:** the key (per client scope), capacity, refill rate, current time in ms, and the token cost.
+  - **Outputs:** whether the request is allowed plus remaining tokens (for `X-RateLimit-Remaining`).
+  - **Refill** is *computed from elapsed time* rather than maintained by a timer. The bucket costs zero work while the client is idle, and `ts` is the only state.
 - **Design rationale:** everything—refill, check, decrement, write, TTL—executes as one atomic script, eliminating both the read-modify-write race and the INCR/EXPIRE crash window. This is the load-bearing property: reimplement the same logic as two commands and the limiter silently leaks quota to your worst clients.
-- **Limitations:** `now_ms` comes from the calling instance's clock, so cross-instance clock skew slightly perturbs refill (harmless at typical skews of a few ms against multi-second windows); token cost is uniform here, whereas real platforms often charge differently per endpoint (cheap reads vs. expensive reports); and Redis remains the hard dependency of the strict path, which is why the local-approximation fallback exists.
+- **Limitations:**
+  - **Clock skew:** `now_ms` comes from the calling instance's clock, so cross-instance clock skew slightly perturbs refill. This is harmless at typical skews of a few ms against multi-second windows.
+  - **Uniform cost:** token cost is uniform here, whereas real platforms often charge differently per endpoint (cheap reads vs. expensive reports).
+  - **Redis dependency:** Redis remains the hard dependency of the strict path, which is why the local-approximation fallback exists.
 
 ## Common Mistakes and Misconceptions
 
@@ -277,8 +370,8 @@ A bare `429` invites clients to retry immediately, converting your protection in
 </Warning>
 
 - **Per-instance limits sold as global limits:** 10/s on each of 12 instances is neither 10/s nor 120/s—it is routing-dependent randomness. Global limits need shared state; per-instance limits are only appropriate for instance-local resources (connection counts, per-pod concurrency).
-- **Per-IP limiting behind carrier-grade NAT:** millions of mobile users share a handful of gateway IPs; a per-IP limit will throttle innocent collectives while a single attacker with a botnet of IPs sails through. Prefer authenticated identity keys; use IP limits only as a coarse pre-auth screen with generous ceilings.
-- **Choosing the leaky-bucket *queue* variant for APIs:** queueing rejected requests inside the limiter adds latency exactly when the system is struggling, and the queue itself becomes a memory liability under sustained overload. Fast-fail with `429` is the API-appropriate behavior; queueing is for smoothing writes into dependencies you control.
+- **Per-IP limiting behind carrier-grade NAT:** millions of mobile users share a handful of gateway IPs. A per-IP limit will throttle innocent collectives while a single attacker with a botnet of IPs sails through. Prefer authenticated identity keys. Use IP limits only as a coarse pre-auth screen with generous ceilings.
+- **Choosing the leaky-bucket *queue* variant for APIs:** queueing rejected requests inside the limiter adds latency exactly when the system is struggling. The queue itself also becomes a memory liability under sustained overload. Fast-fail with `429` is the API-appropriate behavior; queueing is for smoothing writes into dependencies you control.
 - **Setting limits without measuring legitimate traffic:** the first token-bucket parameter change should come from p99 burst data of real clients, not from a round number. A limit that throttles your median customer is a self-inflicted outage.
 
 ## Failure Scenarios
@@ -305,7 +398,11 @@ A bare `429` invites clients to retry immediately, converting your protection in
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B.</strong> Each window is judged independently, so both bursts are within their per-window limits: 200 accepted. But the backend saw 200 requests within 10 seconds—that is 200 * 6 = 1,200 requests/min of actual instantaneous pressure, 12x the intended limit.</p>
-    <p>This is the boundary-burst defect of fixed windows: the limit is enforced on window averages, not on any trailing 60-second span. A true sliding window (log or weighted counter) would count both bursts in one trailing minute and throttle the second; a token bucket with capacity 100 and refill 100/min would accept the first burst and then throttle the second to whatever tokens had accrued (~8 in 5 seconds).</p>
+    <p>This is the boundary-burst defect of fixed windows: the limit is enforced on window averages, not on any trailing 60-second span.</p>
+    <ul>
+      <li><strong>A true sliding window</strong> (log or weighted counter) would count both bursts in one trailing minute and throttle the second.</li>
+      <li><strong>A token bucket</strong> with capacity 100 and refill 100/min would accept the first burst. It would then throttle the second to whatever tokens had accrued (~8 in 5 seconds).</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -316,8 +413,10 @@ A bare `429` invites clients to retry immediately, converting your protection in
   prompt="Explain why a Redis-based rate limiter must execute its check-and-consume in a Lua script (or a single atomic command), and describe the specific failure of the GET-then-SET alternative under heavy load."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>A limiter's decision must be atomic: <em>read the counter, compare with the limit, increment if allowed</em>. In Redis, each command is atomic, but a sequence of commands from one client can interleave with commands from others. A Lua script runs with exclusive execution—no other command runs mid-script—so the whole decision becomes one atomic unit even though it contains conditional logic.</p>
-    <p>The GET-then-SET alternative suffers lost updates: two instances both read <code>count = 99</code>, both compute <code>100</code>, both write <code>100</code>—two requests consumed a single quota slot. Under heavy load these collisions are constant (more concurrent writers, more races), so the effective limit drifts upward precisely for the heaviest clients—the ones the limiter exists to constrain. The failure is silent: no error, no log, just a limit that does not hold.</p>
+    <p>A limiter's decision must be atomic: <em>read the counter, compare with the limit, increment if allowed</em>. In Redis, each command is atomic, but a sequence of commands from one client can interleave with commands from others.</p>
+    <p>A Lua script runs with exclusive execution, so no other command runs mid-script. The whole decision becomes one atomic unit even though it contains conditional logic.</p>
+    <p>The GET-then-SET alternative suffers lost updates. Two instances both read <code>count = 99</code>, both compute <code>100</code>, and both write <code>100</code>. Two requests consumed a single quota slot.</p>
+    <p>Under heavy load these collisions are constant (more concurrent writers, more races). The effective limit drifts upward precisely for the heaviest clients, the ones the limiter exists to constrain. The failure is silent: no error, no log, just a limit that does not hold.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -328,8 +427,19 @@ A bare `429` invites clients to retry immediately, converting your protection in
   prompt="You run 40 API instances with a global limit of 4,000 req/s per partner key, but adding a Redis round-trip per request would breach your p99 latency budget. Design an approximate distributed limiter and state its worst-case overshoot."
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>Use <strong>local buckets with periodic sync</strong>: each instance runs an in-memory token bucket for the partner key with a local allowance of <code>4,000 / 40 = 100 req/s</code> plus a small sync-invariant burst allowance; a background job every sync period (say 1 second) reports consumed tokens to a coordinator (Redis or a control service), which recomputes and redistributes the global budget based on the last period's actual demand.</p>
-    <p>Worst-case overshoot: all 40 instances can each spend their full local second within the same wall-clock second, giving <code>40 * (100 + burst_allowance)</code> = up to 4,000 plus the sum of burst allowances for one sync period—so size the local burst allowance (e.g., 10 tokens) to bound overshoot to <code>40 * 10 = 400</code> requests, or 10%, for at most one second. For strict partner SLAs, either shrink the sync period to 250 ms (overshoot window shrinks proportionally, at 4x sync cost) or fall back to per-request strict limiting for that one key only—strictness where it is contractual, approximation everywhere else.</p>
+    <p>Use <strong>local buckets with periodic sync</strong>:</p>
+    <ol>
+      <li>Each instance runs an in-memory token bucket for the partner key. Its local allowance is <code>4,000 / 40 = 100 req/s</code> plus a small sync-invariant burst allowance.</li>
+      <li>A background job every sync period (say 1 second) reports consumed tokens to a coordinator (Redis or a control service).</li>
+      <li>The coordinator recomputes and redistributes the global budget based on the last period's actual demand.</li>
+    </ol>
+    <p><strong>Worst-case overshoot:</strong> all 40 instances can each spend their full local second within the same wall-clock second. That gives <code>40 * (100 + burst_allowance)</code> = up to 4,000 plus the sum of burst allowances for one sync period. So size the local burst allowance (e.g., 10 tokens) to bound overshoot to <code>40 * 10 = 400</code> requests, or 10%, for at most one second.</p>
+    <p>For strict partner SLAs, either:</p>
+    <ul>
+      <li>Shrink the sync period to 250 ms (overshoot window shrinks proportionally, at 4x sync cost).</li>
+      <li>Fall back to per-request strict limiting for that one key only.</li>
+    </ul>
+    <p>That gives strictness where it is contractual, approximation everywhere else.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

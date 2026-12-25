@@ -22,9 +22,12 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-System design discussions often reduce consistency to a false binary: *"strong consistency vs. eventual consistency."* In practice, distributed storage systems inhabit a rich spectrum of **consistency models**—formal contracts between a data store and application developers defining which read anomalies are impossible and which ones application code must tolerate.
+System design discussions often reduce consistency to a false binary: *"strong consistency vs. eventual consistency."* In practice, distributed storage systems inhabit a rich spectrum of **consistency models**. These are formal contracts between a data store and application developers. They define which read anomalies are impossible and which ones application code must tolerate.
 
-Picking too strong a model (e.g., global linearizability for every user profile view) forces cross-datacenter coordination, hurting throughput and tail latency. Picking too weak a model without understanding its anomalies (e.g., naive Last-Write-Wins or unpinned async read replicas) causes baffling bugs: users post a comment and watch it vanish on page refresh, or concurrent balance increments silently overwrite each other.
+Picking the wrong model hurts in both directions:
+
+- **Too strong** (e.g., global linearizability for every user profile view): forces cross-datacenter coordination, hurting throughput and tail latency.
+- **Too weak, without understanding its anomalies** (e.g., naive Last-Write-Wins or unpinned async read replicas): causes baffling bugs. Users post a comment and watch it vanish on page refresh, or concurrent balance increments silently overwrite each other.
 
 ## The Problem Before the Solution
 
@@ -34,9 +37,12 @@ Users immediately report three jarring failures:
 
 1. **Disappearing comments (Broken Read-Your-Own-Writes):** Alice submits a reply (`POST /comments -> Primary DB -> 201 Created`). Her browser immediately reloads the thread, hitting `Replica-B` (`180 ms` behind). Her comment is missing—so she hits Submit again, creating a duplicate comment!
 2. **Time travel on refresh (Broken Monotonic Reads):** Bob reads the thread and hits `Replica-A` (only `20 ms` behind), seeing `5` comments. He clicks refresh `100 ms` later and lands on `Replica-C` (`750 ms` behind), seeing only `3` comments—time literally moved backward!
-3. **Out-of-order replies (Broken Causal Consistency):** In a multi-region chat store with async propagation, Carol asks *"Should we deploy today?"* (written to US region) and Dave replies *"NO! Stop, critical bug found!"* (written to EU region right after reading Carol's post). Due to asymmetric network delays, a reader in Tokyo receives Dave's *"NO!"* before Carol's question—misreading it completely!
+3. **Out-of-order replies (Broken Causal Consistency):** In a multi-region chat store with async propagation:
+   - Carol asks *"Should we deploy today?"* (written to US region).
+   - Dave replies *"NO! Stop, critical bug found!"* (written to EU region right after reading Carol's post).
+   - Due to asymmetric network delays, a reader in Tokyo receives Dave's *"NO!"* before Carol's question, misreading it completely!
 
-Meanwhile, on the product upvote counter stored in an AP key-value cluster using **Last-Write-Wins (LWW)** timestamps, two servers with `100 ms` NTP clock skew simultaneously increment the upvote count from `50` to `51`—and LWW silently drops one vote!
+Meanwhile, the product upvote counter is stored in an AP key-value cluster using **Last-Write-Wins (LWW)** timestamps. Two servers with `100 ms` NTP clock skew simultaneously increment the upvote count from `50` to `51`. LWW silently drops one vote!
 
 Solving each bug without sacrificing horizontal read scale requires matching the exact consistency guarantee to each anomaly.
 
@@ -46,17 +52,61 @@ Solving each bug without sacrificing horizontal read scale requires matching the
 
 Think of consistency models as progressively relaxing *how tightly replicas must agree on operation ordering*:
 
+```pixel
+title: Two readers, two different answers
+w = client 0,1 Writer
+l = db 1.4,1 Leader
+f = db 2.8,1.9 Follower
+a = user 4,0.4 Ana
+b = user 4,1.9 Ben
+w -- l
+l -- f
+a -- l
+b -- f
+# A goal is scored | The writer saves the new score, 1-0, on the leader.
+w > l: 1-0
+@l ok "1-0"
+@f none "0-0"
+# Eventual consistency | Ana reads the leader and cheers. Ben reads the follower a second later and still sees 0-0.
+l > a: 1-0 !ok
+f > b: 0-0 !bad
+@a ok "1-0"
+@b bad "0-0"
+@f warn "behind"
+# It settles | If writes stop, all copies become equal. It does not promise when, and does not promise what you see until then.
+l > f: 1-0 !ok
+@f ok "1-0"
+f > b: 1-0 !ok
+@b ok "1-0"
+# Strong consistency | A write counts as done only once no one can read the old value. Ana and Ben can never disagree, but writes take longer.
+w > l: 2-0
+l > f: 2-0
+f > l: got it !ok
+l > w: done !ok
+@l ok "2-0"
+@f ok "2-0"
+```
+
 #### 1. Linearizability (Strong / External Consistency)
 Linearizability creates the illusion of a **single atomic copy of data** synchronized to real wall-clock time. If Operation `Op1` finishes (returns a response) before Operation `Op2` begins in global physical time, then `Op2` **must** observe `Op1`'s effect (and every subsequent reader sees `Op1` or something newer).
-- **Important distinction:** **Linearizability** is a real-time guarantee on *single operations/objects*; **Serializability** is a multi-object ACID *transaction isolation* guarantee (Module 3) that transactions execute as if in *some* serial order (not necessarily real-time order). Combining both yields **Strict Serializability (External Consistency)**—provided by Google Spanner and CockroachDB.
+- **Important distinction:**
+  - **Linearizability** is a real-time guarantee on *single operations/objects*.
+  - **Serializability** is a multi-object ACID *transaction isolation* guarantee (Module 3). Transactions execute as if in *some* serial order (not necessarily real-time order).
+  - Combining both yields **Strict Serializability (External Consistency)**, provided by Google Spanner and CockroachDB.
 
 #### 2. Sequential Consistency
-Introduced by Leslie Lamport (1979): every replica observes the **exact same global total order** of all operations, and every single client's own operations appear in program order—*without* requiring that order to match real wall-clock time between unrelated clients!
+Introduced by Leslie Lamport (1979), this model guarantees two things:
+
+- Every replica observes the **exact same global total order** of all operations.
+- Every single client's own operations appear in program order.
+
+It does so *without* requiring that order to match real wall-clock time between unrelated clients!
 - Example: Client A writes `x = 1` (`10:00:00.000`–`10:00:00.010`), and Client B starts reading `x` at `10:00:00.050`. Under **Linearizability**, B *must* read `1`. Under **Sequential Consistency**, B may still read `0` as long as *every* replica agrees that B's read happened globally *before* A's write (`B_read -> A_write`).
 
 #### 3. Causal Consistency
-Only operations that are **causally related** (`Happened-Before`, denoted `A -> B`: e.g., `B` read `A`'s write, or `A` and `B` come from the same client session) must be seen in the same order by every node. **Concurrent** operations (`A || C`, where neither knew about the other) may be observed in different orders by different nodes without breaking invariants.
-- **How it's tracked:** **Lamport Timestamps** or **Vector Clocks** (`[nodeA: 3, nodeB: 2, nodeC: 1]`) attach causal dependencies to every message so a node delays displaying a reply until it has applied the parent message it depends on!
+- Operations that are **causally related** must be seen in the same order by every node. This is `Happened-Before`, denoted `A -> B`: e.g., `B` read `A`'s write, or `A` and `B` come from the same client session.
+- **Concurrent** operations (`A || C`, where neither knew about the other) may be observed in different orders by different nodes without breaking invariants.
+- **How it's tracked:** **Lamport Timestamps** or **Vector Clocks** (`[nodeA: 3, nodeB: 2, nodeC: 1]`) attach causal dependencies to every message. A node then delays displaying a reply until it has applied the parent message it depends on!
 
 #### 4. Client-Centric (Session) Guarantees
 When global ordering is unnecessary, pinning guarantees *per user session* stops jarring UI bugs at minimal cost:
@@ -68,7 +118,10 @@ When global ordering is unnecessary, pinning guarantees *per user session* stops
 #### 5. Eventual Consistency & Strong Eventual Consistency (CRDTs)
 **Eventual Consistency** guarantees only that *if updates stop*, all replicas eventually converge to the same value. It makes zero promises about intermediate reads or how conflicts resolve:
 - **Last-Write-Wins (LWW):** Attaches a physical wall-clock timestamp to each write and keeps the highest timestamp. **Critical flaw:** because physical clocks across servers drift (`NTP skew`) or jump backward, LWW **silently discards concurrent or even slightly later writes**!
-- **Strong Eventual Consistency (SEC) via CRDTs:** **Conflict-Free Replicated Data Types** ensure that any two replicas receiving the same unordered set of updates immediately reach the **exact same state deterministically**—with zero consensus round trips and zero lost updates! A CRDT merge operation (`join`) must be **commutative** (`a ⊔ b = b ⊔ a`), **associative** (`(a ⊔ b) ⊔ c = a ⊔ (b ⊔ c)`), and **idempotent** (`a ⊔ a = a`) (a mathematical join-semilattice).
+- **Strong Eventual Consistency (SEC) via CRDTs:** With **Conflict-Free Replicated Data Types**, any two replicas receiving the same unordered set of updates immediately reach the **exact same state deterministically**. There are zero consensus round trips and zero lost updates! A CRDT merge operation (`join`) is a mathematical join-semilattice. It must be:
+  - **commutative** (`a ⊔ b = b ⊔ a`)
+  - **associative** (`(a ⊔ b) ⊔ c = a ⊔ (b ⊔ c)`)
+  - **idempotent** (`a ⊔ a = a`)
 
 <Callout type="info" title="State-Based vs. Operation-Based CRDTs">
 **State-based CRDTs (CvRDTs)** ship full local state summaries (e.g., per-node counter maps) and merge them via an idempotent join function—surviving dropped or duplicate network packets effortlessly. **Operation-based CRDTs (CmRDTs)** ship small deltas (e.g., `increment(1)`) requiring exactly-once causal delivery.
@@ -153,6 +206,7 @@ sequenceDiagram
   Client->>RepB: "7. Refresh hits Replica B again (LSN 89900)"
   RepB-->>Client: "8. Sees only 3 comments (Time Travel!)"
 ```
+
 </ArchitectureDiagram>
 
 Now examine how **LSN-Watermarked Read Routing** solves both anomalies deterministically while offloading the Primary:
@@ -180,7 +234,7 @@ flowchart LR
 - **Primary DB:** Authoritative write engine returning its monotonically increasing commit log sequence number (`LSN`) or transaction version after commit.
 - **Read Replicas:** Periodically report their latest applied replay LSN to the Read Router via lightweight health probes (`10–50 ms` cadence).
 - **Consistency-Aware Read Router:** Filters the healthy replica pool using `replica.replayLsn >= request.minLsn`. Advances the client's session watermark monotonically on every read response.
-- **Scaling & Failure Behavior:** If replication lag spikes suddenly on one replica (`Replica-B`), traffic automatically shifts to healthy caught-up replicas (`Replica-A`) or falls back safely to the Primary—preserving RYOW and Monotonic Reads automatically without hardcoding static sleep timers.
+- **Scaling & Failure Behavior:** If replication lag spikes suddenly on one replica (`Replica-B`), traffic automatically shifts to healthy caught-up replicas (`Replica-A`) or falls back safely to the Primary. This preserves RYOW and Monotonic Reads automatically without hardcoding static sleep timers.
 
 ## Engineering Trade-Offs
 
@@ -202,9 +256,14 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified Facebook/Meta TAO & Causal Routing:** Meta's social graph cache (**TAO**) provides eventual consistency across global regions paired with **read-your-own-writes** within a user's session by routing a user's reads back to their local master region shortly after mutations—avoiding global Spanner-level write overhead on billions of likes and comments.
-- **Verified Google Spanner (External Consistency):** Spanner combines **TrueTime** (GPS + atomic clocks bounding clock uncertainty `epsilon` under `~7 ms`) with **Paxos** and Two-Phase Locking to provide **Strict Serializability** (`Linearizability + Serializability`) globally, waiting out the `2 * epsilon` commit-wait window so causally disconnected transactions still respect physical wall-clock order!
-- **Verified Redis Enterprise / SoundCloud / Figma (CRDTs):** Collaborative editors (Figma, Notion/Automerge) and Redis Active-Active multi-master Geo-Clusters embed **CRDTs** (`PN-Counter`, `OR-Set`, `RGA` sequence trees) so disconnected clients or multi-continent data centers accept simultaneous local edits and merge losslessly upon reconnection.
+- **Verified Facebook/Meta TAO & Causal Routing:** Meta's social graph cache (**TAO**) provides eventual consistency across global regions paired with **read-your-own-writes** within a user's session. It routes a user's reads back to their local master region shortly after mutations. This avoids global Spanner-level write overhead on billions of likes and comments.
+- **Verified Google Spanner (External Consistency):** Spanner combines three parts to provide **Strict Serializability** (`Linearizability + Serializability`) globally:
+  - **TrueTime** (GPS + atomic clocks bounding clock uncertainty `epsilon` under `~7 ms`)
+  - **Paxos**
+  - Two-Phase Locking
+
+  It waits out the `2 * epsilon` commit-wait window so causally disconnected transactions still respect physical wall-clock order!
+- **Verified Redis Enterprise / SoundCloud / Figma (CRDTs):** Collaborative editors (Figma, Notion/Automerge) and Redis Active-Active multi-master Geo-Clusters embed **CRDTs** (`PN-Counter`, `OR-Set`, `RGA` sequence trees). Disconnected clients or multi-continent data centers accept simultaneous local edits and merge losslessly upon reconnection.
 - **Teaching simplification:** Pure textbook vector clocks grow proportionally to the number of clients (`O(clients)`). Real production systems bound metadata size by tracking **server-replica IDs** (`O(replicas)` as in Riak/Dynamo) or **Dotted Version Vectors (DVV)** plus garbage collection of old actors.
 
 ## Code / Pseudocode Example
@@ -298,9 +357,18 @@ Physical system clocks across hosts are never synchronized to zero skew; NTP rou
 
 ## Failure Scenarios
 
-1. **Duplicate Payment Submission Due to Missing RYOW:** A user pays an invoice (`POST /payments -> Primary`), refreshes their billing screen (`GET /payments -> lagging Replica`), sees status still `UNPAID`, and clicks **"Pay Now"** a second time! **Mitigation:** Combine **LSN-watermarked RYOW** (or read from primary right after mutation) with **Idempotency Keys** (Lesson 7).
-2. **Zombie Resurrection During CRDT / LWW Set Compaction:** Operator aggressively deletes CRDT tombstones older than `5 minutes` while a disconnected mobile/edge node returns online after `2 hours` and syncs its old pre-deletion state—resurrecting deleted shopping cart items! **Mitigation:** Bound tombstone GC TTL strictly above the maximum offline sync window (or reject sync from nodes older than the compaction epoch, forcing a full snapshot resync).
-3. **All Replicas Lagging Under Heavy Batch Load -> Primary Read Stampede:** An unthrottled analytics migration pushes all replicas `10 seconds` behind. Because every user's `min_lsn` exceeds all replicas, the consistency router diverts 100% of reads onto the Primary DB, overloading CPU and stalling writes! **Mitigation:** Rate-limit batch writes, isolate analytics onto dedicated replicas excluded from transactional pools, and degrade gracefully or shed non-essential reads during extreme lag spikes.
+1. **Duplicate Payment Submission Due to Missing RYOW:**
+   - **Cause:** a user pays an invoice (`POST /payments -> Primary`) and refreshes their billing screen (`GET /payments -> lagging Replica`).
+   - **Effect:** they see status still `UNPAID` and click **"Pay Now"** a second time!
+   - **Mitigation:** Combine **LSN-watermarked RYOW** (or read from primary right after mutation) with **Idempotency Keys** (Lesson 7).
+2. **Zombie Resurrection During CRDT / LWW Set Compaction:**
+   - **Cause:** an operator aggressively deletes CRDT tombstones older than `5 minutes`. A disconnected mobile/edge node returns online after `2 hours` and syncs its old pre-deletion state.
+   - **Effect:** deleted shopping cart items are resurrected!
+   - **Mitigation:** Bound tombstone GC TTL strictly above the maximum offline sync window. Or reject sync from nodes older than the compaction epoch, forcing a full snapshot resync.
+3. **All Replicas Lagging Under Heavy Batch Load -> Primary Read Stampede:**
+   - **Cause:** an unthrottled analytics migration pushes all replicas `10 seconds` behind, so every user's `min_lsn` exceeds all replicas.
+   - **Effect:** the consistency router diverts 100% of reads onto the Primary DB, overloading CPU and stalling writes!
+   - **Mitigation:** Rate-limit batch writes, isolate analytics onto dedicated replicas excluded from transactional pools, and degrade gracefully or shed non-essential reads during extreme lag spikes.
 
 ## Knowledge Checks
 
@@ -349,7 +417,7 @@ Physical system clocks across hosts are never synchronized to zero skew; NTP rou
       <li>Have the Read Router poll each replica's <code>replay_lsn</code> every <code>25 ms</code>.</li>
       <li>Route any user read carrying <code>min_lsn</code> to any replica with <code>replay_lsn &gt;= min_lsn</code>; fall back to Primary only if no replica has reached <code>min_lsn</code> yet.</li>
     </ol>
-    <p>Because replica lag is <code>50–200 ms</code>, only reads arriving within the first ~200 ms after a user's own write hit the Primary (under ~500 QPS), keeping ~99% of the 40,000 QPS reads offloaded onto cheap read replicas while eliminating stale self-reads!</p>
+    <p>Replica lag is <code>50–200 ms</code>, so only reads arriving within the first ~200 ms after a user's own write hit the Primary (under ~500 QPS). That keeps ~99% of the 40,000 QPS reads offloaded onto cheap read replicas while eliminating stale self-reads!</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 

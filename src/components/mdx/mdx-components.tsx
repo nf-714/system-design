@@ -4,6 +4,7 @@ import { ArchitectureDiagram } from "./architecture-diagram";
 import { Callout, KeyTakeaways, Warning } from "./callout";
 import { CodePre } from "./code-block";
 import { MermaidDiagram } from "./mermaid-diagram";
+import { PixelDiagram } from "./pixel-diagram";
 import { ExpandableAnswer, PracticeQuestion } from "./practice-question";
 import { TradeOffTable } from "./trade-off-table";
 import { Calculation, WorkedExample } from "./worked-example";
@@ -16,6 +17,7 @@ export const mdxComponents = {
   Calculation,
   ArchitectureDiagram,
   MermaidDiagram,
+  PixelDiagram,
   TradeOffTable,
   PracticeQuestion,
   ExpandableAnswer,

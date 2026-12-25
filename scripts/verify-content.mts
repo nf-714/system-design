@@ -6,6 +6,7 @@ import rehypeSlug from "rehype-slug";
 import rehypePrettyCode from "rehype-pretty-code";
 import { z } from "zod";
 import { remarkMermaid } from "../src/lib/remark-mermaid.js";
+import { remarkPixel } from "../src/lib/remark-pixel.js";
 import { evaluate } from "@mdx-js/mdx";
 import * as mdxRuntime from "react/jsx-runtime";
 import { createElement, type ReactNode } from "react";
@@ -22,6 +23,7 @@ const stubComponents: Record<string, unknown> = {
   Calculation: Stub,
   ArchitectureDiagram: Stub,
   MermaidDiagram: Stub,
+  PixelDiagram: Stub,
   TradeOffTable: Stub,
   PracticeQuestion: Stub,
   ExpandableAnswer: Stub,
@@ -32,7 +34,7 @@ const stubComponents: Record<string, unknown> = {
 async function evaluateMdx(source: string) {
   const { default: Content } = await evaluate(source, {
     ...(mdxRuntime as Parameters<typeof evaluate>[1]),
-    remarkPlugins: [remarkGfm, remarkMermaid],
+    remarkPlugins: [remarkGfm, remarkMermaid, remarkPixel],
     rehypePlugins: [
       rehypeSlug,
       [

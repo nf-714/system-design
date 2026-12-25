@@ -13,9 +13,17 @@ origin: "newly-authored"
 
 ## 1. Problem Statement & Core Goal
 
-Event ticketing platforms (such as Ticketmaster, SeatGeek, or global cinema networks) face one of the most adversarial traffic distributions in distributed systems: **extreme hot-key contention**. On normal days, users browse thousands of venues smoothly. At 10:00:00 AM on a major concert launch, **millions of simultaneous buyers compete for the exact same 80,000 stadium seats**—often targeting the best 2,000 front-row seats inside the first 5 seconds.
+Event ticketing platforms (such as Ticketmaster, SeatGeek, or global cinema networks) face one of the most adversarial traffic distributions in distributed systems: **extreme hot-key contention**.
 
-The core engineering goal is to design a ticket booking platform that absorbs extreme flash-sale traffic bursts gracefully via edge admission control, renders crisp near-real-time seat availability, guarantees **strictly zero double-sold seats** under concurrent races and partial failures, and completes checkout holds cleanly within bounded payment windows.
+- **Normal days:** users browse thousands of venues smoothly.
+- **At 10:00:00 AM on a major concert launch:** **millions of simultaneous buyers compete for the exact same 80,000 stadium seats** — often targeting the best 2,000 front-row seats inside the first 5 seconds.
+
+The core engineering goal is a ticket booking platform with four guarantees:
+
+- Absorb extreme flash-sale traffic bursts gracefully, via edge admission control.
+- Render crisp near-real-time seat availability.
+- Guarantee **strictly zero double-sold seats** under concurrent races and partial failures.
+- Complete checkout holds cleanly within bounded payment windows.
 
 ## 2. Clarifying Assumptions
 
@@ -62,10 +70,13 @@ Notice that unlike video streaming or telemetry systems, **storage is modest whi
 - **2. Seat-Map Payload & Network Bandwidth:**
   - Static stadium SVG/JSON geometry (`80,000` seats, coordinates, section labels): `~150 KB` gzipped — served **99%+ from CDN Edge**, costing nearly zero origin bandwidth.
   - Live availability bitset for `80,000` seats (`2 bits` per seat: `AVAILABLE/HELD/SOLD/BLOCKED`): `80,000 × 2 bits = 20 KB` uncompressed (`~4–6 KB` compressed with zstd/gzip or section delta JSON).
-  - Serving `6 KB` live state to `20,000` admitted active browsers refreshing every `2 seconds` = `10,000 QPS × 6 KB` = **`60 MB/s ≈ 480 Mbps`** (or **`~1.92 Gbps`** if full `24 KB` JSON payloads are polled without bitset compression).
+  - Serving `6 KB` live state to `20,000` admitted active browsers refreshing every `2 seconds` = `10,000 QPS × 6 KB` = **`60 MB/s ≈ 480 Mbps`**.
+    - Worst case: **`~1.92 Gbps`** if full `24 KB` JSON payloads are polled without bitset compression.
 
 - **3. Redis Working-Set Memory:**
-  - Active hot events (`10,000` simultaneous live/upcoming events × avg `10,000` seats × `64 bytes` state entry) ≈ `6.4 GB` + waiting room sorted sets (`2M` queued users × `128 bytes` ≈ `256 MB`) + `2x` overhead/headroom ≈ **`16–24 GB` Redis RAM**.
+  - Active hot events (`10,000` simultaneous live/upcoming events × avg `10,000` seats × `64 bytes` state entry) ≈ `6.4 GB`.
+    - Plus waiting room sorted sets (`2M` queued users × `128 bytes` ≈ `256 MB`).
+    - Plus `2x` overhead/headroom ≈ **`16–24 GB` Redis RAM**.
 
 - **4. Persistent Relational Storage (5 Years = 1,825 Days):**
   - Seat inventory rows: `50,000` events/yr × `5,000` avg seats = `250M` rows/yr × `5` years = `1.25B` rows × `180 bytes` = **`225 GB`** raw.
@@ -267,7 +278,8 @@ Under flash-sale traffic, Stage 1 fails catastrophically in four ways:
 1. **Unthrottled Read & Lock Storm:** `500,000` uncached `SELECT` queries/sec + `250,000` `FOR UPDATE` contention attempts exhaust PostgreSQL's `max_connections` and CPU in under 3 seconds.
 2. **External Payment Call Inside DB Transaction:** Holding PostgreSQL row locks for `800–2,000 ms` waiting on card networks drops transaction throughput on hot rows to single digits and stalls connection pools globally.
 3. **Multi-Seat Deadlock Hazard:** Buyer A selects `[S1, S2]` while Buyer B selects `[S2, S1]`. Under row-by-row locking, Transaction A holds `S1` waiting for `S2`, and Transaction B holds `S2` waiting for `S1` (`40P01 deadlock detected`).
-4. **TTL Expiry vs. Late Payment Double-Booking:** If a buyer takes `9m58s` to type their card and the payment network responds at `10m02s`, a naive Redis `TTL=600s` lock has already expired—allowing Buyer B to acquire and buy `S1` while Buyer A's delayed transaction blindly writes `SOLD` over Buyer B's ticket!
+4. **TTL Expiry vs. Late Payment Double-Booking:** if a buyer takes `9m58s` to type their card and the payment network responds at `10m02s`, the naive Redis `TTL=600s` lock has already expired.
+   - **Effect:** Buyer B can acquire and buy `S1` while Buyer A's delayed transaction blindly writes `SOLD` over Buyer B's ticket!
 
 ## 12. Incremental Architectural Evolution
 
@@ -302,19 +314,55 @@ flowchart LR
 Stage 2 removes the thundering herd, but still leaves multi-seat deadlocks, in-transaction PSP calls, and TTL race conditions. Stage 3 makes correctness bulletproof:
 - **Event-Sharded PostgreSQL:** Shard transactional inventory by `event_id` so a massive Taylor Swift stadium drop (`evt_101`) never steals CPU or WAL IOPS from 1,000 other events running concurrently.
 - **Canonical Lock Ordering + Fencing Tokens:** Sort requested `seat_ids[]` lexicographically before locking; acquire holds in a **`5 ms` short DB transaction** that stamps `(current_hold_id, hold_expires_at, fencing_token++)`. Release DB connection completely before calling the Payment Gateway.
-- **Fenced Two-Step Payment Saga + Auto-Refund:** Call Stripe/Adyen *outside* DB locks. On PSP success, open a second `5 ms` DB transaction checking **`status = 'HELD' AND current_hold_id = $holdId AND fencing_token = $token AND hold_expires_at > NOW()`**. If `0` rows match (because the hold expired 10 ms earlier), **automatically enqueue a compensating refund** rather than overwriting another buyer's seat!
+- **Fenced Two-Step Payment Saga + Auto-Refund:** call Stripe/Adyen *outside* DB locks. On PSP success, open a second `5 ms` DB transaction checking **`status = 'HELD' AND current_hold_id = $holdId AND fencing_token = $token AND hold_expires_at > NOW()`**.
+  - If `0` rows match (because the hold expired 10 ms earlier), **automatically enqueue a compensating refund** — never overwrite another buyer's seat!
 - **Dual Expiration Reclamation:** Both **lazy reclamation** (any `createSeatHold` treats `status = 'HELD' AND hold_expires_at <= NOW()` as reclaimable immediately!) and a **Delayed Expiration Queue / Reaper** (`Kafka` / Redis delay wheel) emit cache invalidations when holds expire.
+
+```pixel
+title: Holding a seat while you pay
+a = user 0,0 Ana
+b = user 0,1.9 Ben
+s = box 1.8,0.9 Seat 12A
+p = server 3.3,0 Payment
+t = clock 3.3,1.9 Hold timer
+a -- s
+b -- s
+a .. p
+t .. s
+# Both want 12A | The first click wins. The database changes the seat from free to held only if it is still free.
+a > s: hold
+b > s: hold !bad
+@s warn "held by Ana"
+@b bad "already taken"
+# Ana has a few minutes | The hold has an end time and a ticket number. Paying happens outside the database, so nothing is locked meanwhile.
+@t accent "time left: 5 min"
+a > p: pay
+@s warn "Ana, ticket 7"
+# Her time runs out | The bank is slow. The hold ends, and Ben gets the seat with a newer number.
+@t bad "0 min"
+b > s: hold !ok
+@s accent "Ben, ticket 8"
+@b ok "has the hold"
+# Her payment arrives too late | The system checks that the seat is still Ana's, with number 7. It is not.
+p > s: Ana paid, 7 !bad
+@a warn "too late"
+# Refund, never double-sell | Ana gets her money back automatically. One seat, one owner.
+p > a: refund !ok
+@a ok "refunded"
+@s ok "Ben, ticket 8"
+```
 
 ## 13. Caching Strategy
 
 - **Static Venue Seat Coordinates & SVG Geometry:** Cached on **CDN** with `Cache-Control: public, max-age=86400, immutable` (content-addressed URL per venue layout version).
 - **Live Seat Availability Snapshot (`Redis Hash / Bitset`):** Key `avail:<event_id>:<section_id>` stores compact seat states plus monotonic `snapshot_version`. Updated asynchronously via **Transactional Outbox -> Cache Invalidator** within `50–150 ms` of any hold, release, or sale, plus a short `5s` safety TTL fallback.
-- **Read-Repair Tolerance:** Even if the Redis cache lags by `100 ms` and displays a newly held seat as `AVAILABLE`, clicking it simply triggers a clean `409 Conflict` from the authoritative PostgreSQL conditional update—never a double booking!
+- **Read-Repair Tolerance:** even if the Redis cache lags by `100 ms` and displays a newly held seat as `AVAILABLE`, clicking it simply triggers a clean `409 Conflict` from the authoritative PostgreSQL conditional update — never a double booking!
 - **Sold-Out Event Short-Circuit Flag:** Once `remaining_seats == 0`, set a sticky flag `soldout:<event_id>` in Redis/Edge middleware so browsing users immediately see "Waitlist / Sold Out" without hitting DB shards.
 
 ## 14. Asynchronous Processing & Queues
 
-- **Virtual Waiting Room Queue (`Redis ZSET + Stream`):** Assigns deterministic queue sequence numbers (with optional initial lottery shuffle for users arriving before `10:00:00 AM` so millisecond clock races don't reward scripts!), draining steadily according to downstream DB latency feedback (closed-loop backpressure).
+- **Virtual Waiting Room Queue (`Redis ZSET + Stream`):** assigns deterministic queue sequence numbers, draining steadily according to downstream DB latency feedback (closed-loop backpressure).
+  - Optional initial lottery shuffle for users arriving before `10:00:00 AM`, so millisecond clock races don't reward scripts!
 - **Delayed Hold Expiration Wheel (`Kafka / Delayed Job Queue`):** When a 10-minute hold is created, schedule a delayed expiration check for `T + 601s`. If the hold is still `ACTIVE`, mark it `EXPIRED`, revert seats whose `current_hold_id` matches, and trigger Redis seat-map refresh.
 - **Transactional Outbox -> Kafka (`booking.events`):** Reliable async fan-out for:
   1. **Seat Map Cache Updater** (pushes deltas to Redis + optional WebSocket/SSE live-map subscribers).
@@ -324,7 +372,8 @@ Stage 2 removes the thundering herd, but still leaves multi-seat deadlocks, in-t
 ## 15. Partitioning, Replication, and Storage Decisions
 
 - **Sharding Key (`event_id`):** Every query in the critical checkout path (`GET availability`, `POST holds`, `POST bookings`, expiration reaper) is strictly scoped to **one `event_id`**. Hash-sharding PostgreSQL clusters across `N` logical shards by `event_id` eliminates cross-shard distributed transactions (`2PC`) completely.
-- **Mega-Event Isolation (Dedicated Shard Pinning):** A stadium tour dropping `80,000` seats can be pre-pinned via a Shard Routing Table to a dedicated high-IOPS primary + read replicas prior to `T = 0`, preventing noisy-neighbor impact on smaller venues.
+- **Mega-Event Isolation (Dedicated Shard Pinning):** pre-pin a stadium tour dropping `80,000` seats via a Shard Routing Table to a dedicated high-IOPS primary + read replicas prior to `T = 0`.
+  - **Why:** prevents noisy-neighbor impact on smaller venues.
 - **Replication:** Multi-AZ synchronous or semi-synchronous replication (`1 Primary + 2 Replicas` across 3 Availability Zones, `RPO = 0` for committed `SOLD` bookings). Never serve transactional hold verification from async read replicas—only read replicas (or Redis) serve exploratory seat-map browsing.
 
 ## 16. Consistency Model
@@ -334,15 +383,25 @@ Stage 2 removes the thundering herd, but still leaves multi-seat deadlocks, in-t
 - **Payment & Booking Ledger:** **Idempotent Exactly-Once State Transition** driven by `Idempotency-Key` unique constraints and compensating refunds on fence mismatch.
 
 <Warning title="Never Rely on Redis TTL Alone for Seat Hold Correctness">
-Using Redis `SET key hold_id EX 600 NX` without a database fencing token introduces a classic distributed locking bug (the Kleppmann fencing failure): if Process A pauses (GC stop-the-world or slow network) right after checking Redis, Redis expires the lock at `t = 600s` and grants the seat to Process B—then Process A wakes up and charges the user or writes to the database! Always pass a monotonic **`fencing_token`** into the final authoritative database `UPDATE ... WHERE fencing_token = $expected AND hold_expires_at > NOW()`.
+Using Redis `SET key hold_id EX 600 NX` without a database fencing token introduces a classic distributed locking bug (the Kleppmann fencing failure):
+
+1. Process A pauses (GC stop-the-world or slow network) right after checking Redis.
+2. Redis expires the lock at `t = 600s` and grants the seat to Process B.
+3. Process A wakes up and charges the user or writes to the database!
+
+Always pass a monotonic **`fencing_token`** into the final authoritative database `UPDATE ... WHERE fencing_token = $expected AND hold_expires_at > NOW()`.
 </Warning>
 
 ## 17. Failure Handling and Recovery
 
-- **Client Crash / Browser Closed Mid-Checkout:** No action required—seats hold until `hold_expires_at` (`10 min`), after which both lazy reclamation (on the next user's hold attempt) and the delayed expiration reaper restore `AVAILABLE` automatically.
+- **Client Crash / Browser Closed Mid-Checkout:** no action required. Seats hold until `hold_expires_at` (`10 min`), after which two mechanisms restore `AVAILABLE` automatically:
+  - Lazy reclamation on the next user's hold attempt.
+  - The delayed expiration reaper.
 - **Payment Succeeds at PSP, Server Crashes Before Calling `confirmBooking`:**
   - Every payment intent embeds `(booking_id, hold_id, fencing_token)` in PSP metadata.
-  - External PSP **Webhook Handler** (`payment_intent.succeeded`) replays `confirmBooking` idempotently. If the hold is still valid, tickets issue automatically; if the hold already expired (`> 10 min`), the webhook handler detects `0 rows updated` and immediately triggers an automated refund + sends the customer a clear notification.
+  - External PSP **Webhook Handler** (`payment_intent.succeeded`) replays `confirmBooking` idempotently.
+    - **Hold still valid:** tickets issue automatically.
+    - **Hold already expired (`> 10 min`):** the webhook handler detects `0 rows updated` and immediately triggers an automated refund + sends the customer a clear notification.
 - **Redis Cache Node Failure:**
   - Availability reads fall back cleanly (with single-flight request coalescing per `(event_id, section_id)`) to a PostgreSQL read replica while Redis rebuilds.
   - If the Waiting Room Redis shard fails over, signed `admission_token` JWTs already issued remain cryptographically verifiable statelessly at the Booking API!
@@ -350,8 +409,11 @@ Using Redis `SET key hold_id EX 600 NX` without a database fencing token introdu
 
 ## 18. Security Considerations
 
-- **Stateless Cryptographic Admission Tokens:** `X-Admission-Token` is an EdDSA/HMAC-signed JWT containing `(sub: user_id, event_id, jti, exp: +15min)` and tied to session fingerprint/IP hash, preventing attackers from bypassing the Virtual Waiting Room by calling `POST /holds` directly.
-- **Anti-Bot & Anti-Scalper Controls:** Edge Turnstile/proof-of-work challenges before entering the Waiting Room, per-account/per-card ticket limits (`max_seats_per_order = 6` checked across all confirmed bookings for that `event_id`), and dynamic rotating QR barcodes (`TOTP` refreshed every 30s in mobile app) to defeat static screenshot reselling.
+- **Stateless Cryptographic Admission Tokens:** `X-Admission-Token` is an EdDSA/HMAC-signed JWT containing `(sub: user_id, event_id, jti, exp: +15min)` and tied to session fingerprint/IP hash. Attackers cannot bypass the Virtual Waiting Room by calling `POST /holds` directly.
+- **Anti-Bot & Anti-Scalper Controls:**
+  - Edge Turnstile/proof-of-work challenges before entering the Waiting Room.
+  - Per-account/per-card ticket limits (`max_seats_per_order = 6` checked across all confirmed bookings for that `event_id`).
+  - Dynamic rotating QR barcodes (`TOTP` refreshed every 30s in mobile app) to defeat static screenshot reselling.
 - **PCI-DSS Scope Isolation:** Credit card PAN/CVV payloads go directly from browser SDK to a tokenized PCI Vault / PSP iframe (`pm_tok_...`); booking databases store only opaque payment tokens.
 
 ## 19. Observability
@@ -419,7 +481,7 @@ flowchart TB
 
 - **CDN + Virtual Waiting Room:** Absorbs `500k+` flash-sale requests/sec at the edge, issuing `admission_token`s strictly at the pace `EventDB` confirms healthy latency (`closed-loop backpressure`).
 - **Availability Read Service + Redis:** Serves live seat availability from section-level cached bitsets; outbox-driven updates push changes within `100 ms`.
-- **Booking & Seat Hold Service + EventDB:** Executes sorted multi-seat locking in a `5 ms` transaction, issues a monotonic `fencing_token`, runs PSP authorization *outside* locks, and confirms only if `(current_hold_id, fencing_token, hold_expires_at > NOW())` still match.
+- **Booking & Seat Hold Service + EventDB:** executes sorted multi-seat locking in a `5 ms` transaction, issues a monotonic `fencing_token`, and runs PSP authorization *outside* locks. It confirms only if `(current_hold_id, fencing_token, hold_expires_at > NOW())` still match.
 - **Scaling & Failure Behavior:** Adding new stadium capacity simply provisions additional `event_id` shards. If `TicketSvc` or `CacheSync` lags, confirmed bookings remain safely durable in `EventDB` and `outbox_events` drains reliably once workers recover.
 
 ### TypeScript / Pseudocode: Deadlock-Free Atomic Seat Hold & Fenced Confirmation
@@ -589,7 +651,7 @@ interface DbTx {
 }
 ```
 
-*Limitations & Design Rationale:* Notice that in multi-seat holds, storing `seat_holds.fencing_token` and validating `current_hold_id = $3 AND hold_expires_at > NOW()` (plus storing per-seat `fencing_token` or a single hold-level token derived monotonically from an event sequence) guarantees that **no expired hold can ever overwrite a seat re-acquired by a later buyer**. Also notice `ORDER BY seat_id ASC FOR UPDATE` completely eliminates multi-seat lock-order deadlocks.
+*Limitations & Design Rationale:* in multi-seat holds, storing `seat_holds.fencing_token` and validating `current_hold_id = $3 AND hold_expires_at > NOW()` (plus storing per-seat `fencing_token`, or a single hold-level token derived monotonically from an event sequence) guarantees that **no expired hold can ever overwrite a seat re-acquired by a later buyer**. `ORDER BY seat_id ASC FOR UPDATE` completely eliminates multi-seat lock-order deadlocks.
 
 ## 22. Requirement Verification
 
@@ -604,7 +666,8 @@ interface DbTx {
 ## 23. Interview Follow-Up Questions
 
 1. **How would you adapt this design for General Admission (unseated) concerts selling 40,000 standing tickets simultaneously?**
-   - *Reasoning:* General admission has **inventory fungibility** (any ticket equals any other ticket). Putting 1 row `UPDATE events SET remaining = remaining - qty` creates a severe **single-row lock bottleneck** (`~100–300` TPS ceiling!). Instead, split the 40,000 GA inventory across **32 or 64 bucket rows** (`(event_id, bucket_0..63)`, each holding `~625–1,250` tickets). Incoming holds pick a random bucket `(hash(user_id) % 64)` and probe adjacent buckets if empty—scaling write throughput `32–64×` while preserving exact `0`-oversell ACID guarantees!
+   - *Reasoning:* general admission has **inventory fungibility** (any ticket equals any other ticket). Putting 1 row `UPDATE events SET remaining = remaining - qty` creates a severe **single-row lock bottleneck** (`~100–300` TPS ceiling!).
+     - **Instead:** split the 40,000 GA inventory across **32 or 64 bucket rows** (`(event_id, bucket_0..63)`, each holding `~625–1,250` tickets). Incoming holds pick a random bucket `(hash(user_id) % 64)` and probe adjacent buckets if empty — scaling write throughput `32–64×` while preserving exact `0`-oversell ACID guarantees!
 2. **What happens if a buyer opens two browser tabs and tries to hold seats `[A1, A2]` in both tabs?**
    - *Reasoning:* `Idempotency-Key` is unique per checkout submission attempt, and `max_active_holds_per_user` (or `max_seats_per_event = 6` checked inside the transaction) caps hoarding. Even across tabs, the second tab gets `409 Conflict` if requesting the same seats, or hits the per-user cap.
 3. **Why use a Waiting Room lottery at `T = 0` instead of strict first-come-first-served millisecond timestamps?**
@@ -627,7 +690,8 @@ interface DbTx {
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — Holding DB locks and connections over external network RTT collapses throughput and pools.</strong></p>
-    <p>By Little's Law, if each checkout holds a DB connection and seat row lock for <code>1,000 ms</code> waiting on Visa/Acquirer, a pool of <code>100</code> connections caps at <code>100 TPS</code> globally—and any PSP slowdown causes immediate cascading pool exhaustion across every service sharing that database.</p>
+    <p>By Little's Law, if each checkout holds a DB connection and seat row lock for <code>1,000 ms</code> waiting on Visa/Acquirer, a pool of <code>100</code> connections caps at <code>100 TPS</code> globally.</p>
+    <p><strong>Consequence:</strong> any PSP slowdown causes immediate cascading pool exhaustion across every service sharing that database.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -656,7 +720,7 @@ interface DbTx {
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Original bandwidth:</strong> <code>20,000 users ÷ 2s = 10,000 QPS × 120 KB = 1.2 GB/s (9.6 Gbps)</code>.</p>
     <p><strong>Optimization 1 — Split Static Geometry From Dynamic State + Section Scoping:</strong> Put the <code>120 KB</code> seat coordinates/labels onto CDN as immutable venue geometry. Serve live availability per <strong>selected section</strong> (e.g., 1,000 seats in Section 104 = <code>~2 KB</code> gzipped JSON or a <code>250-byte</code> 2-bit bitmask!), dropping dynamic payload by <code>~60×</code>.</p>
-    <p><strong>Optimization 2 — Versioned Delta Polling / SSE Push:</strong> Pass <code>?since_version=84129</code> (or ETag) so unchanged sections return <code>304 Not Modified</code> (<code>~200 bytes</code> headers), or push only changed seat IDs over Server-Sent Events (SSE).</p>
+    <p><strong>Optimization 2 — Versioned Delta Polling / SSE Push:</strong> pass <code>?since_version=84129</code> (or ETag) so unchanged sections return <code>304 Not Modified</code> (<code>~200 bytes</code> headers). Alternatively, push only changed seat IDs over Server-Sent Events (SSE).</p>
     <p><strong>New bandwidth:</strong> At <code>2 KB</code> per section refresh (`10,000 QPS`), origin egress drops to <code>20 MB/s ≈ 160 Mbps</code> (a <strong>98.3% bandwidth reduction</strong> from <code>9.6 Gbps</code>!).</p>
   </ExpandableAnswer>
 </PracticeQuestion>
@@ -665,6 +729,6 @@ interface DbTx {
 - **Virtual Waiting Rooms + CDN static maps** solve flash-sale thundering herds by shedding 99% of excess traffic before it reaches transactional databases.
 - **Shard transactional seat inventory by `event_id`** so hot drops isolate cleanly without affecting unrelated events.
 - Eliminate multi-seat deadlocks completely by **sorting `seat_ids` canonically** before acquiring `FOR UPDATE` row locks.
-- **Never hold database locks across external payment calls:** use a short hold TX, charge outside locks, and commit using **`fencing_token` + `hold_expires_at > NOW()`** with automatic compensating refunds if a hold expires mid-payment.
+- **Never hold database locks across external payment calls:** use a short hold TX, charge outside locks, and commit using **`fencing_token` + `hold_expires_at > NOW()`**, with automatic compensating refunds if a hold expires mid-payment.
 - Pair **lazy TTL reclamation** with a **delayed expiration queue** so seats return cleanly to `AVAILABLE` without stale lock leaks.
 </KeyTakeaways>

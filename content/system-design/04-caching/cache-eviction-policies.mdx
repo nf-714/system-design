@@ -24,15 +24,23 @@ After completing this lesson, you will be able to:
 
 Cache memory is strictly finite. Once your cache reaches its configured ceiling (`maxmemory`), every newly inserted key forces a zero-sum decision: **which existing resident key must be evicted to make room?**
 
-Choosing the wrong eviction policy silently destroys system performance. Even with 64 GB of RAM, a poorly matched policy lets a single nightly table scan wipe out your entire active working set—collapsing hit ratio from 98% to 10% and slamming your database with miss storms. Designing a high-hit-ratio cache requires matching replacement mechanics to real access patterns: recency bursts, skewed long-term popularity, and occasional sequential scans.
+Choosing the wrong eviction policy silently destroys system performance. Even with 64 GB of RAM, a poorly matched policy lets a single nightly table scan wipe out your entire active working set. The hit ratio collapses from 98% to 10%, and miss storms slam your database.
+
+Designing a high-hit-ratio cache means matching replacement mechanics to real access patterns:
+
+- Recency bursts
+- Skewed long-term popularity
+- Occasional sequential scans
 
 ## The Problem Before the Solution
 
 Consider an e-commerce service caching the top 1 million product SKUs (`~97%` hit ratio). Every night at 2:00 AM, a recommendation batch job queries 5 million cold, discontinued SKUs through the same API:
 
 1. **Under FIFO (First-In, First-Out):** Even without a batch scan, FIFO evicts keys purely by insertion age—throwing out the #1 bestselling homepage SKU simply because it entered the cache an hour ago.
-2. **Under Exact LRU (Least Recently Used):** As the batch job sweeps 5 million cold SKUs once each, every single cold key enters at the MRU head and pushes real hot SKUs out the LRU tail. Within minutes, the working set is completely evicted (**scan pollution**).
-3. **Under Pure Un-Aged LFU (Least Frequently Used):** Suppose you switch to pure frequency counters (`LFU`). The 2:00 AM scan fails to evict hot SKUs—great!—until a holiday promotion ends. Last week's retired promo SKUs amassed `count = 500,000`, so they sit in RAM forever (**frequency pollution**) while today's brand-new trending products start at `count = 1` and get evicted immediately (**cold-start starvation**)!
+2. **Under Exact LRU (Least Recently Used):** The batch job sweeps 5 million cold SKUs once each. Every cold key enters at the MRU head and pushes real hot SKUs out the LRU tail. Within minutes, the working set is completely evicted (**scan pollution**).
+3. **Under Pure Un-Aged LFU (Least Frequently Used):** Suppose you switch to pure frequency counters (`LFU`). The 2:00 AM scan fails to evict hot SKUs—great! Then a holiday promotion ends, and two problems appear:
+   - **Frequency pollution:** last week's retired promo SKUs amassed `count = 500,000`, so they sit in RAM forever.
+   - **Cold-start starvation:** today's brand-new trending products start at `count = 1` and get evicted immediately!
 
 Modern replacement policies (**ARC**, **W-TinyLFU**, and **Redis aged LFU**) exist specifically to defeat these three failure modes simultaneously.
 
@@ -40,7 +48,10 @@ Modern replacement policies (**ARC**, **W-TinyLFU**, and **Redis aged LFU**) exi
 
 ### 1. Belady's Optimal Algorithm (MIN) — The Theoretical Ceiling
 
-In 1966, Laszlo Belady proved the theoretical optimal replacement rule (**MIN**): *always evict the item that will not be accessed again for the longest time in the future*. Obviously, a live server cannot see the future—so **MIN** is unimplementable online—but offline trace replays use **MIN** to measure how close LRU, ARC, or TinyLFU comes to perfection.
+In 1966, Laszlo Belady proved the theoretical optimal replacement rule (**MIN**): *always evict the item that will not be accessed again for the longest time in the future*.
+
+- **Online:** a live server cannot see the future, so **MIN** is unimplementable.
+- **Offline:** trace replays use **MIN** to measure how close LRU, ARC, or TinyLFU comes to perfection.
 
 ### 2. FIFO and Random Replacement
 
@@ -57,11 +68,43 @@ In 1966, Laszlo Belady proved the theoretical optimal replacement rule (**MIN**)
   2. **Pointer overhead & lock contention:** `prev`/`next` pointers add `16+` bytes per key, and multi-threaded caches must lock/mutate the global linked list on *every single read*!
 - **Redis Approximated LRU:** To avoid `16 bytes/key` of linked-list pointers across millions of keys, Redis stores a compact **24-bit idle timestamp** inside each `robj`. On eviction, Redis randomly samples `N` keys (`maxmemory-samples`, default `5`; setting `10` closely approximates true LRU) and evicts the sample with the longest idle time.
 
+```pixel
+title: Who has to leave when the cache is full?
+n = doc 0,0.8 New item D
+a = box 1.5,0 A
+b = box 2.5,0.8 B
+c = box 3.5,1.6 C
+lru = gate 1.5,2 LRU
+lfu = gate 0.3,2.3 LFU
+# The cache is full | A was used 100 times but not today. B was used twice this morning. C was used once, a second ago.
+@a accent "100 uses, old"
+@b accent "2 uses, recent"
+@c accent "1 use, just now"
+# LRU asks: how long ago? | It removes the item that has gone unused the longest. That is A, even though A is the most popular.
+lru > a: longest unused !warn
+@a warn "evicted by LRU"
+@lru warn ""
+# LFU asks: how often? | It removes the item used the fewest times. That is C, even though C may be about to become popular.
+@a accent "100 uses, old"
+@lru none ""
+lfu > c: least used !warn
+@c warn "evicted by LFU"
+@lfu warn ""
+# Each can be fooled | One big scan fills an LRU cache with junk. In LFU, yesterday's star is hard to remove. Newer policies look at both.
+@lru accent "weak to scans"
+@lfu accent "slow to forget"
+@c accent "1 use, just now"
+```
+
 ### 4. LFU (Least Frequently Used) & Redis Logarithmic Morris Counters
 
 **LFU** prioritizes **popularity** over recency, protecting frequently requested keys from one-off scans. To solve **stale high-frequency dominance** and **64-bit counter memory bloat**, production caches add **aging (decay)** and **probabilistic counting**:
 
-- **Redis LFU (`allkeys-lfu`):** Packs an **8-bit logarithmic frequency counter (`0..255`)** plus **16-bit last-decrement timestamp** into the exact same 24 bits of `robj`—adding **zero bytes** per key! New keys initialize at count `5` (protecting against instant cold-start eviction). Instead of incrementing by 1 on every read, Redis uses a probabilistic **Morris counter** (`lfu-log-factor`): reaching count `255` takes roughly a million accesses. And every `lfu-decay-time` minutes without reads, the counter decrements—gradually retiring yesterday's trends.
+- **Redis LFU (`allkeys-lfu`):** Fits frequency tracking into the exact same 24 bits of `robj`, adding **zero bytes** per key!
+  - **Layout:** an **8-bit logarithmic frequency counter (`0..255`)** plus a **16-bit last-decrement timestamp**.
+  - **New keys:** they initialize at count `5`, which protects against instant cold-start eviction.
+  - **Counting:** instead of incrementing by 1 on every read, Redis uses a probabilistic **Morris counter** (`lfu-log-factor`). Reaching count `255` takes roughly a million accesses.
+  - **Decay:** every `lfu-decay-time` minutes without reads, the counter decrements. This gradually retires yesterday's trends.
 
 ### 5. ARC (Adaptive Replacement Cache)
 
@@ -122,7 +165,12 @@ Let's trace **FIFO vs. LRU vs. Belady's MIN** step by step on a small cache of *
 
 Now test a **5-key cyclic scan (`A, B, C, D, E, A, B, C, D, E`) in a Capacity = 4 Cache**:
 - **Exact LRU:** Every new access evicts the key needed on the *very next step* -> **0 Hits / 10 Accesses (0% hit ratio)!**
-- **W-TinyLFU / Admission-Filtered Cache:** Once `A, B, C` settle into Main Cache (`[A, B, C]` plus 1-slot window), when `D` and `E` churn through the 1-slot window with lower sketch frequency, they are **rejected** from evicting `A, B, C` -> achieving **60% steady-state hit ratio** on the exact same 4-slot cache!
+- **W-TinyLFU / Admission-Filtered Cache:**
+  1. `A, B, C` settle into Main Cache (`[A, B, C]` plus 1-slot window).
+  2. `D` and `E` churn through the 1-slot window with lower sketch frequency.
+  3. They are **rejected** from evicting `A, B, C`.
+
+  The result is a **60% steady-state hit ratio** on the exact same 4-slot cache!
 
 </WorkedExample>
 
@@ -179,11 +227,15 @@ flowchart LR
   Protected -->|"Overflow Demotes"| Probation
   Probation -->|"Tail Victim"| Filter
 ```
+
 </ArchitectureDiagram>
 
 ### Architectural Breakdown
 
-- **Component Responsibilities:** The `Count-Min Sketch` estimates historical frequency compactly with built-in aging; `Window LRU` gives brand-new keys short-term burst protection; `Main SLRU` separates proven repeat winners (`Protected`) from newly admitted candidates (`Probation`).
+- **Component Responsibilities:**
+  - `Count-Min Sketch` estimates historical frequency compactly, with built-in aging.
+  - `Window LRU` gives brand-new keys short-term burst protection.
+  - `Main SLRU` separates proven repeat winners (`Protected`) from newly admitted candidates (`Probation`).
 - **Data Flow & Communication:** Hits inside `Window`, `Probation`, or `Protected` record accesses into ring-buffered sketches (in Caffeine, batched asynchronously via ring buffers to avoid read-path lock contention!). Only evicted window items cross the admission gate `Filter`.
 - **Scaling Behavior:** Because the sketch sizes proportionally in sub-4-bit counters and read-path reordering batches via thread-local buffers, W-TinyLFU scales cleanly across multi-core in-process heaps without global LRU mutex stalls.
 - **Failure Behavior:** Under extreme uniform random floods (`100%` unique keys), the 1% Window absorbs churn while the admission filter protects the 99% Main cache from collapsing—a massive improvement over unguarded LRU.
@@ -208,13 +260,17 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified production engine — Redis (`src/evict.c`):** Redis uses randomized sampled LRU and a 24-bit **Morris probabilistic LFU counter** with time decay (`allkeys-lfu`), avoiding `16 B` doubly linked list pointers across billions of keys while matching exact LRU/LFU hit ratios within ~1% when `maxmemory-samples` is tuned to `10`.
-- **Verified production libraries — Caffeine (JVM) & Ristretto (Go):** Published by Gil Einziger, Roy Friedman, and Ben Manes (*ACM Transactions on Storage*, 2017), **W-TinyLFU** outperformed LRU, LFU, and ARC across real production traces (Wikipedia, Search, OLTP) while scaling across multi-core CPUs using lock-free ring buffers to batch sketch updates.
+- **Verified production engine — Redis (`src/evict.c`):** Redis uses randomized sampled LRU and a 24-bit **Morris probabilistic LFU counter** with time decay (`allkeys-lfu`).
+  - **Memory:** this avoids `16 B` doubly linked list pointers across billions of keys.
+  - **Accuracy:** it matches exact LRU/LFU hit ratios within ~1% when `maxmemory-samples` is tuned to `10`.
+- **Verified production libraries — Caffeine (JVM) & Ristretto (Go):** **W-TinyLFU** was published by Gil Einziger, Roy Friedman, and Ben Manes (*ACM Transactions on Storage*, 2017).
+  - **Hit ratio:** it outperformed LRU, LFU, and ARC across real production traces (Wikipedia, Search, OLTP).
+  - **Scaling:** it scales across multi-core CPUs by using lock-free ring buffers to batch sketch updates.
 - **Verified storage system — ZFS ARC:** Nimrod Megiddo and Dharmendra Modha introduced **ARC** at FAST 2003 specifically to fix Linux/BSD LRU scan-pollution failures in storage servers. After IBM's ARC patent expired in 2023, ARC also became unencumbered for broader open-source adoption.
 
 ## Code / Pseudocode Example
 
-Even though production multi-core heaps favor W-TinyLFU, implementing an **`O(1)` Exact LRU Cache** from scratch (using a `Map` plus doubly linked list with sentinel `head` and `tail` nodes) remains an essential systems skill and classic coding/LLD interview benchmark.
+Production multi-core heaps favor W-TinyLFU. Even so, implementing an **`O(1)` Exact LRU Cache** from scratch remains an essential systems skill and a classic coding/LLD interview benchmark. It uses a `Map` plus a doubly linked list with sentinel `head` and `tail` nodes.
 
 ```ts
 class LruNode<K, V> {
@@ -304,24 +360,41 @@ export class O1LruCache<K, V> {
 ### How This Code Works and Its Limitations
 
 - **Inputs and outputs:** `get(key)` returns the stored value in `O(1)` time (promoting the node to MRU) or `undefined` on a miss. `put(key, value)` inserts or updates in `O(1)` time and returns the evicted LRU key (if capacity was full), which callers can use for metrics or cleanup hooks.
-- **Design rationale:** Dummy sentinel `head` and `tail` nodes eliminate special-case `null` checks when unlinking the first, last, or only element (`capacity = 1`). Note that in JavaScript/TypeScript specifically, `Map` already preserves insertion order (`delete` + `set` simulates LRU cleanly for single-process helpers), whereas writing the explicit doubly linked list demonstrates the language-agnostic `O(1)` systems pointer structure (required in Go, Java, Rust, or C++).
+- **Design rationale:** Dummy sentinel `head` and `tail` nodes eliminate special-case `null` checks when unlinking the first, last, or only element (`capacity = 1`).
+  - **In JavaScript/TypeScript specifically:** `Map` already preserves insertion order, so `delete` + `set` simulates LRU cleanly for single-process helpers.
+  - **Why write the list anyway:** the explicit doubly linked list demonstrates the language-agnostic `O(1)` systems pointer structure (required in Go, Java, Rust, or C++).
 - **Limitations:** First, capacity is measured in **entry count**, not **byte size** (in production, one huge 500 KB value could blow RAM unless bounded by `currentBytes <= maxBytes`). Second, `O1LruCache` has no scan resistance (`K+1` cyclic loops yield 0% hits), no TTL expiration, and no thread-safety locking.
 
 ## Common Mistakes and Misconceptions
 
 <Warning title="Setting Redis maxmemory-policy to volatile-lru When Keys Lack TTLs">
-By default, Redis uses `noeviction`. Many teams switch to `volatile-lru` thinking "evict least recently used keys." Yet `volatile-lru` can ONLY evict keys that have an explicit expiration (`EX`/`PEXPIRE`). If your app stores persistent keys without TTLs, `volatile-lru` cannot evict them—causing Redis to throw `OOM command not allowed` write errors even while configured with an LRU policy! Use `allkeys-lru` or `allkeys-lfu` for pure caches.
+By default, Redis uses `noeviction`. Many teams switch to `volatile-lru` thinking "evict least recently used keys."
+
+Yet `volatile-lru` can ONLY evict keys that have an explicit expiration (`EX`/`PEXPIRE`). If your app stores persistent keys without TTLs, `volatile-lru` cannot evict them. Redis then throws `OOM command not allowed` write errors even while configured with an LRU policy!
+
+Use `allkeys-lru` or `allkeys-lfu` for pure caches.
 </Warning>
 
-- **Sizing cache capacity purely by item count instead of memory bytes:** A cache capped at `100,000` keys uses `10 MB` if entries are `100 bytes`—or `10 GB` if a developer starts caching `100 KB` PDFs under the same key limit!
-- **Assuming LFU always beats LRU:** When user preferences shift rapidly over short windows (e.g., breaking live news feed items read heavily for 10 minutes and never again), un-aged or slow-decaying LFU lags behind recency unless decay is tuned tightly.
-- **Ignoring the difference between `allkeys-lru` and `noeviction` for mixed workloads:** Never share one Redis instance between **authoritative session/queue state** (which must NOT be evicted) and **ephemeral lookaside cache entries** (which must be evictable). Isolate them onto separate Redis instances or clusters!
+- **Sizing cache capacity purely by item count instead of memory bytes:** Take a cache capped at `100,000` keys. It uses `10 MB` if entries are `100 bytes`. It uses `10 GB` if a developer starts caching `100 KB` PDFs under the same key limit!
+- **Assuming LFU always beats LRU:** User preferences can shift rapidly over short windows (e.g., breaking live news feed items read heavily for 10 minutes and never again). In that case, un-aged or slow-decaying LFU lags behind recency unless decay is tuned tightly.
+- **Ignoring the difference between `allkeys-lru` and `noeviction` for mixed workloads:** Never let these two share one Redis instance:
+  - **Authoritative session/queue state**, which must NOT be evicted.
+  - **Ephemeral lookaside cache entries**, which must be evictable.
+
+  Isolate them onto separate Redis instances or clusters!
 
 ## Failure Scenarios
 
-1. **The `volatile-lru` OOM Write Outage:** An engineer provisions a shared Redis cache with `maxmemory 8GB` and `maxmemory-policy volatile-lru`. Six months later, a new microservice caches feature configs without setting `EX`. Once non-expiring keys consume `8 GB`, Redis hits `maxmemory`, finds zero volatile candidates to evict, and immediately rejects every `SET`, `HSET`, and `LPUSH` across the entire cluster with `OOM` errors.
-2. **Nightly Scan Pollution Collapse:** An analytics pipeline queries `GET /users/{id}` sequentially across 10 million archived accounts through an exact LRU cache (`capacity = 2 million`). Active user sessions are wiped clean; morning traffic hits a 12% hit rate and triggers a database CPU outage. Mitigation: bypass cache for batch exports, separate batch pools, or adopt scan-resistant **W-TinyLFU** / **aged LFU**.
-3. **Key-Size Skew OOM:** One malformed query caches a `50 MB` serialized list under a single key on a small local cache bounded only by entry count (`10,000` entries), crashing the API container with a heap OOM kill before entry-count eviction ever triggers.
+1. **The `volatile-lru` OOM Write Outage:**
+   1. An engineer provisions a shared Redis cache with `maxmemory 8GB` and `maxmemory-policy volatile-lru`.
+   2. Six months later, a new microservice caches feature configs without setting `EX`.
+   3. Non-expiring keys consume `8 GB`, and Redis hits `maxmemory`.
+   4. Redis finds zero volatile candidates to evict. It immediately rejects every `SET`, `HSET`, and `LPUSH` across the entire cluster with `OOM` errors.
+2. **Nightly Scan Pollution Collapse:**
+   - **Cause:** an analytics pipeline queries `GET /users/{id}` sequentially across 10 million archived accounts through an exact LRU cache (`capacity = 2 million`).
+   - **Effect:** active user sessions are wiped clean. Morning traffic hits a 12% hit rate and triggers a database CPU outage.
+   - **Mitigation:** bypass cache for batch exports, separate batch pools, or adopt scan-resistant **W-TinyLFU** / **aged LFU**.
+3. **Key-Size Skew OOM:** A small local cache is bounded only by entry count (`10,000` entries). One malformed query caches a `50 MB` serialized list under a single key. The API container crashes with a heap OOM kill before entry-count eviction ever triggers.
 
 ## Knowledge Checks
 
@@ -356,7 +429,7 @@ By default, Redis uses `noeviction`. Many teams switch to `volatile-lru` thinkin
     <p><strong>LRU Total: 2 Hits / 12 Accesses.</strong></p>
     <p><strong>(b) FIFO (Capacity = 3, oldest on left):</strong></p>
     <p>1(M)->[1], 2(M)->[1,2], 3(M)->[1,2,3], 4(M)->[2,3,4], 1(M)->[3,4,1], 2(M)->[4,1,2], 5(M)->[1,2,5], <strong>1(H)</strong>->[1,2,5], <strong>2(H)</strong>->[1,2,5], 3(M)->[2,5,3], 4(M)->[5,3,4], <strong>5(H)</strong>->[5,3,4].</p>
-    <p><strong>FIFO Total: 3 Hits / 12 Accesses.</strong> Notice that on this looping trace, FIFO retains <code>5</code> long enough to hit step 12, beating LRU (3 vs 2 hits) because LRU promoted <code>1</code> and <code>2</code> past <code>5</code> before the loop restarted.</p>
+    <p><strong>FIFO Total: 3 Hits / 12 Accesses.</strong> Notice that FIFO beats LRU on this looping trace (3 vs 2 hits). FIFO retains <code>5</code> long enough to hit step 12. LRU promoted <code>1</code> and <code>2</code> past <code>5</code> before the loop restarted.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -368,7 +441,11 @@ By default, Redis uses `noeviction`. Many teams switch to `volatile-lru` thinkin
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>1. Defeating scan pollution:</strong> W-TinyLFU places a <strong>4-bit Count-Min Sketch admission filter</strong> in front of the 99% Main Segmented LRU. One-hit-wonder items from a sequential scan never achieve higher sketch frequency than proven resident items in Main Probation, so the filter <strong>rejects</strong> them before they can evict the working set.</p>
-    <p><strong>2. Defeating LFU cold-start & stale frequency pollution:</strong> Newly inserted items first enter a <strong>1% Window LRU</strong>, giving fresh viral keys a grace period to gather repeat hits instead of getting dropped immediately at frequency 1. Meanwhile, periodic <strong>halving</strong> (<code>&gt;&gt; 1</code>) of the 4-bit sketch counters ages out old historical popularity automatically while using only ~2–4 bytes per item.</p>
+    <p><strong>2. Defeating LFU cold-start & stale frequency pollution:</strong></p>
+    <ul>
+      <li><strong>Cold start:</strong> newly inserted items first enter a <strong>1% Window LRU</strong>. This gives fresh viral keys a grace period to gather repeat hits instead of getting dropped immediately at frequency 1.</li>
+      <li><strong>Stale popularity:</strong> periodic <strong>halving</strong> (<code>&gt;&gt; 1</code>) of the 4-bit sketch counters ages out old historical popularity automatically. It uses only ~2–4 bytes per item.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -381,7 +458,7 @@ By default, Redis uses `noeviction`. Many teams switch to `volatile-lru` thinkin
   <ExpandableAnswer title="Show Answer & Reasoning">
     <ul>
       <li><strong>(a) In-process catalog cache:</strong> Use a <strong>W-TinyLFU</strong> library (Caffeine in Java / Ristretto in Go) bounded by <strong>byte weight</strong> rather than entry count. It handles multi-core read concurrency with minimal lock contention and protects hot catalog items from catalog-crawler scans.</li>
-      <li><strong>(b) Redis tier:</strong> <strong>Split into two isolated Redis instances/clusters!</strong> Put ephemeral lookaside caches on a Redis pool configured with <code>allkeys-lfu</code> (or <code>allkeys-lru</code>), and put persistent auth blocklist entries on a separate Redis instance configured with <code>noeviction</code> (and snapshots/replication) so cache churn can never silently evict a security blocklist rule!</li>
+      <li><strong>(b) Redis tier:</strong> <strong>Split into two isolated Redis instances/clusters!</strong> <ul> <li><strong>Ephemeral lookaside caches:</strong> a Redis pool configured with <code>allkeys-lfu</code> (or <code>allkeys-lru</code>).</li> <li><strong>Persistent auth blocklist entries:</strong> a separate Redis instance configured with <code>noeviction</code> (and snapshots/replication).</li> </ul> Cache churn can then never silently evict a security blocklist rule! </li>
     </ul>
   </ExpandableAnswer>
 </PracticeQuestion>

@@ -22,23 +22,66 @@ After completing this lesson, you will be able to:
 
 ## Introduction
 
-Timeouts and exponential-backoff retries handle brief hiccups well. However, when a downstream service is genuinely sick—suffering a deadlocked database pool, an OOM crash loop, or an overloaded external payment gateway—sending every incoming request across the network just to wait 2 seconds and fail repeatedly is disastrous.
+Timeouts and exponential-backoff retries handle brief hiccups well. They are not enough when a downstream service is genuinely sick: a deadlocked database pool, an OOM crash loop, or an overloaded external payment gateway. Sending every incoming request across the network just to wait 2 seconds and fail repeatedly is disastrous.
 
-Worse than wasting time on guaranteed failures, waiting on broken calls ties up threads, sockets, and memory inside the **calling** service until the healthy caller crashes too. A **circuit breaker**—named after the electrical switch that trips to prevent house fires—monitors downstream health in real time, **trips OPEN** when failure or slow-call thresholds breach, fails subsequent requests locally in microseconds (`<0.1 ms`), and periodically tests recovery via controlled **HALF-OPEN** probes.
+Waiting on broken calls does worse than waste time on guaranteed failures. It ties up threads, sockets, and memory inside the **calling** service until the healthy caller crashes too.
+
+A **circuit breaker** is named after the electrical switch that trips to prevent house fires. It:
+
+1. Monitors downstream health in real time.
+2. **Trips OPEN** when failure or slow-call thresholds breach.
+3. Fails subsequent requests locally in microseconds (`<0.1 ms`).
+4. Periodically tests recovery via controlled **HALF-OPEN** probes.
 
 ## The Problem Before the Solution
 
 Imagine an API service processing `4,000 QPS` that calls a downstream Fraud Scoring microservice (`W_normal = 15 ms` latency). Under normal conditions, Little's Law (`L = λ × W`) tells us the API tier holds `4,000 × 0.015 = 60` concurrent sockets/worker tasks open at any instant.
 
-At `11:30:00`, Fraud Scoring suffers a severe lock contention bug: it no longer crashes cleanly with instant `500` errors—instead, every TCP connection hangs for the full client timeout (`W_timeout = 2,500 ms` = `2.5 s`) before aborting:
+At `11:30:00`, Fraud Scoring suffers a severe lock contention bug. It no longer crashes cleanly with instant `500` errors. Instead, every TCP connection hangs for the full client timeout (`W_timeout = 2,500 ms` = `2.5 s`) before aborting:
 
 1. **Little's Law explosion:** Instantly, concurrent in-flight calls on the API tier jump from `60` to `4,000 × 2.5 = 10,000` held connections and worker contexts!
-2. **Caller collapse:** Even though the Fraud Scoring bug didn't touch login, catalog search, or order viewing, those `10,000` stalled threads exhaust the API pods' RAM (`2.4+ GB` in request state) and event-loop/socket descriptors, bringing down the entire API fleet.
+2. **Caller collapse:** The Fraud Scoring bug didn't touch login, catalog search, or order viewing. Even so, those `10,000` stalled threads exhaust the API pods' RAM (`2.4+ GB` in request state) and event-loop/socket descriptors, bringing down the entire API fleet.
 3. **Zero recovery window:** Whenever a Fraud Scoring pod manages to restart, the full `4,000 QPS` flood hits it instantaneously before JIT warmup or connection pools initialize, knocking it right back over.
 
 Timeouts cap *per-request* waiting, but only a **circuit breaker** stops new requests from entering a failing dependency at all.
 
 ## First-Principles Explanation
+
+```pixel
+title: Stop calling a service that is down
+a = server 0,0.8 Checkout
+b = gate 1.6,0.8 Breaker
+r = server 3.2,0.8 Reviews
+f = doc 1.6,2.1 Backup answer
+a -- b
+b -- r
+b .. f
+# Closed means flowing | As in an electrical circuit, closed lets things through. The breaker just counts failures.
+a > b
+b > r: get reviews
+r > b: ok !ok
+@b ok "closed"
+# Reviews start timing out | Each call waits seconds and fails. Checkout's threads get stuck waiting too.
+@r bad "very slow"
+b > r: timeout !bad
+b > r: timeout !bad
+@b warn "counting failures"
+# Open means blocked | After too many failures the breaker stops calling. It answers at once with something simple.
+@b bad "open"
+a > b
+b > f: use backup
+f > a: no reviews now !ok
+@a ok "still works"
+# Try one call | After a pause, the breaker lets a single test call through. This is the half-open state.
+@b warn "half-open"
+@r ok "recovered"
+b > r: test
+r > b: ok !ok
+# Back to normal | The test worked, so calls flow again. If it had failed, the breaker would have opened for another round.
+@b ok "closed"
+a > b !ok
+b > r !ok
+```
 
 ### The Three States of a Circuit Breaker
 
@@ -46,7 +89,10 @@ Popularized for software systems by Michael Nygard (*Release It!*), a circuit br
 
 1. **CLOSED (Normal Operation):**
    - Requests pass directly to the downstream dependency.
-   - A **sliding window** (either last `N` calls in a ring buffer or last `T` seconds in time buckets) records outcomes: `SUCCESS`, `FAILURE` (`5xx`, timeout, network exception), or `SLOW_CALL` (completed in `> slowCallDurationMs`, even if HTTP `200`).
+   - A **sliding window** (either last `N` calls in a ring buffer or last `T` seconds in time buckets) records outcomes:
+     - `SUCCESS`
+     - `FAILURE` (`5xx`, timeout, network exception)
+     - `SLOW_CALL` (completed in `> slowCallDurationMs`, even if HTTP `200`)
    - **Minimum sample guard:** The breaker evaluates thresholds **only** once `totalCalls >= minimumNumberOfCalls` (for example, `20` calls), preventing a single startup glitch (`1/1 = 100%` error) from falsely tripping the circuit.
    - If `failureRate >= failureThreshold` **OR** `slowCallRate >= slowCallThreshold`, state transitions to **OPEN**.
 2. **OPEN (Fail-Fast Shedding):**
@@ -63,7 +109,9 @@ Ordering resilience wrappers backwards introduces subtle bugs. Standard client m
 
 `Caller -> Fallback -> Circuit Breaker -> Rate Limiter / Bulkhead -> Retry -> Per-Attempt Timeout -> Network`
 
-- **Circuit Breaker wraps Retry:** If Retry sits *outside* Circuit Breaker, every logical request repeats 3 times against an open circuit—or worse, one failing logical request logs 4 distinct failures into the breaker window prematurely! With Circuit Breaker *outside* Retry (or Retry explicitly refusing to retry `CircuitOpenError`), an OPEN breaker halts retries instantly.
+- **Circuit Breaker wraps Retry:**
+  - **Retry *outside* Circuit Breaker:** every logical request repeats 3 times against an open circuit. Or worse, one failing logical request logs 4 distinct failures into the breaker window prematurely!
+  - **Circuit Breaker *outside* Retry** (or Retry explicitly refusing to retry `CircuitOpenError`): an OPEN breaker halts retries instantly.
 - **Per-Attempt Timeout sits innermost:** Timeout measures each individual network attempt (`300 ms`), feeding clean `TimeoutError` signals into both Retry and the Circuit Breaker's failure counter.
 
 <Callout type="tip" title="Detect Gray Failures With Slow-Call Thresholds">
@@ -124,7 +172,7 @@ Trace how a fleet of `20` API pods protects itself when the external Tax Calcula
 1. **Normal `CLOSED` Monitoring:** Each API pod runs an in-process `CircuitBreaker` per downstream dependency (`tax-api`) using a `100`-slot ring buffer. At `200 req/sec` per pod, the window captures the trailing `0.5s` of live outcomes.
 2. **Gray Failure Detection:** `tax-api` hits an upstream database deadlock and begins hanging for `2,000 ms` (`timeout = 800 ms`). Within `150 ms`, `30` calls time out (`minimumCalls = 20`, `failureRate = 65% >= 50%`).
 3. **Instant `OPEN` Transition:** The breaker flips `CLOSED -> OPEN`, sets `openedAt = now`, emits `circuit_breaker_state{dep="tax-api", state="open"} = 1`, and stops sending traffic.
-4. **Local Fail-Fast + Fallback:** For the next `15 seconds`, checkout invokes the fallback path (cached regional tax rate table with `estimated_tax: true` reconciled asynchronously later) in `0.2 ms` rather than stalling `10,000` connections.
+4. **Local Fail-Fast + Fallback:** For the next `15 seconds`, checkout invokes the fallback path in `0.2 ms` rather than stalling `10,000` connections. The fallback is a cached regional tax rate table with `estimated_tax: true`, reconciled asynchronously later.
 5. **Bounded `HALF-OPEN` Probing:** At `t + 15s`, the first `5` requests enter `HALF-OPEN` probing while concurrent peers continue using the cached tax fallback. When all `5` return in `25 ms` with `200 OK`, the breaker closes and resumes normal live tax lookups.
 
 ## Architecture Diagram
@@ -143,6 +191,7 @@ stateDiagram-v2
   HalfOpen --> Closed : All permitted probes succeed fast
   HalfOpen --> Open : Any probe fails or exceeds slow threshold
 ```
+
 </ArchitectureDiagram>
 
 Next, examine where the **Circuit Breaker** sits in the client resilience stack alongside **Fallback**, **Bulkhead**, **Retry**, and **Timeout**:
@@ -167,8 +216,10 @@ flowchart LR
 ### Component Responsibilities, Scaling, and Failure Behavior
 
 - **Per-Pod Local Circuit Breakers:** Maintain isolated state inside each caller pod's RAM with zero network hops or shared Redis dependency. Even if `Redis` is down, the circuit breaker keeps functioning at nanosecond speed!
-- **Service Mesh / Sidecar Outlier Detection:** When using Envoy/Istio sidecars, circuit breakers also eject *individual unhealthy upstream endpoints* (removing Pod B from a 10-pod pool after 5 consecutive `5xx` responses) *before* tripping the entire cluster-wide dependency circuit!
-- **Scaling & Failure Behavior:** Notice a subtle scaling pitfall: if a low-traffic pod only sees `1` request every `10 seconds`, a count window of `100` takes `1,000 seconds` to detect an outage! Production systems therefore support **time-based sliding windows** (e.g., last `10` 1-second buckets) alongside `minimumCalls` for low-QPS services, and **count-based ring buffers** for high-QPS services.
+- **Service Mesh / Sidecar Outlier Detection:** With Envoy/Istio sidecars, circuit breakers also eject *individual unhealthy upstream endpoints*. For example, they remove Pod B from a 10-pod pool after 5 consecutive `5xx` responses. This happens *before* tripping the entire cluster-wide dependency circuit!
+- **Scaling & Failure Behavior:** Notice a subtle scaling pitfall. If a low-traffic pod only sees `1` request every `10 seconds`, a count window of `100` takes `1,000 seconds` to detect an outage! Production systems therefore support both:
+  - **time-based sliding windows** (e.g., last `10` 1-second buckets) alongside `minimumCalls`, for low-QPS services.
+  - **count-based ring buffers**, for high-QPS services.
 
 ## Engineering Trade-Offs
 
@@ -188,9 +239,11 @@ flowchart LR
 
 ## Real-World Engineering Context
 
-- **Verified industry implementations:** **Resilience4j** (Java), **Polly** (.NET), **cockroachdb/errors / sony/gobreaker** (Go), and **Envoy Proxy** circuit breakers / outlier detection implement this exact state machine, distinguishing **count-based ring buffers** from **time-based sliding windows**, plus **`slowCallRateThreshold`** to catch gray latency degradation.
-- **Verified production evolution — From Circuit Breakers to Adaptive Concurrency Limits:** Netflix famously open-sourced **Hystrix** (pioneering client-side circuit breakers and thread-pool bulkheads), and later published **Concurrency Limits** (based on TCP Vegas / Gradient algorithms) because static percentage thresholds still break when normal baseline traffic shifts or one upstream pod saturates before crossing a hard 50% failure rate.
-- **Teaching simplification:** In single-node TypeScript examples, a single count-based ring buffer suffices. In multi-tenant or sharded backends, never put **all** downstream shards behind one single shared breaker—if Shard 3 out of 16 slows down, a single global breaker cuts off healthy Shards 1, 2, and 4–16! Scope circuit breakers **per downstream host/shard or per logical dependency capability**.
+- **Verified industry implementations:** These implement this exact state machine: **Resilience4j** (Java), **Polly** (.NET), **cockroachdb/errors / sony/gobreaker** (Go), and **Envoy Proxy** circuit breakers / outlier detection. They distinguish **count-based ring buffers** from **time-based sliding windows**, and add **`slowCallRateThreshold`** to catch gray latency degradation.
+- **Verified production evolution — From Circuit Breakers to Adaptive Concurrency Limits:**
+  - Netflix famously open-sourced **Hystrix**, pioneering client-side circuit breakers and thread-pool bulkheads.
+  - It later published **Concurrency Limits** (based on TCP Vegas / Gradient algorithms). The reason: static percentage thresholds still break when normal baseline traffic shifts, or when one upstream pod saturates before crossing a hard 50% failure rate.
+- **Teaching simplification:** In single-node TypeScript examples, a single count-based ring buffer suffices. In multi-tenant or sharded backends, never put **all** downstream shards behind one single shared breaker. If Shard 3 out of 16 slows down, a single global breaker cuts off healthy Shards 1, 2, and 4–16! Scope circuit breakers **per downstream host/shard or per logical dependency capability**.
 
 ## Code / Pseudocode Example
 
@@ -366,14 +419,21 @@ export class CircuitBreaker {
 
 ### How This Code Works and Its Limitations
 
-- **Inputs & outputs:** Configured with `CircuitBreakerConfig`, `execute(fn, fallback)` wraps any async dependency call, updates the `O(1)` ring buffer or `HALF_OPEN` probe counters, and either resolves `T`, invokes `fallback`, or throws `CircuitOpenError` immediately when open.
-- **Design rationale:** Checking `this.halfOpenInFlight + this.halfOpenCompleted >= halfOpenPermittedCalls` guarantees that even if 2,000 requests arrive in the first millisecond after cooldown expires, **strictly 5 probes** execute while 1,995 receive fast fallbacks—eliminating the half-open thundering herd. Note also that `O(1)` incremental ring-buffer counts (`failureCount`, `slowCount`) avoid `O(N)` array scans on every request.
-- **Limitations:** Business-logic exceptions like `404 Not Found` or `400 Validation Error` do *not* indicate downstream sickness—never pass those into `onFailure`! Production wrappers classify exceptions via an `ignoreException(err)` predicate so user typos never trip the breaker for everyone else. Also, when `fn()` is slow only because it returns `404` or hangs indefinitely without a timeout wrapper, always wrap `fn()` inside a bounded per-attempt timeout (`AbortController`).
+- **Inputs & outputs:** Configured with `CircuitBreakerConfig`, `execute(fn, fallback)` wraps any async dependency call. It updates the `O(1)` ring buffer or `HALF_OPEN` probe counters. Then it does one of three things:
+  - Resolves `T`.
+  - Invokes `fallback`.
+  - Throws `CircuitOpenError` immediately when open.
+- **Design rationale:**
+  - **Bounded probes:** checking `this.halfOpenInFlight + this.halfOpenCompleted >= halfOpenPermittedCalls` eliminates the half-open thundering herd. Even if 2,000 requests arrive in the first millisecond after cooldown expires, **strictly 5 probes** execute while 1,995 receive fast fallbacks.
+  - **Cheap counting:** `O(1)` incremental ring-buffer counts (`failureCount`, `slowCount`) avoid `O(N)` array scans on every request.
+- **Limitations:**
+  - **Business-logic exceptions:** `404 Not Found` or `400 Validation Error` do *not* indicate downstream sickness. Never pass those into `onFailure`! Production wrappers classify exceptions via an `ignoreException(err)` predicate so user typos never trip the breaker for everyone else.
+  - **Timeouts:** `fn()` may be slow only because it returns `404`, or may hang indefinitely without a timeout wrapper. Always wrap `fn()` inside a bounded per-attempt timeout (`AbortController`).
 
 ## Common Mistakes and Misconceptions
 
 <Warning title="Counting Client 4xx Validation Errors as Circuit Failures">
-If a broken frontend deploy starts sending invalid payloads returning <code>400 Bad Request</code> on 60% of calls, counting <code>4xx</code> errors inside your circuit breaker trips the circuit <strong>OPEN</strong>—blocking the remaining 40% of valid users! Only count <code>5xx</code>, network errors, and timeouts as breaker failures.
+Suppose a broken frontend deploy starts sending invalid payloads returning <code>400 Bad Request</code> on 60% of calls. Counting <code>4xx</code> errors inside your circuit breaker trips the circuit <strong>OPEN</strong>, blocking the remaining 40% of valid users! Only count <code>5xx</code>, network errors, and timeouts as breaker failures.
 </Warning>
 
 - **Using one coarse global breaker across distinct shards or tenants:** If Shard 2 of 8 goes down and you share one breaker for `user-db`, you immediately cut off healthy Shards 1 and 3–8. Key circuit breakers per independent fault domain (per shard, per region, or per downstream endpoint).
@@ -382,7 +442,10 @@ If a broken frontend deploy starts sending invalid payloads returning <code>400 
 
 ## Failure Scenarios
 
-1. **False-Positive Oscillation Under Sparse Traffic:** A low-QPS admin endpoint gets 2 calls per minute; if `slidingWindowSize = 10` and `minimumCalls = 2`, 2 temporary errors keep it flipping `OPEN -> HALF-OPEN -> OPEN` endlessly while healthy bursts wait 15s. **Mitigation:** Tune `minimumCalls` appropriately (`>= 10–20`) or use a time-based sliding window (`60s`) paired with alert thresholds.
+1. **False-Positive Oscillation Under Sparse Traffic:**
+   - **Cause:** a low-QPS admin endpoint gets 2 calls per minute, with `slidingWindowSize = 10` and `minimumCalls = 2`.
+   - **Effect:** 2 temporary errors keep it flipping `OPEN -> HALF-OPEN -> OPEN` endlessly while healthy bursts wait 15s.
+   - **Mitigation:** Tune `minimumCalls` appropriately (`>= 10–20`) or use a time-based sliding window (`60s`) paired with alert thresholds.
 2. **Half-Open Deadlock on Hung Probe:** If `permittedCallsInHalfOpen = 5` and those 5 probe requests hang forever without an inner timeout, `halfOpenInFlight` stays pinned at `5` and the breaker never finishes transitioning! **Mitigation:** Always combine `CircuitBreaker` with a strict inner per-attempt **timeout** (and optionally a `maxWaitDurationInHalfOpen` watchdog).
 3. **Permanent Outage Masking Downstream Recovery:** A dependency drops for 10 seconds, recovers at `t = 12s`, and stays fully blocked because engineers set `openWaitDurationMs = 300_000` (5 minutes). **Mitigation:** Keep `openWaitDurationMs` moderate (`10–30s`)—or escalate progressively (`10s -> 20s -> 40s`) on consecutive probe failures.
 
@@ -403,7 +466,8 @@ If a broken frontend deploy starts sending invalid payloads returning <code>400 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: B — To prevent a half-open thundering herd against a recovering dependency.</strong></p>
-    <p>At 4,000 QPS, if the breaker flipped straight back to full open floodgate at the end of cooldown, 4,000 requests/second would hit the dependency before its caches and connection pools finished warming up, immediately crashing it again. Capping <code>HALF-OPEN</code> to a handful of bounded probes verifies health safely before restoring full traffic.</p>
+    <p>Consider 4,000 QPS with a breaker that flips straight back to full open floodgate at the end of cooldown. 4,000 requests/second would hit the dependency before its caches and connection pools finished warming up, immediately crashing it again.</p>
+    <p>Capping <code>HALF-OPEN</code> to a handful of bounded probes verifies health safely before restoring full traffic.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -429,7 +493,7 @@ If a broken frontend deploy starts sending invalid payloads returning <code>400 
   prompt="You observe a downstream user-profile service returning HTTP 200 OK on 98% of calls, yet your upstream API pods are running out of threads because p95 latency jumped from 12 ms to 1,900 ms (just under your 2,000 ms timeout). Why didn't a standard 50% error-rate circuit breaker trip, and how do you fix it?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>A pure error-rate breaker treats every <code>200 OK</code> under the <code>2,000 ms</code> timeout as a healthy success—measuring only a <code>2%</code> failure rate (far below <code>50%</code>), even though thread saturation is catastrophic (<strong>gray failure</strong>).</p>
+    <p>A pure error-rate breaker treats every <code>200 OK</code> under the <code>2,000 ms</code> timeout as a healthy success. It measures only a <code>2%</code> failure rate (far below <code>50%</code>), even though thread saturation is catastrophic (<strong>gray failure</strong>).</p>
     <p><strong>Fix:</strong> Enable a <strong>slow-call threshold</strong> (for instance, <code>slowCallDurationMs = 300 ms</code>, <code>slowCallRateThreshold = 50%</code>). Now when 95% of <code>200 OK</code> calls exceed <code>300 ms</code>, the circuit breaker trips <code>OPEN</code> proactively and shifts traffic to fallback caches before upstream thread pools starve.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
@@ -441,7 +505,11 @@ If a broken frontend deploy starts sending invalid payloads returning <code>400 
   prompt="Why should a Circuit Breaker wrap Retry logic on the outside (CircuitBreaker -> Retry -> Timeout), rather than placing Retry on the outside?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>If <code>Retry</code> sits <em>outside</em> <code>CircuitBreaker</code>, two bad things happen: (1) when the breaker is <code>OPEN</code>, the retry loop still wastes sleep cycles trying 3 times against an immediately-failing open circuit unless special-cased; and (2) when the breaker is <code>CLOSED</code>, a single user request that retries 3 times injects 4 correlated failure samples into the breaker's sliding window, causing premature tripping on minor single-request blips.</p>
+    <p>If <code>Retry</code> sits <em>outside</em> <code>CircuitBreaker</code>, two bad things happen:</p>
+    <ol>
+      <li><strong>Breaker <code>OPEN</code>:</strong> the retry loop still wastes sleep cycles trying 3 times against an immediately-failing open circuit unless special-cased.</li>
+      <li><strong>Breaker <code>CLOSED</code>:</strong> a single user request that retries 3 times injects 4 correlated failure samples into the breaker's sliding window. This causes premature tripping on minor single-request blips.</li>
+    </ol>
     <p>Wrapping <code>CircuitBreaker -&gt; Retry -&gt; Timeout</code> ensures <code>OPEN</code> circuits fail fast once with zero retry loops, and each logical client call contributes clean telemetry (or single-attempt signals if intentionally configured inside).</p>
   </ExpandableAnswer>
 </PracticeQuestion>

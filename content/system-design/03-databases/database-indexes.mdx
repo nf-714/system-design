@@ -24,7 +24,11 @@ After completing this lesson, you will be able to:
 
 A **database index** is an auxiliary data structure—kept sorted or hashed alongside raw table records—that trades extra storage space and extra write maintenance for orders-of-magnitude faster read lookups. Without indexes, locating one user among 100 million records forces the engine to read every data page from disk sequentially (`O(N)`).
 
-Yet indexes are not magic free speedups. Every index added to a table must be updated on `INSERT`, `UPDATE`, and `DELETE`, consumes precious RAM in the buffer pool, and introduces distinct disk I/O physics depending on whether your database uses a **B+Tree** (PostgreSQL, MySQL InnoDB, SQLite) or a **Log-Structured Merge-Tree (LSM-Tree)** (RocksDB, Cassandra, ScyllaDB, Pebble, LevelDB).
+Yet indexes are not magic free speedups. Every index added to a table:
+
+- Must be updated on `INSERT`, `UPDATE`, and `DELETE`.
+- Consumes precious RAM in the buffer pool.
+- Introduces distinct disk I/O physics depending on the engine. Your database uses either a **B+Tree** (PostgreSQL, MySQL InnoDB, SQLite) or a **Log-Structured Merge-Tree (LSM-Tree)** (RocksDB, Cassandra, ScyllaDB, Pebble, LevelDB).
 
 ## The Problem Before the Solution
 
@@ -48,8 +52,46 @@ Adding an index collapses `25 GB` of sequential scanning down to **3 or 4 fixed-
 A **B+Tree** is a balanced multi-way search tree tailored for block storage (typically `8 KB` pages in PostgreSQL, `16 KB` pages in MySQL InnoDB):
 
 - **Internal (Branch) Nodes:** Store only routing keys and child page pointers—no row payloads. Packing hundreds of keys into a single page produces massive **fan-out** (`500–1,000+` children per node), keeping tree height remarkably shallow (`3–4` levels even for hundreds of millions or billions of rows).
-- **Leaf Nodes:** Hold all actual index entries (either the full data row in a **Clustered / Index-Organized Table** like InnoDB's primary key, or `(index_key -> row_pointer)` in **Heap + Secondary Indexes** like PostgreSQL). Leaf pages link doubly to sibling leaf pages (`prev` / `next`), making range scans (`BETWEEN`, `ORDER BY ... LIMIT`) purely sequential leaf traversals.
-- **Mutation mechanics:** Writes locate the target leaf page in the buffer pool, modify bytes **in place**, and record redo/WAL entries. When a leaf page fills (`100%`), it **splits** into two `50%`-full pages and propagates a new separator key upward. Random inserts over time leave average page occupancy around `65–75%` (internal fragmentation) and force random 8–16 KB dirty page flushes back to disk.
+- **Leaf Nodes:** Hold all actual index entries. These take one of two forms:
+  - The full data row, in a **Clustered / Index-Organized Table** like InnoDB's primary key.
+  - `(index_key -> row_pointer)`, in **Heap + Secondary Indexes** like PostgreSQL.
+
+  Leaf pages link doubly to sibling leaf pages (`prev` / `next`), making range scans (`BETWEEN`, `ORDER BY ... LIMIT`) purely sequential leaf traversals.
+- **Mutation mechanics:**
+  - Writes locate the target leaf page in the buffer pool, modify bytes **in place**, and record redo/WAL entries.
+  - When a leaf page fills (`100%`), it **splits** into two `50%`-full pages and propagates a new separator key upward.
+  - Random inserts over time leave average page occupancy around `65–75%` (internal fragmentation) and force random 8–16 KB dirty page flushes back to disk.
+
+```pixel
+title: Finding one row in a million
+q = client 0,0.9 WHERE id = 742
+root = box 1.3,0.9 Root page
+m1 = box 2.4,0 1 - 500
+m2 = box 2.4,1.8 501 - 1000
+l1 = doc 3.7,0.9 501 - 750
+l2 = doc 3.7,2.3 751 - 1000
+q -- root
+root -- m1
+root -- m2
+m2 -- l1
+m2 -- l2
+# Without an index | The database would read every row to find one match. The index exists to avoid that.
+@q accent "where is it?"
+# Start at the root | The root page holds ranges, not rows. 742 is above 500, so the whole left half is ruled out.
+q > root: 742?
+root > m2: above 500 !ok
+@m1 off "skipped"
+# Narrow again | The next page rules out another big chunk.
+m2 > l1: 750 or less !ok
+@l2 off "skipped"
+# Reach the leaf | Three page reads instead of a full scan. Because each page has hundreds of branches, even a billion rows need only about four levels.
+@l1 ok "found 742"
+l1 > q: row !ok
+# Writes pay for it | Every insert must also update each index and keep it sorted. Only index what you actually search by.
+@root warn "kept sorted"
+@m2 warn "kept sorted"
+@l1 warn "kept sorted"
+```
 
 ### 2. LSM-Tree Indexes (Append-Only Sorted Runs + Compaction)
 
@@ -58,18 +100,26 @@ An **LSM-Tree (Log-Structured Merge-Tree)** eliminates random in-place disk upda
 - **Write Path:**
   1. Append the mutation sequentially to an on-disk **Write-Ahead Log (WAL)** for crash durability.
   2. Insert the key-value pair into an in-memory sorted **MemTable** (typically a skip list or red-black tree).
-  3. Once the MemTable reaches its size threshold (e.g., `64 MB`), freeze it as an immutable MemTable and flush it sequentially to disk as a sorted **SSTable (Sorted String Table)** at **Level 0 (L0)**. Updates and deletes do not mutate old SSTables—deletes write a **tombstone** marker!
-- **Read Path & Bloom Filters:** Because a key might sit in the active MemTable, an L0 SSTable (whose key ranges overlap), or deeper levels `L1..Ln`, a naive lookup checks multiple files. To prevent wasteful disk seeks, every SSTable maintains an in-memory **sparse index** (block offsets) and a **Bloom filter**—a compact probabilistic bit array answering either *"definitely NOT in this SSTable"* (100% exact) or *"possibly in this SSTable"* (configurable false-positive rate like `1%`).
+  3. Once the MemTable reaches its size threshold (e.g., `64 MB`), freeze it as an immutable MemTable. Flush it sequentially to disk as a sorted **SSTable (Sorted String Table)** at **Level 0 (L0)**. Updates and deletes do not mutate old SSTables. Deletes write a **tombstone** marker!
+- **Read Path & Bloom Filters:** A key might sit in the active MemTable, an L0 SSTable (whose key ranges overlap), or deeper levels `L1..Ln`. A naive lookup therefore checks multiple files. To prevent wasteful disk seeks, every SSTable maintains two in-memory structures:
+  - A **sparse index** (block offsets).
+  - A **Bloom filter**, a compact probabilistic bit array. It answers either *"definitely NOT in this SSTable"* (100% exact) or *"possibly in this SSTable"* (configurable false-positive rate like `1%`).
 - **Compaction Strategies:** Background threads continuously merge SSTables, discarding overwritten versions and expired tombstones:
   - **Size-Tiered Compaction (STCS):** Merges several similarly sized SSTables into one larger table. Great write throughput (low WAF ~10x), but high **Space Amplification** (needs up to ~50% free disk headroom for peak merges) and higher **Read Amplification** (many overlapping SSTables).
-  - **Leveled Compaction (LCS):** Organizes disk into levels `L1, L2, L3...` where each level is `10x` larger than the previous (`L1 = 100 MB`, `L2 = 1 GB`, `L3 = 10 GB`) and key ranges **within `L1+` never overlap**. Guarantees tight **Space Amplification** (`~1.1x`) and predictable **Read Amplification** (at most 1 SSTable per level `L1+`), at the cost of higher **Write Amplification** (`10–30x`) as data gets rewritten down levels.
+  - **Leveled Compaction (LCS):** Organizes disk into levels `L1, L2, L3...` where each level is `10x` larger than the previous (`L1 = 100 MB`, `L2 = 1 GB`, `L3 = 10 GB`). Key ranges **within `L1+` never overlap**.
+    - **Benefits:** tight **Space Amplification** (`~1.1x`) and predictable **Read Amplification** (at most 1 SSTable per level `L1+`).
+    - **Cost:** higher **Write Amplification** (`10–30x`) as data gets rewritten down levels.
 
 ### 3. Specialized Indexes & Query Patterns
 
 - **Hash Indexes:** Map keys via hash function to buckets (`O(1)` average lookup). Blazing for exact equality (`WHERE token = $1`), completely useless for range queries (`>`, `<`, `BETWEEN`, `ORDER BY`) or prefix matches (`LIKE 'abc%'`).
 - **Inverted Indexes:** Map tokenized words/values (`"distributed"` -> `[doc_14, doc_882, ...]`) for full-text search and PostgreSQL `JSONB` / array (`GIN`) containment queries.
-- **Composite Index & Leftmost Prefix Rule:** An index on `(org_id, status, created_at)` sorts first by `org_id`, ties broken by `status`, then `created_at`. It accelerates queries filtering `(org_id)`, `(org_id, status)`, or `(org_id, status, created_at)`—but **cannot** seek efficiently on `(status)` or `(created_at)` alone because those values are scattered across every `org_id` subtree! (Put equality predicates first, range predicates last!)
-- **Covering Indexes (`INCLUDE`):** Storing extra non-key columns directly in leaf nodes (`CREATE INDEX idx_cust ON orders(customer_id, created_at DESC) INCLUDE (status, total_cents)`) lets the database answer queries purely via an **Index-Only Scan**, skipping random heap-table fetches altogether.
+- **Composite Index & Leftmost Prefix Rule:** An index on `(org_id, status, created_at)` sorts first by `org_id`, ties broken by `status`, then `created_at`.
+  - **It accelerates** queries filtering `(org_id)`, `(org_id, status)`, or `(org_id, status, created_at)`.
+  - **It cannot** seek efficiently on `(status)` or `(created_at)` alone, because those values are scattered across every `org_id` subtree!
+
+  Put equality predicates first, range predicates last!
+- **Covering Indexes (`INCLUDE`):** Store extra non-key columns directly in leaf nodes (`CREATE INDEX idx_cust ON orders(customer_id, created_at DESC) INCLUDE (status, total_cents)`). The database can then answer queries purely via an **Index-Only Scan**, skipping random heap-table fetches altogether.
 
 ## Practical Worked Examples
 
@@ -130,10 +180,15 @@ Parameters:
 Follow this methodical sequence when indexing a high-traffic table:
 
 1. **Inspect critical `WHERE`, `JOIN`, and `ORDER BY` clauses:** Extract every high-QPS query from slow-query logs or service handlers rather than guessing.
-2. **Order composite index columns carefully:** Place equality filters (`=`, `IN`) first, ordered roughly from higher selectivity to lower selectivity (or tenant partitioning key `org_id` first), followed by a single range/sort column (`created_at DESC` or `amount > 100`).
-3. **Check whether a covering (`INCLUDE`) or partial (`WHERE`) index eliminates heap hits:** If `SELECT status, total_cents` runs 20,000 times/sec on active orders (`status = 'PENDING'`, only 2% of rows), a partial covering index (`WHERE status = 'PENDING'`) stays tiny in RAM and answers queries via Index-Only Scans!
+2. **Order composite index columns carefully:**
+   - Place equality filters (`=`, `IN`) first, ordered roughly from higher selectivity to lower selectivity (or tenant partitioning key `org_id` first).
+   - Follow them with a single range/sort column (`created_at DESC` or `amount > 100`).
+3. **Check whether a covering (`INCLUDE`) or partial (`WHERE`) index eliminates heap hits:** Suppose `SELECT status, total_cents` runs 20,000 times/sec on active orders (`status = 'PENDING'`, only 2% of rows). A partial covering index (`WHERE status = 'PENDING'`) stays tiny in RAM and answers queries via Index-Only Scans!
 4. **Verify index-to-write budget:** Every additional secondary index forces another B+Tree traversal on writes (or disables PostgreSQL HOT—Heap-Only Tuple—updates). Drop unused or redundant left-prefix indexes (having `(org_id, status)` makes a separate `(org_id)` index redundant).
-5. **Validate with `EXPLAIN (ANALYZE, BUFFERS)`:** Confirm the planner actually uses an `Index Scan` or `Index Only Scan` rather than falling back to `Seq Scan` due to type mismatches, functions wrapping indexed columns (`LOWER(email)`), or low selectivity.
+5. **Validate with `EXPLAIN (ANALYZE, BUFFERS)`:** Confirm the planner actually uses an `Index Scan` or `Index Only Scan`. It may fall back to `Seq Scan` due to:
+   - Type mismatches
+   - Functions wrapping indexed columns (`LOWER(email)`)
+   - Low selectivity
 
 ## Architecture Diagram
 
@@ -162,13 +217,22 @@ flowchart TB
     Bloom -->|"Skip 99% Absent SSTables"| L1
   end
 ```
+
 </ArchitectureDiagram>
 
 ### Diagram Breakdown
 
-- **Component responsibilities:** In the B+Tree path, the **Buffer Pool** caches hot upper tree levels and mutable leaf pages, while the **WAL** guarantees durability before random dirty pages are checkpointed lazily. In the LSM-Tree path, **WAL + MemTable** absorb writes at memory + sequential disk speed; **L0–Ln SSTables** store immutable sorted runs; **Bloom Filters** guard read amplification in RAM; **Compaction workers** merge levels asynchronously.
+- **Component responsibilities:**
+  - **B+Tree path:** the **Buffer Pool** caches hot upper tree levels and mutable leaf pages. The **WAL** guarantees durability before random dirty pages are checkpointed lazily.
+  - **LSM-Tree path:**
+    - **WAL + MemTable** absorb writes at memory + sequential disk speed.
+    - **L0–Ln SSTables** store immutable sorted runs.
+    - **Bloom Filters** guard read amplification in RAM.
+    - **Compaction workers** merge levels asynchronously.
 - **Data flow & communication patterns:** B+Tree lookups descend a deterministic `3–4` hop hierarchy (`O(log_B N)`). LSM-Tree reads merge results across `MemTable -> L0 -> L1..Ln` to find the newest timestamped key or tombstone.
-- **Scaling behavior:** As dataset size outgrows RAM under heavy random updates, B+Tree write throughput hits a cliff of random dirty-page reads + writes (`IOPS` ceiling), while LSM-Tree write throughput stays bounded by sequential disk bandwidth—until background compaction falls behind and triggers write stalls.
+- **Scaling behavior:** Consider dataset size outgrowing RAM under heavy random updates.
+  - **B+Tree** write throughput hits a cliff of random dirty-page reads + writes (`IOPS` ceiling).
+  - **LSM-Tree** write throughput stays bounded by sequential disk bandwidth, until background compaction falls behind and triggers write stalls.
 - **Failure behavior:** On power loss, both engines replay their WAL into memory structures (Buffer Pool / MemTable). Uncompacted LSM tombstones (`DELETE` bursts) can temporarily slow range scans (`SELECT ... LIMIT 50` scanning past millions of tombstones) until compaction purges them.
 
 ## Engineering Trade-Offs
@@ -191,13 +255,20 @@ flowchart TB
 
 ## Real-World Engineering Context
 
-- **Verified storage engines:** **PostgreSQL** and **MySQL InnoDB** use B+Trees natively (with InnoDB clustering rows inside the primary B+Tree and PostgreSQL pointing secondary B+Trees to separate heap pages). Meanwhile, **Meta's MyRocks** replaces InnoDB with RocksDB (an LSM-Tree) inside MySQL, famously cutting SSD storage usage by ~50% (lower Space Amplification and better ZSTD compression on immutable SSTables) and eliminating random write I/O bottlenecks on Meta's UDB social-graph tier.
+- **Verified storage engines:**
+  - **PostgreSQL** and **MySQL InnoDB** use B+Trees natively. InnoDB clusters rows inside the primary B+Tree. PostgreSQL points secondary B+Trees to separate heap pages.
+  - **Meta's MyRocks** replaces InnoDB with RocksDB (an LSM-Tree) inside MySQL. It famously cut SSD storage usage by ~50% (lower Space Amplification and better ZSTD compression on immutable SSTables). It also eliminated random write I/O bottlenecks on Meta's UDB social-graph tier.
 - **LSM adoption at scale:** **CockroachDB** (Pebble), **TiKV** (RocksDB), **Cassandra/ScyllaDB**, and **Google Bigtable** use LSM-Trees specifically because distributed storage nodes ingest heavy concurrent streams across many partitions without random page-split storms.
-- **Teaching simplification vs. reality:** Diagrams often depict an LSM lookup probing every single SSTable linearly. Production engines cache **data blocks, index blocks, and Bloom filters** inside a block cache (`BlockBasedTable` in RocksDB) and track min/max key fences per SSTable (`[minKey, maxKey]`), skipping out-of-range SSTables in `L1+` without even invoking the Bloom filter.
+- **Teaching simplification vs. reality:** Diagrams often depict an LSM lookup probing every single SSTable linearly. Production engines are smarter:
+  - They cache **data blocks, index blocks, and Bloom filters** inside a block cache (`BlockBasedTable` in RocksDB).
+  - They track min/max key fences per SSTable (`[minKey, maxKey]`), skipping out-of-range SSTables in `L1+` without even invoking the Bloom filter.
 
 ## Code / Pseudocode Example
 
-Below are two complementary examples: first, a production PostgreSQL covering partial composite index preventing heap I/O; second, an educational TypeScript LSM MemTable + Bloom Filter lookup simulator illustrating why Bloom filters protect disk IOPS.
+Below are two complementary examples:
+
+1. A production PostgreSQL covering partial composite index preventing heap I/O.
+2. An educational TypeScript LSM MemTable + Bloom Filter lookup simulator illustrating why Bloom filters protect disk IOPS.
 
 ```sql
 -- Query pattern: Fetch 20 newest open tickets for a tenant with title & priority
@@ -284,25 +355,45 @@ export function lookupKeyInLsm(
 
 ### How This Code Works and Its Limitations
 
-- **Inputs & outputs:** The SQL index routes tenant open-ticket dashboard reads directly to sorted leaf pages containing `id, priority, title`, returning 20 rows without touching the main heap table (`Heap Fetches: 0` when vacuumed). The TypeScript `lookupKeyInLsm` accepts a `key`, checks the mutable MemTable first, and filters SSTables via `[minKey, maxKey]` range fences and `SimpleBloomFilter.mightContain` before incurring `diskFetch`.
-- **Design rationale:** Partial filtering (`WHERE status = 'OPEN'`) shrinks index footprint if closed historical tickets dominate 95% of rows; `INCLUDE` avoids random heap page I/O; Bloom filters guard SSTables against negative-lookup disk amplification.
-- **Limitations:** In PostgreSQL, an Index-Only Scan still visits the heap if the **visibility map** shows recent uncommitted/unvacuumed page modifications. In the TypeScript LSM sketch, deletions cannot physically shrink Bloom filters until compaction builds new SSTables without tombstones, and a real engine reads contiguous 4–64 KB compressed data blocks rather than individual keys.
+- **Inputs & outputs:**
+  - **The SQL index** routes tenant open-ticket dashboard reads directly to sorted leaf pages containing `id, priority, title`. It returns 20 rows without touching the main heap table (`Heap Fetches: 0` when vacuumed).
+  - **The TypeScript `lookupKeyInLsm`** accepts a `key` and checks the mutable MemTable first. It then filters SSTables via `[minKey, maxKey]` range fences and `SimpleBloomFilter.mightContain` before incurring `diskFetch`.
+- **Design rationale:**
+  - Partial filtering (`WHERE status = 'OPEN'`) shrinks index footprint if closed historical tickets dominate 95% of rows.
+  - `INCLUDE` avoids random heap page I/O.
+  - Bloom filters guard SSTables against negative-lookup disk amplification.
+- **Limitations:**
+  - **PostgreSQL:** an Index-Only Scan still visits the heap if the **visibility map** shows recent uncommitted/unvacuumed page modifications.
+  - **TypeScript LSM sketch:** deletions cannot physically shrink Bloom filters until compaction builds new SSTables without tombstones. A real engine also reads contiguous 4–64 KB compressed data blocks rather than individual keys.
 
 ## Common Mistakes and Misconceptions
 
 <Warning title="Indexing Low-Selectivity Columns Independently">
-Creating standalone B+Tree indexes on boolean or 3-state columns (`is_deleted`, `gender`, `status`) wastes write IOPS and RAM: if 50% of rows match `is_active = true`, the query optimizer ignores the index and runs a sequential scan anyway because jumping randomly across 50% of heap pages is slower than reading the table sequentially! (Only index low-cardinality values when paired in a composite index or as a **partial index** for a tiny slice like `status = 'FAILED'` at 0.2% of rows.)
+Creating standalone B+Tree indexes on boolean or 3-state columns (`is_deleted`, `gender`, `status`) wastes write IOPS and RAM. If 50% of rows match `is_active = true`, the query optimizer ignores the index and runs a sequential scan anyway. Jumping randomly across 50% of heap pages is slower than reading the table sequentially!
+
+Only index low-cardinality values when paired in a composite index, or as a **partial index** for a tiny slice like `status = 'FAILED'` at 0.2% of rows.
 </Warning>
 
-- **Wrapping indexed columns in functions:** Writing `WHERE LOWER(email) = $1` or `WHERE DATE(created_at) = '2026-05-01'` prevents B+Tree seeks on `(email)` or `(created_at)` unless you explicitly create an expression index or rewrite as a range (`created_at >= '2026-05-01' AND created_at < '2026-05-02'`).
+- **Wrapping indexed columns in functions:** Writing `WHERE LOWER(email) = $1` or `WHERE DATE(created_at) = '2026-05-01'` prevents B+Tree seeks on `(email)` or `(created_at)`. To fix it, either:
+  - Explicitly create an expression index.
+  - Rewrite as a range (`created_at >= '2026-05-01' AND created_at < '2026-05-02'`).
 - **Ignoring B+Tree index bloat on secondary indexes:** Every secondary index you add to a write-heavy table multiplies write I/O (`5 indexes = 5 B+Tree mutations per INSERT`). Audit `pg_stat_user_indexes` and drop indexes with zero scans.
-- **Assuming LSM-Trees always outperform B+Trees:** For heavy point-read/range-scan workloads with few writes or datasets fitting comfortably in RAM, B+Trees deliver tighter predictable read latency without background compaction jitter or tombstone scan slowdown.
+- **Assuming LSM-Trees always outperform B+Trees:** Some workloads are heavy on point reads/range scans with few writes, or have datasets fitting comfortably in RAM. There, B+Trees deliver tighter predictable read latency without background compaction jitter or tombstone scan slowdown.
 
 ## Failure Scenarios
 
-1. **Tombstone Storm in an LSM-Tree:** A background job deletes 50 million expired cache/queue rows (`DELETE` writes 50M tombstones into L0/L1), and a subsequent query executes `SELECT * FROM jobs WHERE queue_id = 1 LIMIT 10`. Before compaction removes the tombstones, the iterator scans through millions of dead tombstone keys to collect 10 live rows, stalling at `30+ seconds` (`p99` outage). Mitigation: partition time-bound data by day/week and `DROP` whole partitions/SSTables rather than row-by-row `DELETE`, or trigger proactive compaction.
-2. **LSM Compaction Write Stall:** During an ingestion spike, MemTables flush L0 SSTables faster than background compaction threads can merge them into L1 (`L0 > 20` files). To stop read amplification and disk explosion from spiraling out of control, RocksDB/Cassandra deliberately throttles or blocks incoming writes (`write stall`), spiking client `504` timeouts. Mitigation: provision fast NVMe IOPS headroom for compaction, tune `max_background_compactions`, and enforce client backpressure.
-3. **PostgreSQL Unvacuumed Visibility Map Breaking Index-Only Scans:** Under heavy update churn without aggressive `autovacuum`, the visibility map marks pages dirty, forcing an expected `Index Only Scan` to make thousands of random heap-table visibility checks and exploding read latency. Mitigation: tune `autovacuum_vacuum_scale_factor` per hot table.
+1. **Tombstone Storm in an LSM-Tree:**
+   - **Cause:** a background job deletes 50 million expired cache/queue rows (`DELETE` writes 50M tombstones into L0/L1). A subsequent query executes `SELECT * FROM jobs WHERE queue_id = 1 LIMIT 10`.
+   - **Effect:** before compaction removes the tombstones, the iterator scans through millions of dead tombstone keys to collect 10 live rows. It stalls at `30+ seconds` (`p99` outage).
+   - **Mitigation:** partition time-bound data by day/week and `DROP` whole partitions/SSTables rather than row-by-row `DELETE`, or trigger proactive compaction.
+2. **LSM Compaction Write Stall:**
+   - **Cause:** during an ingestion spike, MemTables flush L0 SSTables faster than background compaction threads can merge them into L1 (`L0 > 20` files).
+   - **Effect:** to stop read amplification and disk explosion from spiraling out of control, RocksDB/Cassandra deliberately throttles or blocks incoming writes (`write stall`). Client `504` timeouts spike.
+   - **Mitigation:** provision fast NVMe IOPS headroom for compaction, tune `max_background_compactions`, and enforce client backpressure.
+3. **PostgreSQL Unvacuumed Visibility Map Breaking Index-Only Scans:**
+   - **Cause:** under heavy update churn without aggressive `autovacuum`, the visibility map marks pages dirty.
+   - **Effect:** an expected `Index Only Scan` is forced to make thousands of random heap-table visibility checks, exploding read latency.
+   - **Mitigation:** tune `autovacuum_vacuum_scale_factor` per hot table.
 
 ## Knowledge Checks
 
@@ -321,7 +412,8 @@ Creating standalone B+Tree indexes on boolean or 3-state columns (`is_deleted`, 
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
     <p><strong>Correct answer: C — <code>WHERE event_type = 'LOGIN' AND created_at &gt; '2026-01-01'</code>.</strong></p>
-    <p>By the <strong>leftmost prefix rule</strong>, the index is sorted primarily by <code>tenant_id</code>. Without constraining <code>tenant_id</code>, rows with <code>event_type = 'LOGIN'</code> are scattered across every single tenant partition in the tree, forcing either a full index scan or a sequential table scan. (Note: Option B can at least narrow to the single <code>tenant_id = 7</code> range and scan that tenant's index slice, though skipping <code>event_type</code> prevents jumping directly to <code>created_at</code> inside it unless skip-scan is supported.)</p>
+    <p>By the <strong>leftmost prefix rule</strong>, the index is sorted primarily by <code>tenant_id</code>. Without constraining <code>tenant_id</code>, rows with <code>event_type = 'LOGIN'</code> are scattered across every single tenant partition in the tree. This forces either a full index scan or a sequential table scan.</p>
+    <p>Note: Option B can at least narrow to the single <code>tenant_id = 7</code> range and scan that tenant's index slice. Skipping <code>event_type</code> still prevents jumping directly to <code>created_at</code> inside it unless skip-scan is supported.</p>
   </ExpandableAnswer>
 </PracticeQuestion>
 
@@ -345,15 +437,26 @@ Creating standalone B+Tree indexes on boolean or 3-state columns (`is_deleted`, 
   prompt="Why do LSM-Tree databases achieve higher random write throughput than B+Trees on large-scale datasets exceeding RAM, and what background cost do they pay to sustain reads?"
 >
   <ExpandableAnswer title="Show Answer & Reasoning">
-    <p>When a dataset outgrows RAM, a random write in a B+Tree frequently targets a cold leaf page on disk—forcing a random read of an 8–16 KB page into the buffer pool, modifying a few bytes, and later flushing that dirty 8–16 KB page randomly back to disk (high random IOPS and byte-level write amplification).</p>
-    <p>An LSM-Tree absorbs the random write sequentially into an append-only WAL and an in-memory MemTable, flushing large contiguous 64 MB sorted SSTables sequentially when full. The hidden cost is <strong>background compaction</strong> (constantly reading, merge-sorting, and rewriting SSTables to bound read amplification and purge overwritten/tombstoned keys) plus extra RAM for <strong>Bloom filters</strong> to prevent negative lookups from touching every SSTable.</p>
+    <p>When a dataset outgrows RAM, a random write in a B+Tree frequently targets a cold leaf page on disk. Each write then:</p>
+    <ol>
+      <li>Forces a random read of an 8–16 KB page into the buffer pool.</li>
+      <li>Modifies a few bytes.</li>
+      <li>Later flushes that dirty 8–16 KB page randomly back to disk.</li>
+    </ol>
+    <p>The result is high random IOPS and byte-level write amplification.</p>
+    <p>An LSM-Tree absorbs the random write sequentially into an append-only WAL and an in-memory MemTable. When full, it flushes large contiguous 64 MB sorted SSTables sequentially.</p>
+    <p>The hidden cost has two parts:</p>
+    <ul>
+      <li><strong>Background compaction:</strong> constantly reading, merge-sorting, and rewriting SSTables to bound read amplification and purge overwritten/tombstoned keys.</li>
+      <li>Extra RAM for <strong>Bloom filters</strong> to prevent negative lookups from touching every SSTable.</li>
+    </ul>
   </ExpandableAnswer>
 </PracticeQuestion>
 
 ## Key Takeaways
 
 <KeyTakeaways title="Core Engineering Takeaways">
-- B+Trees pack hundreds of keys per 8–16 KB page (`3–4` levels cover billions of rows), delivering deterministic read latency and fast leaf-linked range scans at the cost of random dirty-page I/O under out-of-RAM random writes.
+- B+Trees pack hundreds of keys per 8–16 KB page (`3–4` levels cover billions of rows). They deliver deterministic read latency and fast leaf-linked range scans. The cost is random dirty-page I/O under out-of-RAM random writes.
 - LSM-Trees convert random mutations into sequential WAL + MemTable + immutable SSTable flushes, using Bloom filters in RAM to guard reads and background compaction to control space and read amplification.
 - Follow the leftmost prefix rule (`equality columns first, range/sort column last`) and leverage covering (`INCLUDE`) and partial (`WHERE`) indexes to eliminate random heap lookups.
 - Monitor write amplification, tombstone accumulation, and index bloat—every extra index speeds up specific reads by slowing down every write.
