@@ -1,0 +1,289 @@
+---
+title: "Rebalancing Partitions Without Moving the World"
+description: "Why hash mod N reassigns almost every key when the cluster grows, how fixed shard counts, dynamic splitting, and consistent hashing each minimize data movement, and the operational dangers of fully automatic rebalancing."
+module: "06-sharding"
+order: 2
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["sharding-techniques", "failover-and-node-outages", "single-leader-replication"]
+tags: ["sharding", "rebalancing", "consistent-hashing", "fixed-partitions", "dynamic-partitioning", "operations"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- State the three requirements any rebalancing scheme must meet: fair load distribution, continued availability during the move, and minimal data movement.
+- Explain, with a worked example, why `hash(key) mod N` reassigns almost every key when `N` changes—and compute the fraction moved.
+- Compare the three practical strategies: **fixed partition counts**, **dynamic splitting and merging**, and **partition counts proportional to nodes** (consistent hashing territory).
+- Choose between automatic, semi-automatic, and manual rebalancing, and explain why automatic rebalancing combined with automatic failure detection can cascade a cluster into meltdown.
+
+## Introduction
+
+Clusters are not static. Query throughput grows, datasets grow, machines fail and are replaced. Every one of those events requires moving data and requests between nodes—a process called **rebalancing**. The previous lesson, [Sharding Techniques](/courses/data-intensive-applications/06-sharding/sharding-techniques), chose a placement algorithm; this lesson is about what happens when the cluster's shape changes underneath that algorithm.
+
+Rebalancing sounds like a background bookkeeping task, but it is one of the most operationally dangerous things a distributed database does. It moves large amounts of data over the network while the database must keep accepting reads and writes, and it interacts badly with failure detectors: a node that is merely slow under load can be declared dead, triggering *more* movement and *more* load. The engineering question is always the same: how do we move as little data as possible, as safely as possible?
+
+## The Problem Before the Solution
+
+You run a 10-node cluster, sharded by hash, holding 10 TB across 1,000 logical shards of stored key-value data. Black Friday is coming and you want to add a 10 TB-capacity eleventh node ahead of the surge. The requirement list any sane operator would write:
+
+1. **Fairness:** after the move, all 11 nodes carry roughly equal data and request load.
+2. **No downtime:** the database keeps accepting reads and writes throughout; only the shards actively being transferred may see elevated latency.
+3. **Minimum movement:** the network is already carrying customer traffic; you want to move about one-eleventh of the data (the new node's fair share), not most of the dataset.
+
+The last requirement is where naive schemes collapse. As we will see, the most intuitive placement function—the one a freshman would write—fails it spectacularly.
+
+## First-Principles Explanation
+
+### How not to do it: hash mod N
+
+Suppose each key's placement is simply `hash(key) mod N`, where `N` is the number of nodes: with 10 nodes numbered 0–9, the last decimal digit of the hash picks the node. It is perfectly uniform and perfectly simple. It is also a trap, because the moment `N` changes, the formula's output changes for *almost every key*.
+
+Trace one key through the trap, with `hash(key) = 123456`:
+
+- With 10 nodes: `123456 mod 10 = 6` → the key lives on node 6.
+- Grow to 11 nodes: `123456 mod 11 = 3` → the key must move to node 3.
+- Grow to 12 nodes: `123456 mod 12 = 0` → the key must move again, to node 0.
+
+Adding a node reassigns not just the new node's share but nearly the whole keyspace. We will compute the exact fraction in the worked example below—roughly 91% of all keys move when going from 10 to 11 nodes, and the same again at every subsequent growth step. Rebalancing becomes a full-cluster rewrite, over a network that is supposed to be serving production traffic.
+
+### Strategy 1: Fixed number of partitions
+
+The classic fix separates two mappings that `mod N` had fused: **key → shard** and **shard → node**.
+
+Create many more shards than nodes from the outset—say 1,000 shards on a 10-node cluster, 100 shards per node. A key's shard is `hash(key) mod 1000`, and this *never changes*. Separately, the cluster tracks which node currently hosts each shard. Now rebalancing is trivial in concept: when node 11 joins, it steals a few shards from each existing node—about 91 shards in total, roughly 10 from each old node—until the distribution is fair again. If a node is removed, its shards are re-dealt to the survivors in reverse.
+
+The properties worth noticing:
+
+- **Only whole shards move.** No key ever changes shards, so no per-record rehashing ever happens. About 100 of 1,000 shards—one-tenth of the data, the new node's fair share—cross the network, versus 91% under `mod N`.
+- **The transfer is not instant.** While a shard's data is streaming to its new owner, the *old* assignment remains authoritative for reads and writes; the system switches the shard over once the copy is complete.
+- **Heterogeneous hardware is handled for free:** assign more shards to beefier nodes and they take a proportionally larger share of the load. Choosing a shard count divisible by many factors (e.g., 1,000, not 1,024) keeps splits even across odd cluster sizes.
+
+The catch is **capacity foresight**: the initial shard count is the permanent maximum node count, because you cannot have more nodes than shards. Choose too few and you eventually face an expensive resharding—splitting every shard, doubling disk usage during the copy, sometimes without concurrent writes allowed. Choose too many and every shard adds fixed management overhead, and shards that are too small waste effort. The scheme works best when you can predict the dataset's eventual scale reasonably well.
+
+### Strategy 2: Dynamic partitioning—split and merge
+
+When the shard count cannot be predicted (small today, enormous next year), let the *data* decide the shard count. This is natural for key-range sharding, where fixed boundaries chosen blind would be hopeless—you could end up with all the data in one shard.
+
+The rule set is borrowed from the top level of a B-tree (see [B-Trees](/courses/data-intensive-applications/03-storage-and-retrieval/b-trees)):
+
+- When a shard exceeds a configured size—HBase's default is 10 GB—it splits into two shards, each taking roughly half the data. One half can then move to another node to balance load. Some systems also split a shard whose *write throughput* stays persistently above a threshold, so a hot shard can be divided even when it is not large.
+- When deletions shrink adjacent shards below a threshold, they merge back into one.
+- An empty database starts as a single shard—all writes hit one node—so HBase and MongoDB support **pre-splitting**: configuring an initial set of shards on an empty database, which requires guessing the key distribution in advance.
+
+The number of shards then adapts to the data volume: small data, few shards, low overhead; huge data, many shards, each capped at a manageable size. The price is that **splitting is expensive**: all of a shard's data is rewritten into new files, much like a compaction in a log-structured engine. Worse, the shard that needs splitting is often the hot one, so the split itself lands exactly where the cluster can least afford extra work.
+
+Dynamic splitting works for hash sharding too—MongoDB dynamically splits both range- and hash-sharded clusters.
+
+### Strategy 3: Partitions proportional to nodes—consistent hashing's home turf
+
+Both strategies above decouple shard count from node count. The third makes shard count *proportional* to node count—a fixed number of shards per node. This is where the consistent-hashing family from the previous lesson lives.
+
+Cassandra and ScyllaDB work this way: the hash space is carved into many more ranges than nodes (Cassandra defaults to 256 virtual nodes per node, ScyllaDB to 256 ranges per node), with randomly chosen boundaries, and each node owns many scattered ranges. Random boundaries produce uneven individual ranges, but averaging over hundreds of ranges per node, each node ends up with a fair share.
+
+When a new node joins, it takes over part of the hash space: it splits a fixed number of existing ranges and keeps half of each. The randomization can produce unfair individual splits, but averaged over many splits the new node takes approximately its fair share of the load—and crucially, only the ranges it takes over move, roughly `1 / (N + 1)` of the dataset. This is the concrete sense in which consistent hashing "moves as few keys as possible": a key moves only if its hash falls in a range whose ownership changed. Variants like **rendezvous hashing** (highest random weight) and **jump consistent hashing** achieve the same minimal-movement property with different mechanics—instead of splitting adjacent ranges, a newly added node takes over individual keys scattered across all others.
+
+### Automatic versus manual rebalancing
+
+Every strategy above still leaves a governance question: *who decides* when a split or a move happens?
+
+- **Fully automatic:** the system detects load and node membership changes and rebalances by itself. Convenient for routine maintenance, and the only way cloud services can autoscale; DynamoDB is promoted as adding and removing shards within minutes to match load.
+- **Fully manual:** an administrator explicitly configures every shard placement. Nothing moves without a human.
+- **Semi-automatic middle ground:** the system *proposes* a new shard assignment, and an administrator commits it before it takes effect. Couchbase and Riak have worked this way.
+
+The case for the human is not nostalgia. Rebalancing is expensive: it reroutes requests and streams gigabytes across the network while the cluster keeps serving. Three specific hazards follow from full automation:
+
+1. **Load amplification during the move.** The system must keep processing writes while rebalancing proceeds; if the cluster is already near maximum write throughput, the rebalancing machinery itself may not keep up with incoming writes.
+2. **Interaction with failure detection—the cascading failure.** One node is overloaded and responds slowly. The others' failure detectors conclude it has died, and the cluster automatically rebalances its shards onto the survivors. That adds network traffic and more load to nodes that now carry extra work; some of *them* start responding slowly, get declared dead, and the death spiral continues. A cluster can melt down from one slow node this way.
+3. **No occasion awareness.** An automated controller happily starts a massive shard transfer at the beginning of your biggest sales day. A human plans preemptive rebalancing *before* predictable surges—Cyber Monday, World Cup ticket sales—exactly when automation should be quiet.
+
+<Warning title="Automatic rebalancing plus automatic failure detection is a dangerous pair">
+The failure detector cannot distinguish 'overloaded and slow' from 'dead'. Automatic rebalancing treats both the same way—by moving that node's shards elsewhere—which makes an overloaded node's situation worse, not better. This feedback loop is the classic recipe for a cascading cluster failure.
+</Warning>
+
+## Practical Worked Examples
+
+<Calculation title="The hash mod N Trap, Quantified" summary="Growing from 10 to 11 nodes moves about 91% of all keys">
+Follow one key with hash(key) = 123456:
+
+  10 nodes: 123456 mod 10 = 6  -> stored on node 6
+  11 nodes: 123456 mod 11 = 3  -> must MOVE to node 3
+  12 nodes: 123456 mod 12 = 0  -> must MOVE AGAIN to node 0
+
+Which keys survive the 10 -> 11 growth without moving?
+  A key stays only if hash mod 10 = hash mod 11, which happens
+  only when the hash is congruent to one of the values 0..9
+  modulo 110 (the least common multiple of 10 and 11).
+  Favorable residues: 10 out of every 110 possible residues.
+  Fraction that stays: 10 / 110 = 1/11, about 9.1%.
+  Fraction that moves: 1 - 1/11 = 10/11, about 90.9%.
+
+On a 10 TB dataset, that is about 9.1 TB copied over the network
+to add ONE node—versus the 0.9 TB the new node actually needs.
+</Calculation>
+
+<Calculation title="Fixed Shards: Only the New Node's Share Moves" summary="With 1,000 fixed shards, adding an 11th node moves about 10% of the data">
+Setup: 10 nodes, 1,000 shards, 100 shards per node, 10 TB total.
+
+Before: each node hosts 100 shards holding about 1 TB.
+Add node 11: target is 1,000 / 11, about 91 shards per node.
+
+Movement: node 11 steals about 91 shards total, roughly 9-10 shards
+from each existing node. Keys never change shards; only whole shards
+move between nodes.
+
+Data moved: 91 / 1,000 of the dataset = about 9.1% (0.9 TB).
+Versus mod N: 90.9% (9.1 TB). Ten times less network traffic,
+and the mapping from key to shard did not change at all.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Rebalancing a fixed-shard cluster while it keeps serving traffic:
+
+1. **Trigger.** Node 11 registers with the cluster; the balancer computes that each of 11 nodes should host about 91 of the 1,000 shards.
+2. **Plan.** The balancer picks about 9 or 10 shards to transfer from each existing node—preferring shards that minimize cross-node affinity, and never a node's entire shard set at once.
+3. **Copy, don't cut.** Each chosen shard's data streams from old owner to new owner over the network. Throughout the copy, the *old* node remains authoritative: all reads and writes for that shard continue to hit the old owner.
+4. **Cutover.** When the copy is complete and consistent, the cluster atomically flips the shard-to-node mapping. In-flight requests to the old owner are drained or forwarded; new requests route to the new owner.
+5. **Verify and repeat.** The balancer confirms load has evened out, then proceeds to the next batch of shards until fairness is restored.
+
+The same copy-then-cutover skeleton underlies dynamic splitting (the two halves of a split are "transferred" the same way) and vnode-style range handoff in Cassandra-like systems.
+
+<ArchitectureDiagram
+  title="Adding a node to a fixed-shard cluster"
+  caption="Node 11 joins a 10-node, 1,000-shard cluster: it steals whole shards from every existing node while the key-to-shard mapping stays frozen."
+  chart={`
+flowchart TD
+  A["Cluster: 10 nodes x 100 shards each"] -->|"node 11 joins"| B["Balancer computes fair share: about 91 shards per node"]
+  B --> C["Each old node donates about 9 shards"]
+  C --> D["Shard data copies from old owner to node 11"]
+  D -->|"during copy: old owner stays authoritative"| E["Writes and reads continue on old owner"]
+  D --> F["Cutover: shard-to-node mapping flips"]
+  F --> G["Node 11 now serves its 91 shards; about 9 percent of data moved"]
+`}
+/>
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="Each rebalancing strategy buys minimal movement with a different kind of foresight."
+  headers={["Strategy", "Pros", "Cons", "Used by"]}
+  rows={[
+    ["hash mod N", "Trivial to implement; perfectly uniform", "Adding or removing a node moves almost every key; rebalancing is a full-cluster rewrite", "Nobody with a choice—avoid it"],
+    ["Fixed shard count", "Only whole shards move; key-to-shard mapping never changes; supports heterogeneous hardware", "Shard count chosen up front caps max node count; too many shards adds overhead; wrong guess forces painful resharding", "Citus, Riak, Elasticsearch, Couchbase"],
+    ["Dynamic split/merge", "Shard count adapts to data volume; shard size stays 'just right'; hot shards can be split on throughput", "Splits are expensive and tend to land on already-hot shards; empty DB starts as one shard unless pre-split", "HBase, RethinkDB, MongoDB (range and hash)"],
+    ["Proportional to nodes (vnodes / consistent hashing)", "Fair share per node with only 1/(N+1) of data moving; no up-front capacity guess; uneven ranges average out", "Random splits are individually unfair; more metadata than a handful of fixed ranges; per-key schemes scatter related keys", "Cassandra, ScyllaDB, Riak (vnodes)"],
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Fixed shards (verified):** Citus (the PostgreSQL sharding layer), Riak, Elasticsearch, and Couchbase all create many more shards than nodes up front and move whole shards on membership changes.
+- **Dynamic splitting (verified):** HBase splits a region when it exceeds 10 GB by default and transfers region files through HDFS; MongoDB has dynamically split both range- and hash-sharded collections since version 2.4; YugabyteDB offers manual and automatic tablet splitting.
+- **Vnodes (verified):** Cassandra introduced virtual nodes in 1.2 (256 vnodes per node by default) precisely so that a joining node takes a scattered fair share; ScyllaDB uses 256 token ranges per node and moved to Raft-based coordination for safe topology changes in 2024.
+- **Autoscaling services (verified):** DynamoDB is documented to add and remove shards automatically within minutes to adapt to load—practical proof that full automation is viable when a large provider owns the whole failure envelope.
+- **Semi-automatic (verified):** Couchbase and Riak historically generated a proposed rebalancing plan automatically but required an administrator to commit it.
+
+## Code Example
+
+A tiny simulation showing why `mod N` betrays you, using simulated hashes:
+
+```ts
+// Simulate 10,000 keys with random 32-bit hashes.
+// Compare: how many keys change node when the cluster grows 10 -> 11?
+
+function ownerModN(hash: number, n: number): number {
+  return hash % n;
+}
+
+const keys = Array.from({ length: 10_000 }, () =>
+  Math.floor(Math.random() * 2 ** 32),
+);
+
+let moved = 0;
+for (const h of keys) {
+  if (ownerModN(h, 10) !== ownerModN(h, 11)) moved++;
+}
+console.log(`mod N moved ${moved / keys.length}`); // ~0.909, i.e., 91% of keys
+
+// Fixed-shard equivalent: key -> shard (mod 1000) never changes;
+// only the shard -> node table is re-dealt, so movement is decided
+// by how many shards the new node steals (~9%), not by the hashes.
+```
+
+Inputs are simulated hash values; the output is the fraction of keys whose owning node changes. The `~0.909` result matches the 10/11 calculation above. The simulation's limitation: it models only placement, not the data volume behind each key or the cost of the network transfer.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Rebalancing on node count instead of shard count">
+Any placement formula that has the node count inside it—hash mod N is just the purest example—fuses the key-to-shard and shard-to-node mappings. The fix in every mature system is the same: make node count an argument to a *separate* mapping layer (shard-to-node) so that growing the cluster re-deals shards instead of rehashing keys.
+</Warning>
+
+- **Choosing the fixed shard count by doubling.** Powers of two (1,024 shards) divide evenly only for power-of-two node counts. A highly composite number like 1,000 splits fairly across 2, 4, 5, 8, 10, 20, 25 nodes and more.
+- **Assuming dynamic splitting is free because it is automatic.** A split rewrites the shard's files under load; a shard that needs splitting is by definition busy. Expect a latency blip, and split proactively (pre-splitting) when a surge is predictable.
+- **Trusting automatic rebalancing to handle a slow node.** The rebalancer cannot distinguish overload from death; it will "helpfully" move that node's shards and deepen the overload, potentially cascading across the cluster.
+
+## Failure Scenarios
+
+1. **The cascading rebalance.** A garbage-collection pause makes node 7 slow for 15 seconds; three other nodes mark it dead and rebalance its 100 shards onto themselves. The extra copy traffic saturates two of them; they slow down, get marked dead, and the cascade repeats until the cluster is down. Detection: shard-movement rates and failure-detector flaps in metrics. Recovery: require an administrator to confirm node death (semi-automatic rebalancing), and rate-limit movement traffic strictly.
+2. **The resharding wall.** A fast-growing service picked 64 shards for its 8-node cluster; at 40 nodes of capacity the shard count caps growth, and the fix is a full reshard: split all 64 shards, double disk usage during the copy, with writes blocked in some systems. Recovery: plan the resharding as a dedicated migration project with dual-writes, or avoid it by choosing a generous shard count early.
+3. **Rebalancing into the sale.** An autoscaler provisioned a new replica group and triggered shard transfers 30 minutes into a flash sale; copy traffic competed with customer writes and p99 latency tripled. Recovery: schedule rebalancing windows, and prefer manual, preemptive rebalancing before predictable peak events.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A cluster places keys by hash(key) mod N. It grows from 10 nodes to 11. Approximately what fraction of keys must move to a different node, and why?"
+  options={[
+    "About 1/11 (9%), because the new node takes only its fair share of the keyspace",
+    "About 10/11 (91%), because a key keeps its position only if its hash happens to be congruent to the same residue modulo the least common multiple of 10 and 11",
+    "Exactly 50%, because half the keyspace rehashes to each side of the new node",
+    "None, because the hash function distributes keys independently of the node count",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>A key keeps its node only when <code>hash mod 10 = hash mod 11</code>. Writing <code>h</code> for the hash, that equality holds exactly when <code>h</code> is congruent to one of the values 0 through 9 modulo 110—the least common multiple of 10 and 11. That is 10 favorable residues out of 110, so only <code>10/110 = 1/11</code>, about 9.1% of keys, survive in place. The remaining <code>10/11</code>, about 90.9%, must physically move—ten times the new node's actual fair share, which is why mature systems never embed the node count in the key placement formula.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your 12-node Cassandra-like cluster uses 256 virtual nodes per node. During a traffic spike, one node becomes overloaded and slow; the failure detector (timeout-based) declares it dead, and the cluster's automatic rebalancer starts moving its ranges onto other nodes. Walk through what happens next, and recommend two concrete changes to break the cycle."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>The cascade:</strong> the dead verdict triggers movement of the slow node's 256 ranges onto the remaining 11 nodes. That adds copy traffic (network saturation) and, once ownership flips, extra serving load on nodes that were already handling the traffic spike. Their response times rise, the same timeout-based detector declares <em>them</em> dead, and their ranges move too. Each round amplifies the load on fewer nodes—the textbook cascading failure.</p>
+    <p><strong>Two changes:</strong> (1) Separate failure verdicts from rebalancing actions—require a human (or at least a second, independent signal such as a consensus-based membership change) before topology changes take effect, so 'slow' is never treated as 'dead'. (2) Rate-limit and schedule rebalancing traffic so that even a legitimate rebalance cannot consume the network budget that serving traffic needs, and prefer preemptive, planned rebalancing before predictable surges rather than reactive moves during them.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="You are designing a new service expected to reach 40 TB and about 25 nodes at maturity, growing from 4 nodes and 2 TB. You plan fixed-shard rebalancing. Propose a shard count, justify it, and compute how much data moves when the cluster grows from 10 to 11 nodes."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Shard count:</strong> choose generously but not insanely—for example 2,000 (or 1,000). It must exceed the maximum node count (25) with room to spare, and a highly composite number keeps per-node shares even across many cluster sizes (2,000 divides evenly by 2, 4, 5, 8, 10, 16, 20, 25...). Each shard at maturity holds about 40 TB / 2,000 = 20 GB—big enough to keep per-shard overhead low, small enough that a single shard transfer is a bounded, quick operation.</p>
+    <p><strong>Movement at 10 to 11 nodes:</strong> with a frozen key-to-shard mapping (hash mod 2,000), adding a node re-deals only the shard-to-node table. Node 11 takes about 2,000 / 11 = 181 shards, stolen roughly evenly from the 10 existing nodes (about 18 shards each). If the dataset is 25 TB at that point, the data moved is 181 / 2,000 of 25 TB, about 9.1% or roughly 2.3 TB—the new node's fair share, and nothing more.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Rebalancing must be fair, non-disruptive (reads and writes continue throughout), and move no more data than necessary.",
+    "hash(key) mod N embeds the node count in key placement: growing from 10 to 11 nodes reassigns about 10/11 (91%) of all keys, because a key keeps its node only under matching residues modulo lcm(10, 11) = 110.",
+    "Fixed shard counts decouple key-to-shard from shard-to-node: only whole shards move, about 1/(N+1) of the data, but the initial shard count caps your maximum node count and must be chosen with foresight.",
+    "Dynamic splitting (HBase-style, 10 GB default) adapts shard count to data volume—cheap to run, expensive at the moment of a split, and vulnerable on hot shards; pre-split an empty database to avoid starting as one shard.",
+    "Proportional-to-node schemes (Cassandra vnodes, consistent hashing, rendezvous/jump hashing) keep shard size stable as the cluster grows and move only about the new node's fair share of ranges.",
+    "Automatic rebalancing is convenient but dangerous next to automatic failure detection: a slow, overloaded node is treated as dead, its shards are moved, and the added load can cascade the whole cluster. Semi-automatic (propose-then-commit) rebalancing and a human in the loop prevent the meltdown.",
+  ]}
+/>

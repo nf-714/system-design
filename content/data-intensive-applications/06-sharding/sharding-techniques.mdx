@@ -1,0 +1,294 @@
+---
+title: "Sharding Techniques: Key-Range, Hash, and Hot Spots"
+description: "How to split a dataset across machines: sharding versus replication, key-range sharding and its hot-spot failure modes, hash sharding, the celebrity hot-key problem, salting skewed workloads, and consistent hashing as a special case."
+module: "06-sharding"
+order: 1
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["single-leader-replication", "leaderless-replication-and-quorums", "scalability-and-maintainability"]
+tags: ["sharding", "partitioning", "key-range", "hash-sharding", "hot-spots", "consistent-hashing", "skew"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish **sharding** (splitting a dataset so different records live on different nodes) from **replication** (copying the same records to multiple nodes), and explain why production systems almost always combine the two.
+- Compare **key-range sharding** and **hash sharding**: what each preserves, what each destroys, and how a compound partition key recovers part of the best of both.
+- Explain **skew**, **hot spots**, and **hot keys**, and diagnose which workloads create them.
+- Apply application-level remedies for hot keys, including **key salting**, and reason about their read-side costs.
+- Place **consistent hashing** correctly: not a third kind of sharding, but a family of strategies for mapping hashes onto shards with minimal movement.
+
+## Introduction
+
+A single machine can hold a lot of data these days—but not all of it, and not at any write rate. When the dataset outgrows one node's disks, or the write throughput outgrows one node's CPU and I/O, replication alone cannot save you: every copy of the data faces the same storage and write limits. The only way forward is to break the dataset into **shards** (many systems call them partitions) and place different shards on different nodes. Each record belongs to exactly one shard, and each shard acts as a small database of its own.
+
+This lesson is about the *placement algorithm*: the function that takes a record's **partition key** and decides which shard owns it. The naive goal is easy to state—spread data and load evenly—but the interesting engineering lives in the failure modes: workloads that cluster around nearby keys, keys that attract a million requests an hour, and hash functions that quietly move all your data when the cluster grows. For a lighter first pass, the system design course has a companion lesson on [partitioning and sharding](/courses/system-design/03-databases/partitioning-and-sharding).
+
+## The Problem Before the Solution
+
+Imagine you run a fleet of 50,000 environmental sensors. Each sensor reports a reading every second, and each record is keyed by the timestamp of the measurement. Your database lives on one machine, and the math is turning against you:
+
+- 50,000 sensors at 1 reading per second is 50,000 writes per second, sustained, forever.
+- A year of data at that rate is roughly 1.6 trillion records—far beyond a single node's storage.
+
+So you buy ten machines. Now the question that decides everything: which machine stores the reading that just arrived? You need a rule that (a) any client can compute in microseconds, (b) spreads the 50,000 writes per second across all ten machines, and (c) lets you later add an eleventh machine without rewriting the whole database.
+
+The obvious first idea—assign records in arrival order, machine 1, machine 2, machine 3, and so on—fails immediately: to read one record you would have to ask every machine. The placement rule must be computable from the record itself, which is why every sharding scheme is a function of a **partition key** chosen from the record.
+
+## First-Principles Explanation
+
+### Sharding versus replication
+
+[Replication](/courses/data-intensive-applications/05-replication/single-leader-replication) and sharding answer different questions. Replication keeps *copies of the same data* on multiple nodes for fault tolerance and read scaling. Sharding puts *different records* on different nodes for storage and write scaling. They compose: production systems typically shard first, then replicate each shard, so every record still belongs to exactly one shard but is stored on several nodes. With single-leader replication, each shard has one leader node and several followers, and any given node is usually the leader for some shards and a follower for others.
+
+Because the choice of sharding scheme is mostly independent of the replication scheme, this module sets replication aside and focuses on placement. Everything from Module 5—replication lag, failover, quorums—applies per shard once sharding is added.
+
+<Callout type="info" title="A shard by any other name">
+Different systems name the same concept differently: Kafka calls it a partition, Bigtable a tablet, HBase a region, Couchbase a vBucket, Riak a vnode, Cassandra a token range. Also, a *network partition* (a broken link between nodes, covered in [Module 8](/courses/data-intensive-applications/08-troubles-of-distributed-systems/network-faults-and-partial-failures)) is an entirely unrelated use of the word.
+</Callout>
+
+### The goal, and the two ways it fails
+
+The goal of any sharding scheme is an even spread of data *and* load. If ten nodes each carry a fair share, ten nodes handle ten times the data and throughput of one. The goal fails in two distinct ways:
+
+1. **Data skew:** some shards hold far more data than others, so storage is unbalanced.
+2. **Load skew:** some shards receive far more requests than others, so hot nodes become the bottleneck while others sit idle.
+
+A shard with disproportionately high load is a **hot spot**. In the worst case, all load lands on one shard and the other nine nodes are wasted hardware. The placement algorithm's job is to resist both kinds of skew—and, as we will see, no placement algorithm can resist the second kind alone.
+
+### Sharding by key range
+
+Key-range sharding assigns each shard a contiguous range of partition keys, like the volumes of a paper encyclopedia: volume 1 covers A–B, and the last volume covers T–Z. Two properties follow directly:
+
+- **Boundaries adapt to the data.** Ranges are not evenly spaced in the alphabet, because data is not evenly distributed across the alphabet. The encyclopedia needs twelve thin letters' worth in its final volume; a database likewise picks boundaries so shards come out roughly equal in size. Boundaries may be chosen by an administrator (Vitess does this for MySQL) or automatically by the database (Bigtable, HBase, CockroachDB, RethinkDB).
+- **Keys stay sorted within each shard**, so range scans are efficient. This is the killer feature for our sensor database: "all readings for machine `sensor-4171` during March" is a single contiguous range on one shard.
+
+The same locality that makes range scans cheap makes hot spots easy to create. If the partition key is the raw timestamp, the shard boundaries correspond to ranges of time—one shard per month, say. Since all sensors write "now," every single write lands in the current month's shard. That shard saturates while the others idle. The fix in key design, not in hardware: prefix the timestamp with the sensor ID, making the key `(sensor_id, timestamp)`. The first component spreads writes across shards; the second keeps each sensor's history contiguous. The cost appears at read time: a query like "all sensors, readings between 09:00 and 09:05" can no longer be served by one range scan—each shard answers only for the sensors it owns.
+
+### Sharding by hash of key
+
+When you do not need range scans at all, hash sharding removes the locality that causes range hot spots. Each key is passed through a hash function—say, 32-bit Murmur3 or MD5—that maps even very similar inputs to uniformly scattered numbers, and each shard owns a range of hash values. Consecutive timestamps no longer land together; every new key is effectively a random draw.
+
+The hash function need not be cryptographically strong, but it must be **stable**: the same key must hash to the same value in every process, every time. Language built-ins fail this requirement—Java's `Object.hashCode()` and Ruby's `Object#hash` may return different values in different processes, which would silently scatter a key's records across the cluster. Cassandra and ScyllaDB use Murmur3; MongoDB uses MD5.
+
+Hash sharding's cost is exactly the mirror image of key-range sharding's benefit: **key order is destroyed**. A range query over hashed keys must be sent to every shard, because adjacent keys are scattered everywhere. Many systems recover part of the loss with a **compound partition key**: hash only the first component to pick the shard, and keep the remaining components sorted within the shard. Cassandra tables work this way—a query with a fixed `user_id` and a timestamp range runs efficiently on one shard, even though you cannot range-scan across users.
+
+### Skewed workloads and the celebrity hot key
+
+Hashing guarantees that *keys* are spread evenly. It guarantees nothing about *requests*. If one key receives a huge fraction of all traffic, that key's shard is a hot spot no matter how good the hash function is, because the hash of one identical key is always one identical value.
+
+The canonical example is social media. A celebrity with millions of followers posts something, and a storm of activity converges on a single key—the celebrity's user ID, or the post's ID, as millions of users comment on, like, and share the same record. In one widely cited measurement from 2010, about 3% of Twitter's infrastructure was dedicated to serving activity around Justin Bieber. A single-machine cache in front of the shard can absorb *read* storms for a hot key, but *writes* to the same key cannot be cached away.
+
+When the application knows a key is hot, the standard remedy is **salting**: append a small random number to the key. Two random decimal digits split one hot key into 100 related keys, which the sharding scheme then scatters across shards by itself. The trade:
+
+- **Write load is divided** by roughly 100, since the 100 salted keys land on different shards.
+- **Reads get harder.** Reads of the hot key must now fan out to all 100 salted keys and combine the results. Note that salting relieves *write* hot spots; the total read volume per shard is unchanged.
+- **Bookkeeping appears.** Salting every key would be pointless overhead for the vast majority of ordinary keys, so the application needs a registry of which keys are hot, and a process for promoting and demoting keys from the salted set—especially since hotness is transient: a post goes viral for two days, then quiets down. Some keys are hot for writes, others hot for reads, and they want different treatments.
+
+Some managed systems automate pieces of this: Amazon's DynamoDB has "adaptive capacity" that isolates hot key ranges, and S3's designers describe similar "heat management." But in general the application still owns the decision, because only the application knows which keys are hot and why.
+
+### Consistent hashing: a special case, not a third way
+
+The term **consistent hashing** (introduced by Karger et al. in 1997 for CDN caching) describes a family of algorithms that map keys onto shards while satisfying two properties: keys are spread roughly evenly, and when the number of shards changes, as few keys as possible move. "Consistent" here has nothing to do with replica consistency or ACID consistency—it means a key tends to *stay* on the same shard.
+
+Consistent hashing is best understood as a **special case of hash sharding**: shard boundaries are ranges in the space of hash values, chosen pseudorandomly (or, in variants like rendezvous hashing and jump consistent hashing, computed differently per key). What distinguishes it from plain hash-range sharding is the *rebalancing* behavior—the subject of the next lesson, [Rebalancing Partitions](/courses/data-intensive-applications/06-sharding/rebalancing-partitions). The system design course also treats [consistent hashing](/courses/system-design/03-databases/consistent-hashing) as a standalone topic.
+
+## Practical Worked Examples
+
+<Calculation title="The Cost of Skew: How Much Is a Hot Spot Really Worth?" summary="One hot shard among ten can cut effective capacity by a factor of 10 or more">
+Setup: 10 nodes, 10 shards, a write budget per node of 5,000 writes/second.
+Total cluster capacity if perfectly balanced: 10 x 5,000 = 50,000 writes/second.
+
+Scenario A - Perfectly balanced workload:
+  Each shard receives 50,000 / 10 = 5,000 writes/second.
+  Each node operates at 100% of budget. Cluster delivers full capacity.
+
+Scenario B - Timestamp-keyed range sharding, current month shard hot:
+  All 50,000 writes/second target one shard.
+  That shard saturates at 5,000 writes/second (10% of the offered load).
+  9 nodes idle. Effective cluster capacity: 5,000 writes/second (10% of design).
+
+Scenario C - Sensor-ID-prefixed keys, 50,000 sensors:
+  sensor_id is hashed; with 50,000 distinct IDs spread over 10 shards,
+  each shard receives about 50,000 / 10 = 5,000 writes/second - balanced.
+  Cost: an all-sensors range query now touches all 10 shards instead of 1.
+</Calculation>
+
+<Calculation title="Salting a Celebrity Hot Key" summary="Two random digits divide write load by about 100 at the price of a 100-way read fan-out">
+Setup: key 'post:98765' receives 20,000 writes/second; a shard handles at most 5,000.
+Unsalted: all 20,000 writes/second hit one shard - 4x over budget, latency climbing.
+
+Apply salting: key becomes 'post:98765' plus a two-digit suffix from 00 to 99,
+chosen at random per write.
+  100 salted keys, each receiving about 20,000 / 100 = 200 writes/second.
+  The 100 keys hash across shards; expected per-shard load falls by about 100x.
+  Write hot spot: gone.
+
+Read side: 'read all comments on post:98765' must now query all 100 salted keys.
+  If only 1% of keys are ever hot, salting all keys would waste 99x the bookkeeping,
+  so the system keeps a hot-key registry: salt only what is hot, un-salt when it cools.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Let's design the sensor database from problem to scheme:
+
+1. **State the access patterns.** Writes: one per sensor per second, keyed by measurement time. Reads: (a) a single sensor's history over a time range—common; (b) all sensors in a time window—rare, analytics only.
+2. **Reject the naive key.** Raw timestamp as partition key concentrates all writes in one time-range shard (Scenario B above).
+3. **Choose compound key-range sharding.** Key = `(sensor_id, timestamp)`. Writes spread by `sensor_id`; read (a) is a single range scan on one shard.
+4. **Accept the fan-out for read (b).** The analytics query touches every shard; since it is rare and offline, that is acceptable. Alternatively, feed the same data to a batch pipeline (covered in [Module 10](/courses/data-intensive-applications/10-batch-processing/mapreduce-internals)) rather than straining the OLTP store.
+5. **Replicate each shard.** Apply single-leader replication per shard for fault tolerance; each node leads some shards and follows others.
+6. **Plan for growth.** When a shard grows too big or too hot, split its range in two and move half to another node—reserved for the next lesson.
+
+<ArchitectureDiagram
+  title="Sharding combined with single-leader replication"
+  caption="Each record belongs to exactly one shard, but each shard is replicated: every node is a leader for some shards and a follower for others."
+  chart={`
+flowchart LR
+  C["Client"] -->|"write (sensor-4171, 09:41:07)"| N1["Node A"]
+  C2["Client"] -->|"write (sensor-2088, 09:41:07)"| N2["Node B"]
+  subgraph cluster["Cluster of three nodes, four shards"]
+    N1 -->|"leader: shard 0, shard 3"| S0["Shard 0: sensors 0000-1999"]
+    N2 -->|"leader: shard 1"| S1["Shard 1: sensors 2000-3999"]
+    N3["Node C"] -->|"leader: shard 2"| S2["Shard 2: sensors 4000-4999"]
+    N1 -.->|"follower: shard 1, shard 2"| S1
+    N2 -.->|"follower: shard 0"| S0
+    N3 -.->|"follower: shard 3"| S3["Shard 3: analytics overflow range"]
+    N2 -.->|"follower: shard 3"| S3
+  end
+`}
+/>
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="Choosing a placement algorithm is choosing which failure mode you prefer."
+  headers={["Approach", "Pros", "Cons"]}
+  rows={[
+    ["Key-range sharding", "Efficient range scans; keys kept sorted; compound keys model one-to-many access well", "Nearby keys collide into hot spots (timestamps, sequential IDs); boundaries need care or automation"],
+    ["Hash sharding", "Defends against access-pattern skew in the key itself; simple to compute; even data spread", "Range queries fan out to all shards; key order destroyed; hash function must be stable across processes"],
+    ["Compound key (hash + sort)", "Spreads writes by first component; efficient per-entity range scans on remaining components", "No cross-entity range scans; data model must encode the access pattern up front"],
+    ["Salting hot keys", "Divides extreme single-key write load by the salt space; no schema-wide change", "Reads must fan out over all salted keys; needs a hot-key registry and lifecycle management"],
+  ]}
+/>
+
+The deeper trade-off is architectural: sharding buys scalability at the price of complexity that never goes away. The partition key choice is hard to change after data accumulates, and queries that do not include the partition key—joins, secondary-index lookups—become expensive cluster-wide operations (the subject of [Sharding and Secondary Indexes](/courses/data-intensive-applications/06-sharding/sharding-and-secondary-indexes)). If a single machine can handle your volume, staying single-shard is usually the better engineering decision.
+
+## Real-World Engineering Context
+
+- **Key-range sharding (verified):** Google Bigtable and HBase split key ranges into regions (HBase splits a region when it exceeds 10 GB by default); Vitess shards MySQL with operator-chosen ranges; CockroachDB and FoundationDB range-shard automatically. YugabyteDB supports both manual and automatic tablet splitting.
+- **Hash sharding (verified):** Cassandra and ScyllaDB hash with Murmur3 and assign ranges of the hash space to nodes (with vnodes scattering each node's ranges); MongoDB offers hash-based sharding alongside range-based, using MD5; DynamoDB hash-partitions its tables.
+- **Compound keys in practice (verified):** Cassandra's compound primary keys hash only the first column and sort the rest, which is exactly the `(user_id, update_timestamp)` pattern social feeds use.
+- **Hot keys (verified):** The 2010 report that roughly 3% of Twitter's servers were dedicated to Justin Bieber's traffic remains the classic illustration of celebrity skew; DynamoDB's adaptive capacity and S3's heat management are production examples of automated hot-spot relief.
+- **Sharding inside one machine (verified):** Redis, VoltDB, and FoundationDB shard data even on a single host—one process per CPU core—using sharding to spread load across cores, not just across machines.
+
+## Code Example
+
+A minimal, deterministic placement function capturing both schemes:
+
+```ts
+// Stable hash: same key -> same shard in every process (Murmur3 in real systems).
+// hashRange: sorted list of upper bounds, e.g. [0.1, 0.25, 0.5, 0.75, 1.0]
+// where entry i owns all keys whose normalized hash falls in (bound[i-1], bound[i]].
+
+function shardForKey(
+  key: string,
+  hash: (input: string) => number, // returns a uint32
+  hashRange: number[],            // ascending shard boundaries on the hash space
+): number {
+  const h = hash(key) / 4294967296; // normalize to (0, 1]
+  for (let i = 0; i < hashRange.length; i++) {
+    if (h <= hashRange[i]) return i;
+  }
+  return hashRange.length - 1;
+}
+
+// Salting a known-hot key before placement:
+function saltedKeys(hotKey: string, digits: number): string[] {
+  const space = 10 ** digits;
+  return Array.from({ length: space }, (_, i) =>
+    `${hotKey}:${String(i).padStart(digits, "0")}`,
+  );
+}
+```
+
+Inputs are a key and the current shard boundaries; the output is a shard index. Its limitation is that it says nothing about *which node* owns a shard, or how boundaries change as nodes come and go—that is rebalancing, next lesson.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Sharding by raw timestamp or auto-increment ID">
+Monotonically increasing keys are the single most common way to hand-build a hot spot under key-range sharding: all writes go to the last shard in the key order. Prefix such keys with a well-distributed entity ID, or hash-shard, before your growth curve finds this for you.
+</Warning>
+
+<Warning title="Trusting a language's built-in hash function">
+Java's and Ruby's built-in hash functions may return different values in different processes (and across restarts). A sharding function built on them will quietly route the same key to different shards in different parts of the system. Use a stable, versioned hash like Murmur3 or MD5 for placement decisions.
+</Warning>
+
+- **Believing hashing eliminates hot spots.** Hashing evens out *keys*, not *requests*. A single hot key still lands on a single shard; only salting or splitting (or caching, for read hot spots) relieves it.
+- **Confusing consistent hashing with consistency guarantees.** "Consistent" describes a key's tendency to stay put across shard-count changes, not replica consistency (Module 5) or ACID consistency (Module 7).
+- **Sharding prematurely.** Sharding is a heavyweight, hard-to-reverse decision. If one machine handles the load, replication for availability may be all you need.
+
+## Failure Scenarios
+
+1. **The viral post stampede.** A post by a celebrity account turns a single partition key into 30x normal write traffic; the owning shard's latency climbs past client timeouts. Detection: per-shard request-rate metrics. Recovery: enable salting for that key, splitting its writes across shards until activity subsides.
+2. **The seasonality trap.** A retail system range-sharded by `(region, order_id)` discovers that sequential order IDs within one hot region still collide; the region's shard saturates during a sale. Recovery: re-key with a distributed component (customer ID) or hash-shard; better, detect the pattern in load testing before the sale.
+3. **The hash-function upgrade.** A team swaps the placement hash from MD5 to Murmur3 to fix a collision concern, without a migration plan—every key instantly belongs to a different shard, and reads miss. Recovery: dual-write during migration, or never change the hash without a full resharding plan.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A time-series database is range-sharded on the raw measurement timestamp. All 50,000 sensors write continuously, and the current shard is saturated while older shards are nearly idle. Which change most directly spreads the write load across shards?"
+  options={[
+    "Add more replicas to the current shard to absorb writes",
+    "Make the partition key (sensor_id, timestamp) so writes spread by sensor",
+    "Increase the number of shards in the cluster",
+    "Move the current shard's data to a more powerful machine",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — prefix the timestamp with the sensor ID.</strong></p>
+    <p>The hot spot exists because every write's key is 'now', and 'now' falls inside one shard's range. Adding replicas does not divide <em>write</em> load on a single-leader shard (writes still funnel through the leader), and a bigger machine only raises the ceiling temporarily—next month the same skew returns. Prefixing with <code>sensor_id</code> makes the first component of the key differ across the 50,000 sensors, so the sharding scheme itself scatters writes across ranges. The cost is that 'all sensors in a time window' queries now fan out to every shard.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Hash sharding is often described as 'solving hot spots.' Explain precisely which kind of skew hash sharding prevents and which it cannot prevent, using the celebrity-post example."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Hash sharding prevents <strong>skew caused by the key distribution itself</strong>: if keys were clustering by value (timestamps, sequential IDs, one popular country in a country-keyed table), a good hash function scatters them uniformly across the hash space, so <em>distinct</em> keys land on distinct shards in fair proportion.</p>
+    <p>It cannot prevent <strong>skew caused by the request distribution</strong>: a hash function maps one identical key to one identical hash every time. When millions of users comment on the same celebrity post, they are all writing to the <em>same</em> key, so the hash guarantees they all go to the <em>same</em> shard. The remedy there is application-level: salt the key (append random digits) to split one logical key into many physical keys, and pay for it with a read-side fan-out across all salted copies.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your social feed stores updates keyed by (user_id, update_timestamp) in a cluster that hash-shards on user_id. A politician's account posts during a debate and the comment counter—stored as a single row under the post's ID—becomes a write hot key at 40,000 increments/second, while shard capacity is about 5,000 writes/second. Design a mitigation and state two costs you accept."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Mitigation: salt the counter key.</strong> Split the single counter row into 100 rows keyed <code>post:98765:00</code> through <code>post:98765:99</code> (two random digits), and have each increment choose a suffix at random or round-robin. The 40,000 writes/second divide to roughly 400 per salted row, and because the 100 keys hash independently, they spread across many shards. Reads of the total count fan out to all 100 rows and sum them—an eventual, slightly stale total is fine for a displayed counter.</p>
+    <p><strong>Costs accepted:</strong> (1) Every read of the counter now touches 100 keys instead of 1—read fan-out replaces write fan-out, which is the right trade only because this key is overwhelmingly write-heavy. (2) You take on bookkeeping: a hot-key registry that knows which keys are salted, and a lifecycle for un-salting when the debate ends and the key cools, or the overhead becomes permanent dead complexity.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Sharding splits a dataset so each record lives on exactly one shard, for storage and write scaling; replication copies shards for fault tolerance. Production systems almost always combine the two, and each node typically leads some shards and follows others.",
+    "Key-range sharding keeps keys sorted, enabling efficient range scans and compound-key data models—but nearby keys (timestamps, sequential IDs) collide into hot shards, and boundaries must adapt to the data.",
+    "Hash sharding scatters keys uniformly and resists key-distribution skew, but destroys key order: range queries must fan out to all shards. Compound keys (hash the first component, sort the rest) recover per-entity range scans.",
+    "Hashing cannot fix request skew: one hot key always hashes to one shard. Salting splits a hot key across N salted copies to divide write load, at the cost of an N-way read fan-out and hot-key bookkeeping.",
+    "Consistent hashing is a family of hash-sharding variants (random boundaries, rendezvous, jump hash) that additionally minimizes key movement when shard counts change—not a consistency guarantee, and not a third kind of sharding.",
+    "Sharding is a heavyweight, hard-to-reverse decision: the partition key must match your access patterns up front, and if one machine can handle the load, staying single-shard is usually right.",
+  ]}
+/>

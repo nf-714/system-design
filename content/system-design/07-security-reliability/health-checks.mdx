@@ -1,0 +1,350 @@
+---
+title: "Health Checks and Service Probes"
+description: "Design liveness, readiness, and startup probes that tell orchestrators and load balancers the truth about your services, without deep checks causing cascading failures or thundering-herd restarts."
+module: "07-security-reliability"
+order: 7
+difficulty: "beginner"
+readingTime: 14
+prerequisites: ["load-balancers", "fault-tolerance", "circuit-breakers"]
+tags: ["health-checks", "liveness", "readiness", "load-balancing", "kubernetes", "cascading-failure"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish **liveness**, **readiness**, and **startup** probes and choose the right check for each signal a platform or load balancer needs.
+- Decide between **shallow** checks (is the process alive?) and **deep** checks (are all dependencies healthy?) for each consumer of the signal.
+- Explain why a **shared-dependency deep check** turns one slow database into a fleet-wide outage, and how to break that feedback loop.
+- Protect fleets from **thundering-herd restarts** using failure thresholds, jitter, and rolling restart policies.
+
+## Introduction
+
+Every load balancer, service mesh, and container orchestrator faces the same question thousands of times per minute: *which backend instances should receive traffic right now?* The answer cannot come from configuration alone. Processes crash, deployments drain connections, garbage collection pauses freeze event loops, and dependencies go away. **Health checks** are the mechanism by which a service continuously reports its own ability to serve, and by which the platform continuously verifies that report.
+
+Health checks look trivial—just an endpoint returning `200 OK`—and that apparent simplicity is exactly why they cause so many production incidents. A check that is too shallow lets zombie processes receive traffic. A check that is too deep turns a single slow dependency into a synchronized, fleet-wide rejection of all traffic. A restart policy without jitter turns one bad deploy into a simultaneous cold start of hundreds of instances. This lesson builds the mental model that keeps all three failure modes away.
+
+This lesson is the reliability foundation for the observability lessons that follow in this module—structured logging, metrics, and monitoring all assume you have services that report their health honestly and platforms that react proportionately.
+
+## The Problem Before the Solution
+
+Imagine a checkout platform with 120 API pods behind a load balancer, each depending on one shared PostgreSQL primary. A well-meaning engineer adds a deep readiness check: `/ready` runs a real `SELECT 1` against the database, so "ready means truly able to serve." The kubelet probes every 10 seconds with a 1-second timeout.
+
+At 03:12, a long-running vacuum pushes database query latency from 20 ms to 2.5 seconds:
+
+1. **Probe failures synchronize.** Every pod's `/ready` call now exceeds the 1-second timeout. Within one probe interval, all 120 pods report *not ready*.
+2. **The load balancer drains everything.** With zero ready endpoints, incoming requests fail at the router. The database was degraded for 5% of requests; the health-check design converted that into 100% failure.
+3. **The liveness probe makes it worse.** Suppose `/live` also calls the database. After three consecutive failures, the orchestrator restarts all 120 pods. Every pod cold-starts simultaneously—cold caches, connection-pool storms of 120 × 20 new connections hammering the already-struggling database—turning a maintenance blip into a 20-minute outage.
+
+Nothing here failed "hard." The database was slow, not down. The damage came from the health-check topology: a fleet of identical instances making identical deep checks against a shared dependency at identical times, and an orchestrator reacting to correlated failures with correlated restarts.
+
+## First-Principles Explanation
+
+### The Three Probe Questions
+
+Platforms ask three different questions, and conflating them is the root of most health-check incidents:
+
+- **Liveness — "Should this process be restarted?"** A liveness failure means the process itself is broken: deadlocked, wedged, or leaking to the point of dysfunction. Restarting is the cure. Liveness must be *shallow*: if the event loop can answer the probe, the process is alive. Liveness must **never** check dependencies—a database outage is not cured by restarting your API pods.
+- **Readiness — "Should this instance receive traffic right now?"** Readiness is a routing signal, not a verdict on the process. An instance can be alive but not ready (still warming caches, draining before shutdown, waiting on an optional dependency). Readiness may include *local, instance-scoped* facts, and at most a fast, cached view of critical dependency state.
+- **Startup — "Has the process finished booting?"** Slow-booting applications (JVM apps, ML model loaders, legacy daemons) need a grace window where liveness probing is suspended until initialization completes. Without a startup probe, the orchestrator kills healthy-but-slow boots mid-initialization, creating a crash loop.
+
+### Shallow vs. Deep Checks
+
+- A **shallow check** verifies the process can do work: the HTTP server accepts a connection and returns a status. It costs microseconds and depends on nothing external.
+- A **deep check** verifies the request path end-to-end: database round-trip, cache ping, downstream service call. Deep checks answer a more useful question, but each one multiplies load on dependencies by `instances × probes-per-minute`, and every dependency hiccup synchronizes the entire fleet's readiness.
+
+The design rule: **the depth of a check should match the autonomy of the action taken on failure.** If failure causes a restart (a drastic, instance-scoped action), the check must be shallow and local. If failure merely removes an instance from rotation (a reversible, traffic-scoped action), a moderately deep check is defensible—*provided* the check does not hammer a shared dependency.
+
+### Health Checks as Load Balancer Signals
+
+Layer-4 and layer-7 load balancers run their own independent health checks (AWS ALB default: every 30 seconds, marking an instance unhealthy after a configurable number of consecutive failures). These signals serve a different master than Kubernetes probes: the balancer's job is to stop sending traffic to unreachable or erroring instances. Two consequences follow:
+
+1. **Check endpoints must be unauthenticated and cheap.** The balancer cannot sign requests; a probe that requires a token always fails, and every probe consumes real capacity.
+2. **Thresholds matter more than frequency.** Requiring two or three consecutive failures before removing an instance filters transient blips, at the cost of routing briefly to a sick instance. Requiring eight consecutive successes before *restoring* an instance prevents flapping.
+
+This is the load-balancer-level cousin of the circuit-breaker ideas from `/courses/system-design/05-distributed-systems/circuit-breakers`: both use consecutive-failure counters and recovery confirmation to avoid oscillation.
+
+### The Cascading Failure Loop of Shared-Dependency Deep Checks
+
+Deep readiness checks create a feedback loop:
+
+slow dependency → probes time out → all instances go not-ready → load balancer concentrates traffic on the few remaining ready instances → those instances degrade → more probes fail.
+
+There are only two stable ways to break the loop: make readiness **not** depend directly on a live call to the shared dependency (use a cached health verdict refreshed in the background, as described in the walkthrough below), or make the failure **asymmetric** (remove only a fraction of instances at a time). Both rely on the same insight: correlated failures deserve *coordinated, gradual* responses, not independent, simultaneous ones.
+
+### Thundering-Herd Restarts
+
+When a liveness probe fails identically across a fleet, the orchestrator's restart policy executes in parallel. A simultaneous restart means: cold CPU spikes (JIT warmup), cold caches stampeding the database (the cache-stampede problem from `/courses/system-design/04-caching/cache-stampedes`), and a window where capacity is 0% while every instance reboots. Mitigations:
+
+- **Failure thresholds before restart:** require several consecutive failures (Kubernetes: `failureThreshold`, default 3).
+- **Jitter and staggering:** randomize probe timing per instance so failures do not synchronize; orchestrate restarts with a pod-disruption budget that limits concurrent restarts.
+- **Exponential backoff on crash loops:** the platform's `crashLoopBackOff` grows the delay between restarts, giving dependencies time to recover.
+
+## Practical Worked Examples
+
+<Calculation title="Deep Check Load on a Shared Database" summary="120 pods probing every 10s adds 12 QPS of pure probe traffic to the database cluster">
+Fleet: 120 API pods, kubelet readiness period = 10 s, each deep check runs 1 SQL round-trip.
+
+Probe request rate = instances ÷ period = 120 ÷ 10 s = 12 queries/sec
+Probe queries per day = 12/sec x 86,400 sec/day = 1,036,800 queries/day
+
+If the DB cluster comfortably serves 600 QPS, probes consume 2% of capacity:
+  12 ÷ 600 = 2.0%  -> acceptable while healthy.
+
+But probes are free only when the answer is fast. At 20 ms per probe query:
+  DB time spent on probes = 12/sec x 0.020 s = 0.24 concurrent connections-equivalent — negligible.
+
+During the vacuum (2.5 s latency), each probe occupies a connection for 2.5 s:
+  Concurrent probe connections = 12/sec x 2.5 s = 30 connections doing zero user work —
+  30 connections out of a typical 100-200 max_connections budget are now burned on health checks!
+</Calculation>
+
+That is the hidden mechanism: deep checks do not just *report* dependency trouble, they *amplify* it by holding scarce resources during exactly the moments the dependency is least able to serve.
+
+Now quantify the synchronized restart:
+
+<Calculation title="Thundering-Herd Restart Cost" summary="Simultaneous restart of 120 pods creates a 45 s total-capacity gap and a 2,400-connection storm">
+Restart policy: on liveness failure, restart pod immediately; boot time = 45 s (JVM warmup + cache refill).
+
+Timeline with a synchronized failure at t = 0:
+  t = 0 s:      all 120 pods fail /live (DB deep check)
+  t = 3 s:      orchestrator confirms 3 consecutive failures, restarts all 120 pods
+  t = 3-48 s:   capacity = 0% — every incoming request fails at the router
+  t = 48 s:     all 120 pods re-open connection pools: 120 pods x 20 pool connections
+                = 2,400 new DB connections arriving within seconds, on top of the
+                still-recovering database
+
+Staggered alternative (max 10 concurrent restarts, 12 waves):
+  First wave ready at t = 48 s -> 10% capacity restored
+  Each subsequent wave adds 10% capacity every 45 s
+  Full capacity restored at roughly t = 543 s, but capacity crossed 50% by t ~ 270 s
+  The fleet never drops below 83% capacity (110 pods still serving).
+</Calculation>
+
+The staggered policy takes longer to return to 100%, but it never approaches zero. For user-facing services, never hitting 0% is almost always the better trade.
+
+## Step-by-Step Walkthrough
+
+Design honest, non-catastrophic health checks in five steps:
+
+1. **Define three endpoints with three different depths.** `/live` answers "is the event loop turning?"—no I/O beyond the HTTP response itself. `/ready` answers "am I willing to serve traffic?"—based on local state plus a *cached* dependency verdict. `/startup` (or a long `initialDelaySeconds`) covers boot time.
+2. **Make dependency checks asynchronous and cached.** A background task pings each critical dependency every few seconds and stores a timestamped verdict in memory. `/ready` reads the cache—a microsecond operation. The probe never blocks on the dependency, and the dependency sees one background ping per instance instead of one per probe.
+3. **Degrade, do not vacate.** When the cached verdict says "database degraded," flip only a *fraction* of instances to not-ready (for example, instances where `instance_id % 4 == 0`), reducing load on the sick dependency by 25% while keeping 75% of capacity serving. This converts the health system from an amplifier into a load-shedding tool.
+4. **Tune platform thresholds deliberately.** Liveness: period 10 s, timeout 1 s, `failureThreshold` 3, and never restart more than a disruption budget allows at once. Load balancer: 2 consecutive failures to deregister, 3 consecutive successes to re-register (hysteresis, the same concept used for alert flapping in `/courses/system-design/07-security-reliability/monitoring`).
+5. **Alert on probe state transitions.** Repeated readiness flapping is a leading indicator of dependency saturation; export probe outcomes as metrics (per `/courses/system-design/07-security-reliability/metrics`) and page on *rates of transition*, not single failures.
+
+## Architecture Diagram
+
+<ArchitectureDiagram
+  title="Probe Architecture: Cached Dependency Verdicts Feeding Readiness"
+  caption="Probes never call the database directly; a background health sampler refreshes a cached verdict that the readiness endpoint reads, while the load balancer and orchestrator consume shallow signals with hysteresis thresholds."
+>
+```mermaid
+flowchart LR
+  Kubelet["Kubelet / Orchestrator"] -->|"GET /live every 10s"| Pod1["API Pod 1 (shallow liveness: event loop only)"]
+  Kubelet -->|"GET /ready every 10s"| Pod1
+  LB["Load Balancer (2 fails out, 3 wins back in)"] -->|"GET /health every 30s"| Pod2["API Pod 2"]
+  Pod1 -->|"reads verdict (microseconds)"| Cache["In-Memory Health Verdict Cache"]
+  Sampler["Background Health Sampler (every 5s)"] -->|"ping with timeout"| DB["PostgreSQL Primary"]
+  Sampler -->|"writes verdict + timestamp"| Cache
+  Pod1 -.->|"same pattern"| Pod2
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Liveness endpoint:** pure process-internals answer; failure means restart *this one instance*. It must not attempt database, cache, or downstream calls.
+- **Readiness endpoint:** reads cached verdicts; failure means *remove this instance from rotation*—a reversible action the balancer can undo within one probe interval of recovery.
+- **Background sampler:** the only component that touches dependencies; it owns timeouts, budgets pings, and can dampen (sample less often when a dependency is known-degraded).
+- **Load balancer:** consumes health with hysteresis—consecutive-failure counters for removal, consecutive-success counters for restoration—so a single lost packet never deregisters an instance.
+
+### Failure Behavior
+
+- **Sampler blocked or dead:** the verdict cache grows stale; readiness fails safe by reporting not-ready once the verdict exceeds a freshness threshold (say, 30 s), rather than serving an outdated "healthy."
+- **Verdict flapping:** per-instance jitter in sampler timing plus fractional draining keeps the fleet from synchronized verdict flips.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Health-Check Design Trade-Offs"
+  caption="Check depth and failure response determine whether the health system protects users or amplifies outages."
+>
+
+| Dimension | Shallow-Check Design | Deep-Check Design | Balanced Design |
+| :--- | :--- | :--- | :--- |
+| **What it detects** | Dead or wedged processes only | Full dependency path, including soft degradation | Process death plus cached dependency verdicts |
+| **Cost when healthy** | Near zero (microseconds) | `instances × probe-rate` real dependency load (12 QPS in our example) | One background ping per instance per few seconds |
+| **Behavior when dependency degrades** | Keeps serving; users see errors directly | Entire fleet drops out; 0% capacity | Fractional draining; 60-90% capacity retained |
+| **Restart blast radius** | Only genuinely dead instances | Correlated fleet-wide restarts (herd) | Restart one instance at a time, capped by disruption budget |
+| **Best for** | Liveness, high-QPS leaf services | Small fleets, per-tenant isolated dependencies | Readiness for any service with shared dependencies |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified — Kubernetes probe model:** Kubernetes defines liveness, readiness, and startup probes with `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, and `failureThreshold` exactly as described, and its documentation explicitly warns that liveness probes must not depend on external services because the remedy (restart) does not fix an external dependency.
+- **Verified — AWS Elastic Load Balancing:** ALB health checks are unauthenticated HTTP or TCP checks with configurable intervals, healthy and unhealthy threshold counts, and automatic deregistration of failed targets—hysteresis in production.
+- **Teaching simplification:** our fractional-draining readiness scheme is deliberately simple. Real service meshes (Envoy, Istio) implement richer versions: outlier ejection with success-rate policies and panic-mode thresholds that keep serving from a degraded subset rather than rejecting 100% of traffic when too few endpoints remain.
+
+## Code / Pseudocode Example
+
+```ts
+type Verdict = { healthy: boolean; checkedAt: number; latencyMs: number };
+
+class HealthHub {
+  private verdicts = new Map<string, Verdict>();
+
+  constructor(
+    private readonly ping: (dep: string) => Promise<void>,
+    private readonly deps: string[],
+    private readonly timeoutMs = 800,
+    private readonly staleAfterMs = 30_000,
+  ) {}
+
+  async sample(): Promise<void> {
+    // Jittered, parallel pings with hard timeouts; verdicts are cached, so
+    // probes never touch dependencies directly.
+    await Promise.allSettled(
+      this.deps.map(async (dep) => {
+        const started = Date.now();
+        try {
+          await this.withTimeout(this.ping(dep));
+          this.verdicts.set(dep, {
+            healthy: true,
+            checkedAt: started,
+            latencyMs: Date.now() - started,
+          });
+        } catch {
+          this.verdicts.set(dep, {
+            healthy: false,
+            checkedAt: started,
+            latencyMs: Date.now() - started,
+          });
+        }
+      }),
+    );
+  }
+
+  private withTimeout(op: Promise<void>): Promise<void> {
+    return Promise.race([
+      op,
+      new Promise<void>((_, reject) =>
+        setTimeout(() => reject(new Error("probe timeout")), this.timeoutMs),
+      ),
+    ]);
+  }
+
+  readiness(instanceId: number, instancesPerDrainGroup: number): boolean {
+    const now = Date.now();
+    for (const dep of this.deps) {
+      const v = this.verdicts.get(dep);
+      if (!v || now - v.checkedAt > this.staleAfterMs) return false; // stale = not ready
+      if (!v.healthy) {
+        // Fractional draining: only 1-in-N instances vacate on a shared
+        // dependency failure, avoiding the synchronized fleet-wide outage.
+        if (instanceId % instancesPerDrainGroup === 0) return false;
+      }
+    }
+    return true;
+  }
+
+  liveness(): boolean {
+    // Liveness is process-scoped by construction: answering this request
+    // already proves the event loop is turning. No dependency I/O here.
+    return true;
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `sample()` pings each dependency with a hard timeout and caches a timestamped verdict; `readiness()` reads only the cache, returning `false` for stale verdicts and applying fractional draining (`instanceId % 4 === 0`) when a dependency is down; `liveness()` trivially returns `true` because answering the probe proves the process is alive.
+- **Design rationale:** separating *sampling* (background, budgeted) from *signaling* (instant, cached) is the single most important structural decision—it breaks the direct coupling between probe traffic and dependency load.
+- **Limitations:** real orchestrators add consecutive-failure counters and disruption budgets on top; fractional draining by `instanceId` requires stable instance identity and a shared policy constant across the fleet. The `setTimeout` race leaves the losing timer uncancelled in this simplified version.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Liveness probes that check the database restart the wrong thing">
+A liveness failure triggers a restart of *your* process. If the failure was caused by a slow shared database, restarting your pods does not heal the database—it discards warm caches and connection pools and *adds* cold-start load to the struggling dependency. Liveness must reflect the process, not the world around it.
+</Warning>
+
+- **Returning 200 for a check that tested nothing:** a `/health` endpoint that always returns `200 OK` verifies only that the HTTP server is up. That is a liveness check wearing a readiness costume—routers will happily send traffic to an instance whose database credentials expired.
+- **Forgetting the balancer checks are unauthenticated:** routing a health endpoint through the auth middleware means every probe returns `401`, so the balancer deregisters the entire fleet within seconds of a deploy.
+- **Zero tolerance for single failures:** deregistering on one failed check makes a single dropped packet or GC pause remove an instance. Always require consecutive failures (hysteresis) for removal and consecutive successes for restoration.
+
+## Failure Scenarios
+
+1. **Synchronized deep-check outage:** a shared cache cluster slows to 1.5 s p99; every instance's readiness check times out in the same 10-second window; the balancer sees zero healthy targets and fails all traffic. **Mitigation:** cached verdicts plus fractional draining, as designed above—capacity never drops below the drain fraction's complement.
+2. **Crash loop from slow startup:** a JVM service boots in 90 s; the default liveness probe (period 10 s, threshold 3) kills it at t = 30 s, forever. **Mitigation:** a startup probe with `failureThreshold` sized to boot time (for example, period 10 s × threshold 30 = 300 s allowance), and only then hand over to liveness.
+3. **Flapping registration:** an instance hovering at exactly the health threshold bounces between registered and deregistered every 30 s, shedding a fraction of requests each cycle. **Mitigation:** asymmetric thresholds—2 consecutive failures to remove, 3 consecutive successes to restore—plus alerting on flap transitions, which is the same anti-flapping hysteresis philosophy used for alert rules in the monitoring lesson.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="A stateless API pod depends on PostgreSQL. Its liveness probe runs a SELECT 1 against the database every 10 seconds. During a five-minute database slowdown (not an outage), what is the most likely outcome?"
+  options={[
+    "Nothing: the pods keep serving because the database still answers, just slowly",
+    "The orchestrator restarts the API pods repeatedly, discarding warm connection pools and adding cold-start load to the already-slow database",
+    "The load balancer deregisters the pods and re-registers them only after the database is fixed",
+    "The database promotes a read replica automatically because the probes keep failing",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>A liveness probe's failure response is a restart of the probed process. When the probe depends on the database, a slowdown (not a crash) is misread as "process is dead," so the orchestrator restarts healthy pods. Restarts drop warm pools and caches and force simultaneous reconnections—<strong>hurting</strong> the struggling dependency rather than helping it. Slow dependencies should degrade readiness (a routing decision), never trip liveness (a restart decision).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain the difference between a shallow and a deep health check, and state the design rule that connects check depth to the action taken when the check fails."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A <strong>shallow check</strong> verifies the process itself can do work (the HTTP server responds), costs microseconds, and has no external dependencies. A <strong>deep check</strong> exercises part of the real request path—a database round-trip, a cache ping—answering a more useful question but consuming shared-dependency capacity and correlating every instance's verdict.</p>
+    <p>The design rule: <strong>check depth must match the autonomy of the failure action</strong>. If failure triggers a drastic instance-scoped action (restart), the check must be shallow and local, because restarting cannot fix external dependencies. If failure triggers a reversible traffic-scoped action (remove from rotation), a moderately deep or cached verdict is acceptable—provided the check does not synchronously hammer the shared dependency.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You operate 200 pods behind a global load balancer. Each pod's readiness probe queries the database directly every 15 seconds. Sketch two concrete changes that remove the risk of a synchronized fleet-wide dropout when the database slows, and explain why each works."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Change 1 — cached verdicts:</strong> move database pings into a background sampler per pod (or a small health-check service) that refreshes an in-memory verdict every few seconds. The readiness endpoint reads the cache in microseconds, so probes never block on the sick dependency and never burn database connections during its worst moments.</p>
+    <p><strong>Change 2 — fractional draining with jitter:</strong> when the cached verdict turns unhealthy, only a deterministic subset (for example, one in four instances, jittered in time) reports not-ready. The fleet sheds 25% of its database load—a helpful response to saturation—while retaining 75% capacity, breaking the feedback loop where total traffic failure makes everything worse.</p>
+    <p>Both changes share one principle: correlated failures deserve gradual, coordinated responses, not independent simultaneous ones.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A fleet of 60 pods is probed every 10 seconds with a deep check that executes one 25 ms database query. Compute the steady probe QPS seen by the database, the queries per day, and the number of concurrent database connections consumed by probes when query latency degrades to 2 seconds."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Probe QPS: <code>60 pods ÷ 10 s = 6 queries/sec</code>.</p>
+    <p>Queries per day: <code>6/sec × 86,400 sec/day = 518,400 queries/day</code> of pure health-check traffic.</p>
+    <p>When latency rises to 2 s, each probe occupies a connection for 2 s. By Little's law, concurrent connections = arrival rate × duration = <code>6/sec × 2 s = 12 connections</code> doing zero user work. On a database with a 100-connection budget, 12% of capacity is burned by health checks precisely when the database is least able to afford it—this is the quantitative case for cached, background-sampled verdicts.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Liveness, readiness, and startup answer three different questions: restart the process, route traffic to it, and has it finished booting. Never mix them.",
+    "Match check depth to failure action: liveness must be shallow and process-local; readiness may consult cached dependency verdicts because deregistration is reversible.",
+    "Deep checks against shared dependencies synchronize fleet-wide dropouts and burn scarce connections during a dependency's worst moments. Sample in the background, cache the verdict, and read the cache in the probe.",
+    "Use hysteresis everywhere: consecutive failures to remove, consecutive successes to restore, and staggered restarts capped by disruption budgets to prevent thundering-herd cold starts.",
+    "Fractional draining turns the health system from an outage amplifier into a load-shedding tool during dependency degradation."
+  ]}
+/>

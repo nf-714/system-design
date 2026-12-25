@@ -1,0 +1,318 @@
+---
+title: "Batch Processing Foundations: Unix Tools, MapReduce, and Distributed Filesystems"
+description: "Learn how Unix pipes established the composability principles behind batch processing, how a MapReduce job is built from a mapper, a shuffle, and a reducer, how HDFS provides shared-nothing cluster storage, and how jobs chain into workflows with sort-merge joins."
+module: "10-batch-processing"
+order: 1
+difficulty: "beginner"
+readingTime: 17
+prerequisites: ["operational-vs-analytical-systems", "log-structured-storage-engines", "data-encoding-formats"]
+tags: ["batch-processing", "unix-philosophy", "mapreduce", "hdfs", "shuffle", "sort-merge-join", "map-side-join"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain what makes a data processing job a *batch* job — bounded, immutable input; derived, regenerated output; throughput as the primary metric — and contrast it with the online request/response systems we have studied so far.
+- Show how the Unix philosophy (one tool, one job; uniform interfaces; separated logic and wiring) established the design principles that distributed batch frameworks inherited.
+- Walk through the anatomy of a MapReduce job — mapper, shuffle, reducer — and trace a word count from input records to output counts.
+- Describe HDFS as a shared-nothing cluster filesystem: large blocks, a NameNode, replicated blocks, and moving computation to the data.
+- Chain MapReduce jobs into workflows and explain how a sort-merge join brings related records together in one reducer.
+
+## Introduction
+
+Everything we have built in this course so far — storage engines, [replication](/courses/data-intensive-applications/05-replication/single-leader-replication), [sharding](/courses/data-intensive-applications/06-sharding/sharding-techniques), transactions — serves *online* systems: a request arrives, and the system answers as fast as it can. Response time is the metric, and users are waiting on the other end.
+
+A great deal of valuable data work has the opposite shape. Nobody is waiting. A job starts, reads an entire bounded dataset, processes every record in parallel across a cluster, and writes a complete new output dataset. If the output is wrong, you fix the code and run the job again. These are **batch processing jobs**, and the systems that run them are sometimes called *offline* systems. Their primary performance measure is **throughput** — records or bytes processed per unit time — not the latency of individual operations. This is the same latency-versus-throughput distinction the system design course draws in its [latency vs throughput lesson](/courses/system-design/01-fundamentals/latency-vs-throughput), and it is why batch systems happily trade milliseconds of response time for orders of magnitude more data processed per dollar.
+
+Batch processing is also the workhorse of data integration — moving data between systems, cleaning it, joining it, deriving indexes, features, and reports from it. The [operational vs analytical distinction](/courses/data-intensive-applications/01-foundations-of-data-systems/operational-vs-analytical-systems) from Module 1 foreshadowed this: analytic workloads scan and aggregate large volumes, which is exactly what batch engines are built for.
+
+This lesson starts, deliberately, forty years before Hadoop: with the Unix shell. The tools there — pipes, `sort`, `awk` — taught the industry how composable data processing works, and every distributed batch framework is best understood as Unix's design principles stretched across a cluster.
+
+## The Problem Before the Solution
+
+Imagine you operate a website with a dozen web servers. Each server appends one line to a local access log for every request it serves — terabytes per month in total. The product team asks a simple question: *which five pages got the most views this week, and which client IPs hit us the most?*
+
+You could ship the logs to an analytics service, but suppose you want to compute the answer yourself, cheaply, and you expect the questions to change weekly. Writing a custom program for each question is tedious; querying a database would require loading all the raw lines into one first — and the data is far larger than any single machine can store or sort. What you need is a *repeatable* way to express "turn this huge pile of raw files into an answer," run it on whatever hardware you have, and re-run it with different parameters tomorrow.
+
+Notice the properties this problem demands: the input logs are immutable (nothing about the analysis modifies them); the same input can feed many different analyses; the output is fully derived from the input, so re-running with fixed code always gives the same answer; and the work is "embarrassingly parallel" — counting views of one URL never interferes with counting views of another. Those properties are the foundation everything else in this module builds on.
+
+## First-Principles Explanation
+
+### The Original Composability Lesson: Unix Tools
+
+One of the most famous pipelines in data processing answers exactly the product team's question. Given NGINX-style access logs, the five most popular pages:
+
+```bash
+cat /var/log/nginx/access.log |
+  awk '{print $7}' |
+  sort             |
+  uniq -c          |
+  sort -r -n       |
+  head -n 5
+```
+
+Each stage does one small thing. `awk` extracts the seventh whitespace-separated field of each line — the requested URL. The first `sort` orders the URLs alphabetically, which clusters duplicates together. `uniq -c` collapses each run of identical adjacent lines into one line prefixed with a count. The second `sort` orders by that count, numerically and in reverse, and `head -n 5` keeps the top five. The output looks like:
+
+```text
+4189 /favicon.ico
+3631 /2016/02/08/how-to-do-distributed-locking.html
+2124 /2020/11/18/distributed-systems-and-elliptic-curves.html
+1369 /
+ 915 /css/typography.css
+```
+
+Change one `awk` argument and you get top client IPs instead of top pages; add a filter and CSS files drop out of the report. On a laptop this chews through gigabytes in seconds. Three design choices make that possible:
+
+- **A uniform interface.** Every program reads a file (or stdin) and writes a file (or stdout) — an ordered sequence of bytes, with newline as a common record separator. Because the interface is so minimal, the same programs work on real files, pipes, sockets, and device drivers. This uniformity is what lets programs written by different people, in different decades, snap together.
+- **Separation of logic and wiring.** A tool does not care where its input comes from or where its output goes. The *user* wires inputs and outputs with the shell; the *program* just reads stdin and writes stdout. This is loose coupling — the same idea, decades later, that lets one team maintain a batch job while other teams decide when and where to run it.
+- **Transparency and safe experimentation.** Inputs are immutable and outputs are whole-file replacements, so you can re-run a pipeline with impunity, stop it midway and pipe into a pager to inspect the intermediate stage, or write one stage's output to a file and resume from there. Bugs are cheap: roll back the code and re-run, and the output is fixed. Recovering from buggy code by re-running has been called *human fault tolerance* — a property read/write databases generally do not have, because rolling back the code does not un-write the bad rows.
+
+One more contrast matters for everything that follows. The natural way to count URLs in a language like Python is an in-memory hash table of URL to counter. The Unix pipeline instead *sorts* and counts adjacent duplicates. Which is better depends on the working set: if the distinct URLs fit comfortably in memory, the hash table is simpler and fast. If they do not, sorting wins — sorted runs are produced in memory, spilled to disk as segment files, and merged mergesort-style, with the sequential access patterns that disks love. This is precisely the sorted-string-table technique from the [log-structured storage lesson](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines), and GNU `sort` uses it to sort datasets larger than RAM across multiple cores. Distributed batch processing is built on this same sort-spill-merge idea, scaled out.
+
+The limitation of Unix tools is equally important: they run on one machine. When the logs outgrow one disk, we need the same design principles on a cluster.
+
+### Batch Processing Meets Distributed Systems
+
+A distributed batch framework looks like an operating system stretched across machines. Where an OS gives you a filesystem, a process scheduler, and programs connected by pipes, a cluster gives you a **distributed filesystem** (storage), a **job orchestrator** (scheduling), and processing frameworks (the programs) that exchange data through the filesystem or over the network.
+
+The batch job itself keeps the Unix contract: input data is read-only, the output is regenerated from scratch on every run, and the job avoids side effects like writing to external databases. That contract is what makes re-running safe, enables teams to share one team's output as another team's input, and lets monitoring jobs compare this run's output with the last run's to catch data bugs.
+
+### MapReduce: Job Anatomy
+
+MapReduce, published by Google in 2004 and popularized in open source by Hadoop, is the canonical distributed batch programming model. A single MapReduce job is the moral equivalent of one Unix pipeline, distributed across thousands of machines. It has exactly two callbacks you write:
+
+1. **Mapper** — called once per input record. It extracts a key and a value from the record and emits any number of key-value pairs (including none). It keeps no state between records, which is precisely what makes it safe to parallelize and safe to retry.
+2. **Reducer** — the framework collects all emitted pairs that share the same key — no matter which mapper produced them — sorts them by key, and calls the reducer once per key with an iterator over that key's values. The reducer emits output records.
+
+Between the two sits the **shuffle**: the framework machinery that partitions mapper output by a hash of the key, sorts it, copies the right partition to each reducer, and merges the sorted runs. You do not write the shuffle; it is implicit, in the same way the `sort` in the Unix pipeline is a stage you compose rather than code you write. In fact the whole job mirrors the Unix pipeline exactly:
+
+| Unix pipeline stage | MapReduce equivalent |
+| :--- | :--- |
+| read lines from the log | input format parser breaks files into records |
+| `awk '{print $7}'` | mapper: extract key and value |
+| `sort` | the framework's sort (implicit, inside the shuffle) |
+| `uniq -c` | reducer: iterate over one key's values |
+| `sort -r -n` then `head` | a second MapReduce job chained after the first |
+
+A word count makes the anatomy concrete. Given input records that are lines of text:
+
+```python
+def map(record):
+    for word in record.text.split():
+        emit(key=word, value=1)
+
+def reduce(word, values):
+    emit(key=word, value=sum(values))
+```
+
+Every mapper processes its shard of the input and emits one `(word, 1)` pair per word occurrence. The shuffle guarantees that all pairs with the same word land at the same reducer, adjacent in sorted order. Each reducer then just sums the ones for its words and writes the counts out. Mappers for different shards run in parallel; reducers for different keys run in parallel; the same two functions scale from one machine to ten thousand without modification, because the callbacks never know where their input came from.
+
+### HDFS and Shared-Nothing Cluster Storage
+
+Unix tools read files from a local filesystem; MapReduce jobs read files from a **distributed filesystem**. In Hadoop that is HDFS, an open-source reimplementation of the Google File System. The architecture follows the [shared-nothing principle](/courses/system-design/03-databases/distributed-file-systems): no specialized storage appliance or Fibre Channel network — just ordinary machines, each with its own disks, connected by a regular datacenter network.
+
+HDFS has three moving parts:
+
+- **DataNodes.** A daemon on every machine serves the file blocks stored on that machine's local disks over the network.
+- **Large blocks.** Files are split into blocks — 128 MB by default in HDFS, versus 4 KB for a local filesystem like ext4. Big blocks mean far less metadata to track on petabyte datasets and make seeking negligible relative to reading. A 900 MB file with 128 MB blocks occupies seven full blocks and one partial 4 MB block.
+- **The NameNode.** A central server tracks which blocks make up which files and which machines hold replicas of each block. Losing a DataNode loses nothing, because every block is replicated (typically three copies) or erasure-coded across machines; losing the NameNode is the serious failure, which is why it is aggressively checkpointed.
+
+Replication has a second benefit beyond durability: because multiple machines hold each block, the scheduler can run a task on *any* of them. Hadoop's scheduler tries to place each map task on a machine that already stores a replica of its input — **moving the computation to the data** rather than copying terabytes over the network. Storage formats matter here too: Hadoop jobs typically read structured formats such as Avro and Parquet — choices explained in the [data encoding lesson](/courses/data-intensive-applications/04-encoding-and-evolution/data-encoding-formats) and the [column-oriented storage lesson](/courses/data-intensive-applications/03-storage-and-retrieval/column-oriented-storage) — rather than untyped text.
+
+Modern practice increasingly replaces HDFS with object stores such as Amazon S3, which keep storage and compute in separately scalable pools; the trade-offs are covered in the next lesson's real-world section.
+
+### Workflows and Sort-Merge Joins
+
+One MapReduce job can only do one map-shuffle-reduce. Real analyses chain jobs: job two reads the directory job one wrote, job three reads job two's output, and so on. Hadoop itself has no workflow concept — the chaining is done implicitly by pointing jobs at shared HDFS directories — so tools like Airflow, Dagster, and Prefect (successors of Oozie and Azkaban) schedule the directed acyclic graph of jobs, starting each one only after all jobs that produce its inputs have completed. Workflows of 50 to 100 jobs are routine in, for example, recommendation system builds.
+
+The most important operation spanning jobs is the **join**. Consider the classic case: a huge log of user activity events (each containing only a user ID) and a database of user profiles (with, say, date of birth). You want to know which ages visit which pages. The naive approach — look up the profile database over the network once per event — is hopeless in a batch context: throughput collapses to round-trip latency, and parallel tasks can overwhelm the source database. The batch approach is to copy *both* datasets into the distributed filesystem, then use the shuffle itself to do the join:
+
+- One set of mappers reads the activity events and emits `(user_id → event)`.
+- Another set of mappers reads the profile table and emits `(user_id → date_of_birth)`.
+- The shuffle partitions and sorts by `user_id`, so a reducer receives, for one user, that user's profile record and all their events, adjacent and sorted (a technique called *secondary sort*, which can force the profile record to arrive first).
+- The reducer holds the one profile record in a local variable, iterates over the events, and emits `(url, viewer_age)` pairs. A second job can then group by URL and tally the age distribution.
+
+This is a **sort-merge join**: sorting brings all related records to one place, so the join logic itself is a simple, single-threaded, high-throughput loop with one profile in memory at a time and zero network calls. Note the deep idea: the mappers "address" their output by key, and the framework plays postal service. The same mechanism implements `GROUP BY` aggregation — grouping is just a join of records with themselves by key.
+
+When one input is small enough to fit in memory, an even cheaper option exists: the **broadcast hash join**, a map-side job with no reducers at all. Each mapper loads the entire small table into an in-memory hash table, then scans its shard of the large table and looks up matches directly — no shuffle, no sort. (Partitioned and merge-based map-side variants exist for other size and pre-sorting situations; we compare them in the next lesson.)
+
+## Practical Worked Examples
+
+<Calculation title="From Input Bytes to Map Tasks" summary="Block size, not record count, decides the parallelism of the map phase">
+A nightly job processes a 1 TB activity log stored on HDFS with the default 128 MB blocks.
+
+1) Input size in blocks:
+   1 TB = 1,024 GB = 1,048,576 MB
+   1,048,576 MB / 128 MB per block = 8,192 blocks
+
+2) Map task count:
+   One map task per input block (approximately),
+   so the scheduler starts about 8,192 map tasks.
+
+3) If a task processes 100 MB/s of local disk read, each task runs for roughly 1.28 s
+   of pure reading. On a cluster with 200 free task slots:
+   8,192 tasks / 200 slots = about 41 waves of mappers,
+   i.e. on the order of a couple of minutes for the map phase, dominated by
+   reading, not by the per-record work.
+
+Key insight: block size *is* the unit of parallelism, which is why HDFS uses
+128 MB blocks instead of 4 KB.
+</Calculation>
+
+<WorkedExample title="Word Count on a Two-Shard Input">
+Suppose the input is two files: file A contains "the quick brown fox" and file B contains "the lazy dog". Two map tasks run in parallel.
+
+- Mapper 1 (file A) emits: the,1; quick,1; brown,1; fox,1
+- Mapper 2 (file B) emits: the,1; lazy,1; dog,1
+
+Assume 2 reduce tasks and a toy hash function that sends the and fox to reducer 1, and quick, brown, lazy, dog to reducer 2. After the shuffle merges the sorted runs, reducer 1 sees the,1 the,1 fox,1 — the duplicate keys are adjacent even though they came from different mappers — and emits the,2 and fox,1. Reducer 2 emits quick,1; brown,1; lazy,1; dog,1. No mapper knew the other existed, and neither knew how many reducers there would be; the framework wired it all.
+
+Two properties worth noticing: the reducer for "the" saw values from *both* mappers (the shuffle is what crosses machine boundaries), and the whole computation is deterministic — rerun it and you get identical output, which is exactly what makes the fault tolerance machinery of the next lesson safe.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Let us trace one MapReduce job end to end, from files in HDFS to output files back in HDFS.
+
+<ArchitectureDiagram
+  title="Anatomy of a MapReduce Job: Map, Shuffle, Reduce"
+  caption="Mappers run where their input blocks live; the shuffle partitions, sorts, and delivers same-key pairs to one reducer; reducers write the output dataset back to the distributed filesystem."
+>
+```mermaid
+flowchart LR
+  A["HDFS input (128 MB blocks, 3x replicated)"] --> M1["Map task 1 (block on same machine)"]
+  A --> M2["Map task 2"]
+  A --> M3["Map task 3"]
+  M1 --> P["Mapper output partitioned per reducer by hash of key, sorted, spilled to local disk"]
+  M2 --> P
+  M3 --> P
+  P -->|"copy partition files over network"| R1["Reduce task 1: merge sorted runs, one call per key"]
+  P --> R2["Reduce task 2: merge sorted runs, one call per key"]
+  R1 --> O["Output files written to HDFS"]
+  R2 --> O
+```
+</ArchitectureDiagram>
+
+1. **Split input.** The client submits the job; the scheduler sees the input directory has 8,192 blocks and prepares 8,192 map tasks, each preferring a machine that stores a replica of its block.
+2. **Map.** Each map task reads its block record by record and calls the mapper callback, which emits key-value pairs. The framework buffers those pairs in memory, periodically sorting them and spilling them to local disk as sorted segment files — the same sort-spill-merge cycle as an LSM-tree.
+3. **Shuffle.** Each map task's spilled segments are merged into one sorted partition file *per reducer*. When a mapper finishes, reducers are notified and fetch their partitions from every mapper over HTTP.
+4. **Reduce.** Each reduce task merge-sorts the fetched files (preserving key order) and calls the reducer once per key with an iterator over that key's values. Output records are written to the distributed filesystem, one file per reduce task — and those files are the shards of the *next* job's input.
+5. **Complete.** The job is finished only when every task has finished; a downstream job in a workflow starts only after that.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Three ways to run the same log-analysis job, from one machine to a cluster."
+  headers={["Dimension", "Unix tools on one machine", "MapReduce on HDFS", "MPP analytic database"]}
+  rows={[
+    ["Data scale ceiling", "One machine's RAM/disk (sort spills help)", "Thousands of machines, petabytes", "Cluster-scale, but data must be imported first"],
+    ["Programming model", "Compose existing tools in a shell", "Write mapper and reducer callbacks", "Write SQL queries"],
+    ["Data model freedom", "Untyped text lines", "Any file format: Avro, Parquet, text, images", "Vendor's internal storage format"],
+    ["Setup cost", "Zero - already on your laptop", "Cluster and orchestration to operate", "Appliance or warehouse service"],
+    ["Fault tolerance", "Rerun the pipeline", "Task-level retry across commodity machines", "Usually abort and rerun the whole query"],
+    ["Latency of results", "Seconds for gigabytes", "Minutes to hours", "Seconds to minutes for supported queries"]
+  ]}
+/>
+
+The table's last rows preview the deeper trade-offs. MapReduce's freedom to process *any* data in *any* format — the "data lake" idea of dumping raw data first and modeling later — is exactly what rigid warehouse imports resist, and its task-level fault tolerance is what short queries in an MPP database never needed. Conversely, writing joins by hand in raw MapReduce is genuinely laborious — the pain that produced Pig, Hive, and eventually the dataflow engines of [lesson 3](/courses/data-intensive-applications/10-batch-processing/dataflow-engines-and-high-level-apis).
+
+## Real-World Engineering Context
+
+- **Verified — Google's original use case:** MapReduce was invented to build the web search index as a workflow of 5 to 10 jobs over the crawled document corpus; Google has long since moved beyond MapReduce, but Hadoop MapReduce remained a common way to build Lucene/Solr indexes for years afterward.
+- **Verified — Hadoop at scale:** HDFS deployments of tens of thousands of machines with hundreds of petabytes of capacity were reported during Hadoop's heyday, with commodity-hardware economics as the driving reason.
+- **Verified — the ecosystem:** Facebook's Hive translated SQL into MapReduce (later Tez and Spark) workflows; Pig, Cascading, and Crunch layered higher-level operators over the same engine; Voldemort, ElephantDB, and HBase bulk loading consumed batch outputs as ready-to-serve key-value stores. Workflow schedulers like Airflow, Dagster, and Prefect now manage these job graphs across engines.
+- **Verified — the cloud shift:** modern batch storage increasingly lives in object stores such as Amazon S3, Azure Blob Storage, and Google Cloud Storage, which decouple storage from compute; HDFS-style co-location is the main thing that trade gives up. This is the architecture behind the lakehouse pattern discussed in [lesson 3](/courses/data-intensive-applications/10-batch-processing/dataflow-engines-and-high-level-apis).
+- **Hypothetical teaching example:** the product-team log analysis that opened this lesson is invented to make the mechanics concrete; substitute your own organization's nightly reports.
+
+## Code Example
+
+The word count above is the "hello world"; here is a slightly more realistic taste of what application code in a batch job looks like — a reducer performing a sort-merge join of activity events with user profiles, in pseudocode:
+
+```python
+def reduce(user_id, values):
+    # values arrive sorted: profile record first (secondary sort),
+    # then that user's events in timestamp order
+    profile = next(values)          # exactly one profile row per user
+    dob = profile.date_of_birth
+    for event in values:            # stream: never all in memory at once
+        emit(key=event.url, value=age_from(dob, event.timestamp))
+```
+
+Inputs are the shuffled key-value pairs for one user; output is one pair per event. The limitation to keep in mind: the reducer holds only *one* profile in memory at a time, and that holds only because the shuffle already grouped and sorted the data — a user with millions of events still streams through one iterator rather than materializing a list. When even that assumption breaks (one key with a disproportionate share of the data), you need the skew-handling machinery of the [next lesson](/courses/data-intensive-applications/10-batch-processing/mapreduce-internals).
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Treating a batch job like a low-latency service">
+The moment you need an answer within seconds of the underlying data changing, a job that re-reads its entire input is the wrong tool: any change — even a single byte — means reprocessing the whole dataset. Batch is for bounded data where freshness on the order of hours is acceptable. For continuous, low-latency processing of unbounded data, you need stream processing, which we meet in [Module 11](/courses/data-intensive-applications/11-stream-processing/stream-processing-fundamentals).
+</Warning>
+
+<Warning title="Writing to a production database from inside the job">
+The obvious way to "publish" results — opening a database connection in the reducer and inserting rows one at a time — undermines everything the batch model buys you. Per-record network requests are orders of magnitude slower than batch throughput; hundreds of parallel tasks can crush the target database; and side effects destroy the all-or-nothing property of job output (a retried task writes duplicates). Write output files, and bulk-load or stream them into the serving system separately.
+</Warning>
+
+<Warning title="Assuming the sort in MapReduce is free">
+Because the shuffle's sort is implicit, it is easy to forget it is the most expensive stage of many jobs: every mapper output record is buffered, spilled, sorted, copied over the network, and merge-sorted again. Choosing keys wisely, filtering early, and picking map-side joins when inputs permit are how you avoid paying the shuffle tax — a theme the whole of lesson 3 builds on.
+</Warning>
+
+## Failure Scenarios
+
+1. **A mapper's machine dies mid-job.** Detection: the executor stops sending heartbeats. Recovery: the scheduler re-schedules the map task elsewhere, reading the same input block (replicas exist on other machines) — the job does not restart, because inputs are immutable and partial output of the failed task is discarded. This machinery is the subject of [lesson 2](/courses/data-intensive-applications/10-batch-processing/mapreduce-internals).
+2. **The NameNode goes down.** Detection: filesystem operations stall cluster-wide. Recovery: fail over to a checkpointed standby NameNode. This is the classic single point of failure in a shared-nothing HDFS, and the reason NameNode high availability was a late but critical addition to Hadoop.
+3. **A workflow job produces malformed output.** A schema change upstream quietly drops a field the job expects. Detection: jobs run to "success" but with empty output directories — which is why the Unix transparency lesson carries over: monitoring jobs compare this run's output with the previous run's and alert on anomalies. Recovery: rerun from the raw inputs after fixing the code — possible precisely because inputs are immutable and outputs are regenerable.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="In the word count job, what guarantees that all occurrences of the word 'the' — emitted by different mappers on different machines — are counted together correctly?"
+  options={[
+    "Each mapper keeps a global hash table shared with all other mappers",
+    "The shuffle partitions mapper output by a hash of the key and sorts it, so all pairs with the same key arrive at one reducer, adjacent in sorted order",
+    "The reducer queries every mapper over the network for its count of 'the' before emitting",
+    "MapReduce requires the input to be pre-sorted by word before the job starts",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Mappers are stateless and independent — they cannot share a hash table (A) and must never make network calls (C). The framework's shuffle is the only mechanism that moves data between machines: it partitions each mapper's output by a hash of the key, so all pairs for a given key are routed to the same reduce task, and sorts them so that equal keys are adjacent when the reducer iterates. Pre-sorting the input (D) is unnecessary — and would not even help, because records for the same word start out scattered across different input shards.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Your nightly workflow joins a 20 TB activity-event log with a 500 MB user-profile table to produce per-user reports. A colleague suggests copying the profile table into an in-memory hash table inside each mapper and skipping the reduce phase entirely. Under what conditions is that safe, and what does the job gain?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>This is the broadcast hash join, and it is safe when the small input genuinely fits in every mapper's memory (500 MB does) and the join key is unique on the small side (one profile row per user — true here). Because each map task can resolve the join while scanning its own shard of the events, the job needs no shuffle at all: no per-reducer partition files, no network copy, no sort-merge. The gain is the entire shuffle tax on the large table — for a 20 TB fact table, that is the dominant cost of the reduce-side alternative. The costs: replicating the 500 MB table to every map task (cheap here), and losing the reduce side's grouping — if the reports need per-user aggregation rather than per-event enrichment, a shuffle by user ID is still required downstream.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Explain the sense in which a distributed batch framework like Hadoop is 'a Unix stretched across a cluster.' Name the pieces of the analogy and one place where it breaks down."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The analogy maps three layers. The distributed filesystem (HDFS) plays the role of the OS filesystem — the uniform interface that any program can read and write; the DataNodes and NameNode correspond to block devices and inode metadata; the job orchestrator (YARN in Hadoop) plays the kernel's process scheduler, allocating CPU and memory to tasks; and MapReduce jobs are the programs, whose stdin/stdout wiring becomes input and output directories in the distributed filesystem. Both worlds share the same contract: immutable inputs, whole-file outputs, composability of small pieces, and human fault tolerance through re-running.</p>
+    <p>Where it breaks down: Unix pipes pass data between processes through a small in-memory buffer with backpressure, streaming incrementally, whereas chained MapReduce jobs fully materialize every intermediate dataset to the replicated filesystem — a job cannot even start until the entire upstream job finishes. Closing that gap is precisely what the dataflow engines of lesson 3 were invented to do.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "A batch job reads bounded, immutable input and regenerates its output from scratch on every run; throughput — not response time — is the performance metric, and re-runnability is the source of 'human fault tolerance'.",
+    "The Unix philosophy is the original composability lesson: tools that do one thing well, a uniform byte-stream interface, and logic separated from wiring — the design principles every distributed batch framework inherited.",
+    "A MapReduce job is two stateless callbacks around an implicit shuffle: the mapper emits key-value pairs per record, the framework partitions by key hash, sorts, and delivers all pairs with the same key to one reducer call.",
+    "HDFS provides shared-nothing cluster storage: 128 MB blocks replicated across DataNodes, a NameNode tracking metadata, and scheduling that moves computation to the data instead of copying data over the network.",
+    "Jobs chain into workflows (scheduled as DAGs by tools like Airflow); the sort-merge join uses the shuffle itself to bring both sides of a join together in one reducer, and broadcast hash joins skip the shuffle entirely when one input fits in memory.",
+    "Chained MapReduce jobs fully materialize every intermediate dataset to the distributed filesystem — unlike Unix pipes — and that materialization is the key inefficiency the dataflow engines of lesson 3 were built to eliminate."
+  ]}
+/>

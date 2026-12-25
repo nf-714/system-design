@@ -14,8 +14,7 @@ export function ReadingProgress() {
         setProgress(0);
         return;
       }
-      const pct = Math.min(100, Math.max(0, (scrollTop / docHeight) * 100));
-      setProgress(pct);
+      setProgress(Math.min(1, Math.max(0, scrollTop / docHeight)));
     }
 
     updateProgress();
@@ -30,11 +29,11 @@ export function ReadingProgress() {
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed inset-x-0 top-14 z-30 h-[2px] bg-transparent"
+      className="pointer-events-none fixed inset-x-0 top-14 z-20 h-0.5 lg:left-(--panel-left) lg:right-2 lg:top-16"
     >
       <div
-        className="h-full bg-blue-600 transition-[width] duration-75 motion-reduce:transition-none dark:bg-blue-400"
-        style={{ width: `${progress}%` }}
+        className="h-full origin-left bg-accent"
+        style={{ transform: `scaleX(${progress})` }}
       />
     </div>
   );

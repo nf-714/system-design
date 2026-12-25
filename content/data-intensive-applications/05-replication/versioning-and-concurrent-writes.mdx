@@ -1,0 +1,295 @@
+---
+title: "Versioning and Concurrent Writes"
+description: "Grapple with the hardest problem in leaderless replication: writes arriving in different orders on different nodes. Learn why last-write-wins loses acknowledged data, how the happens-before relation defines concurrency, and how siblings and version vectors let a database detect concurrent writes without dropping them."
+module: "05-replication"
+order: 8
+difficulty: "advanced"
+readingTime: 16
+prerequisites: ["replication-lag-and-consistency-guarantees", "multi-leader-replication", "leaderless-replication-and-quorums"]
+tags: ["version-vectors", "siblings", "concurrent-writes", "last-write-wins", "happens-before", "causality"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why writes can arrive in different orders on different replicas in a leaderless system, and why naive overwriting leaves replicas permanently divergent.
+- Demonstrate, with a concrete worked example, how last-write-wins silently discards acknowledged writes — including writes that are not even concurrent, when clocks skew.
+- Define the happens-before relation and use it to state precisely when two operations are concurrent.
+- Trace the sibling-based versioning algorithm through a shopping-cart example, and explain how version vectors generalize it across multiple replicas.
+- Distinguish the two grand strategies — avoiding concurrency versus detecting and merging it — and reason about when each is appropriate.
+
+## Introduction
+
+Leaderless replication, as we saw in the [previous lesson](/courses/data-intensive-applications/05-replication/leaderless-replication-and-quorums), gives up the one thing a leader provided for free: a single ordering of writes. When several clients write the same key at the same time — perfectly normal in a Dynamo-style store, and equally normal in [multi-leader replication](/courses/data-intensive-applications/05-replication/multi-leader-replication) — nothing in the network guarantees that the replicas will see those writes in the same order. Variable delays and partial failures mean each replica may apply the same set of writes in a different sequence.
+
+This lesson is about what happens next. We will see why the most popular fix — letting timestamps pick a winner — quietly deletes data that clients were told had been saved. Then we will build the alternative: metadata that lets a database tell the difference between *an overwrite* (the new write knew about the old one) and *a concurrency* (neither write knew about the other), so that concurrent writes can be preserved and merged rather than silently discarded.
+
+This is the most conceptually demanding lesson in the module, but its ideas — causality, siblings, version vectors — are the intellectual core of every eventually consistent system, from Dynamo-family databases to the CRDT-based sync engines we met in [sync engines and local-first software](/courses/data-intensive-applications/05-replication/sync-engines-and-local-first-software).
+
+## The Problem Before the Solution
+
+Consider a three-node leaderless cluster storing key `X`. Two clients write to it at nearly the same moment: client A writes value `a`, and client B writes value `b`. Neither knows about the other. Because of a transient network fault and ordinary delay jitter, the writes land differently on each node:
+
+- Node 1 receives A's write, but never receives B's write (transient outage).
+- Node 2 receives A first, then B.
+- Node 3 receives B first, then A.
+
+Now suppose each node simply stores the latest write it received, overwriting whatever was there before — the behavior of a naive key-value store. After the dust settles, node 1 holds `a`, node 2 holds `b`, and node 3 holds... `a`, because A's write arrived there last. Two nodes answer `a`, one answers `b`, and no amount of waiting fixes it: the nodes are *permanently inconsistent*, because each applied the writes in arrival order and arrival order differed.
+
+This is not an exotic scenario. It is the ordinary consequence of allowing concurrent writes without ordering, and it can surface at any time — during the original writes, or later during the healing mechanisms of the previous lesson (read repair, hinted handoff, anti-entropy), when a replica discovers a value it missed and must decide what to do with it.
+
+Any correct leaderless system must therefore answer two questions. First, **how do the replicas converge** on a single outcome rather than freezing their disagreement in place? Second — the deeper question — **when we pick a winner or merge values, which writes are we willing to throw away?** The rest of the lesson evaluates answers by how they respond to that second question.
+
+## First-Principles Explanation
+
+### Last Write Wins: Easy, Popular, Lossy
+
+The simplest convergence rule: attach a timestamp to every write, and on every replica let the write with the greatest timestamp overwrite all earlier ones. Replicas converge because every replica eventually sees every write and applies the same comparison. Last-write-wins (LWW) is the only conflict resolution method in Cassandra, an option in Riak, and the default reflex in many homegrown systems.
+
+The problem is what "last" means for concurrent writes. A and B's writes in our example were made in ignorance of each other — for such writes, there is no fact of the matter about which came "first". Their timestamp order is an accident of when each client's clock happened to sample the world. So the honest translation of LWW is: *when several writes to a key are concurrent, one of them — effectively chosen at random — is kept, and the others are silently discarded, even though every one of them was acknowledged to its client.*
+
+It gets worse. If timestamps come from real-time clocks, LWW becomes hostage to clock synchronization: a node whose clock runs ahead of the others stamps its writes with outsized timestamps, and *subsequent* writes — writes that genuinely happened later, even ones that are not concurrent at all — get discarded as "older". LWW can lose non-concurrent data, not just concurrent data, and we develop the clock-skew story fully in *The Troubles of Distributed Systems*.
+
+There is exactly one workload for which LWW is safe: keys that are written once and never updated. If each write uses a fresh unique key (a UUID, for instance), no two writes can ever be concurrent on the same key, and the timestamp comparison never has to adjudicate between overlapping intents. This is precisely how Cassandra deployments are advised to use LWW safely — generate a UUID key per write, insert, and treat the record as immutable. The moment you *update* an existing key under LWW, you have accepted that a successful, acknowledged update may vanish.
+
+### What Concurrency Actually Means: Happens-Before
+
+To do better than random discards, the database must be able to tell concurrent writes apart from sequential ones. The tool is a relation called **happens-before**:
+
+- Operation A *happens before* operation B if B knows about A, depends on A, or builds upon A in some way.
+- Two operations are *concurrent* if neither happens before the other — that is, neither was performed in a state where the other had taken effect.
+
+Three possibilities cover every pair of operations: A happened before B, B happened before A, or they are concurrent. If one happened before the other, the later one should simply overwrite the earlier one — no conflict exists. If they are concurrent, no overwrite is meaningful, and the writes must be resolved some other way.
+
+Notice what this definition does *not* involve: physical time. Two writes made seconds apart can be concurrent (the second was made offline or on a replica that had not caught up), and the definition deliberately ignores wall clocks, because — as LWW demonstrates — clocks cannot be trusted to order events across nodes. Whether the operations literally overlapped in time is unobservable and irrelevant; what matters is causal awareness. The definition's spirit is sometimes compared to special relativity: events too far apart for information to travel between them cannot influence each other, and computer systems echo the idea with a looser, network-relative version of it.
+
+### Detecting Concurrency with Siblings: The Single-Replica Algorithm
+
+Consider first a database with a single replica, and the following protocol, in which the server tracks causality using version numbers without ever interpreting the values:
+
+- The server keeps a **version number for every key**, incrementing it on each write and storing it alongside the value.
+- A **read returns all current siblings** — all values not yet overwritten — plus the latest version number. Reading before writing is mandatory.
+- A **write must carry the version number of the prior read** and must contain the *merge* of all the values that read returned. The write response returns the new sibling set, allowing chains of operations.
+- On receiving a write tagged with version `k`, the server **overwrites all values with version `k` or lower** (they have been merged into the new value) but **retains all values with higher versions** — those are concurrent with the incoming write.
+
+The magic is in that last rule: a version number carried by a write tells the server which state the write was *based on*. If the incoming write descends from everything the server has, it is an overwrite; if the server holds any value the write could not have known about, those values are concurrent and must be preserved as siblings. A client that writes without a version number is declaring concurrency with everything — its write will simply join the sibling set rather than replacing anything.
+
+The cost is pushed to clients: they must merge siblings, and a merge is the same problem as multi-leader conflict resolution — picking one value loses data; a union merge resurrects deletions unless removals are recorded as **tombstones** (markers that say "this item was deliberately deleted", so merges can distinguish deleted from never-added). Riak calls these concurrent values *siblings*, and its CRDT datatypes automate the merging; we covered the merge-strategy landscape in the multi-leader lesson.
+
+### The Shopping Cart, Step by Step
+
+The classic illustration is two clients concurrently adding items to a shared shopping cart. (If the example feels domestic, imagine two air traffic controllers concurrently adding aircraft to the sector they are tracking.) The cart starts empty; between them the clients perform five writes:
+
+<Calculation title="Five Concurrent Cart Writes, Tracked by Version Numbers" summary="Siblings preserve every write; versions tell the server what each write knew about">
+Step 1 - Client 1 adds milk:
+  First write to the key. Server stores [milk] as version 1.
+  Siblings: [milk] (v1).
+
+Step 2 - Client 2 adds eggs, unaware of step 1:
+  Server assigns version 2. Since [eggs] does not descend from
+  [milk], both are kept: [eggs] (v2) and [milk] (v1) are siblings.
+  Client 2 receives both values and version number 2.
+
+Step 3 - Client 1 adds flour, based on its version-1 read:
+  Client 1 saw only [milk] (v1), so it writes [milk, flour]
+  tagged with version 1. Server: overwrites v1 ([milk] was
+  merged in), but [eggs] (v2) is concurrent, so it survives.
+  New value [milk, flour] gets version 3.
+  Siblings: [milk, flour] (v3), [eggs] (v2).
+
+Step 4 - Client 2 adds ham, based on its version-2 read:
+  Client 2 saw [milk] and [eggs] (v2), merges them, adds ham,
+  writes [eggs, milk, ham] tagged with version 2. Server:
+  overwrites v2, but [milk, flour] (v3) is concurrent, survives.
+  New value gets version 4.
+  Siblings: [milk, flour] (v3), [eggs, milk, ham] (v4).
+
+Step 5 - Client 1 adds bacon, based on its version-3 read:
+  Client 1 saw [milk, flour] (v3) and [eggs] (v2), merges,
+  adds bacon, writes [milk, flour, eggs, bacon] tagged with
+  version 3. Server: overwrites v3 (and the stale v2 already
+  gone), but [eggs, milk, ham] (v4) is concurrent, survives.
+  New value gets version 5.
+  Siblings: [milk, flour, eggs, bacon] (v5),
+            [eggs, milk, ham] (v4).
+</Calculation>
+
+At every step, the server's version arithmetic correctly separates "the client knew about this value" (overwrite) from "the client could not have known about this value" (keep as sibling). No write is ever lost, even though at no point is either client fully up to date. The final read returns both siblings, and a union merge yields `[milk, flour, eggs, bacon, ham]` — everything anyone added, once.
+
+Two morals hide in the arithmetic. First, milk and eggs each appear in both final siblings even though each was only added once — siblings accumulate history, which is why long-running conflicts grow the data and why merges must be deduplicating. Second, if a client *removes* an item instead of adding one, a plain union resurrects it; correct removal requires a tombstone so the merge knows the item was deleted, not merely absent.
+
+### Version Vectors: The Multi-Replica Generalization
+
+The cart algorithm assumed one replica. In a real leaderless cluster, several replicas accept writes concurrently, and a single per-key counter cannot express which *replica* saw what. The generalization is a **version vector**: one version counter per replica, per key. Each replica increments its own counter when processing a write and also tracks the counters it has seen from every other replica. The vector as a whole expresses exactly which states a write was based on, so replicas can distinguish overwrites from concurrency — the same logic as the cart example, distributed across nodes.
+
+Practical notes:
+
+- Version vectors travel with the data: a read returns the key's vector, and the client must send it back on the next write. Riak serializes it into a string it calls the *causal context*.
+- The best-known refinement, the **dotted version vector**, underlies Riak 2.0's sibling handling; the details are intricate, but the mechanism is the cart algorithm's, scaled up.
+- A subtle terminology warning: version vectors are often casually called *vector clocks*. They are related but not identical, and when the goal is comparing replica states (our purpose here), version vectors are the correct structure.
+- One guarantee matters most: version vectors make it **safe to read from one replica and write to another**. The vector proves which state your write was based on, so even if the two replicas held different values, the write either overwrites or creates siblings correctly — no silent loss.
+
+### Detect Versus Avoid
+
+The two grand strategies for the concurrency problem are now visible:
+
+- **Avoid concurrency** by funneling each key's writes through one place — a single leader that serializes them (the single-leader architecture), a designated home leader per record (the conflict-avoidance trick from the multi-leader lesson), or a forced total order that discards the losers (LWW). Avoidance is simple to build and to reason about, and it is the right call when writes to the same key genuinely contend or when lost updates are intolerable.
+- **Detect concurrency** with version metadata — siblings and version vectors — and resolve it with merges, automatically (CRDTs) or in application code. Detection preserves every write's intent, at the cost of more complex clients, merge semantics to design, and sibling bookkeeping on the server.
+
+Single-leader databases sit at one extreme: they avoid conflicts so thoroughly that no conflict machinery exists at all. Dynamo-style stores at their best sit at the other: they detect concurrency precisely so that availability never has to block on a coordinator. LWW-based deployments are the awkward middle — they *avoid* concurrency by deleting it, which is only honest when the deleted writes were worthless.
+
+## Practical Worked Examples
+
+### Worked Example: LWW Loses an Acknowledged Write
+
+<WorkedExample title="Two Successful Writes, One Survivor">
+A three-node cluster uses `n = 3`, `w = 2`, LWW on wall-clock timestamps. Client A writes `score = 900` from a phone whose clock reads 12:00:05; client B writes `score = 950` from a laptop whose clock reads 12:00:06. Both writes reach 2 replicas each, so <em>both clients receive success confirmations</em> — these are durable, acknowledged writes.
+
+When the writes meet, the replicas compare timestamps: 12:00:06 beats 12:00:05, so `score = 950` wins everywhere and `score = 900` is discarded. One acknowledged write has been deleted, and nothing in the system logs it — to client A, the database simply never retained the value it confirmed.
+
+Now the clock-skew variant: the phone's clock is 90 seconds fast, so A's write is stamped 12:01:35. A's write now wins, and the <em>later, larger</em> score 950 is the one discarded. LWW with real-time clocks does not even preserve genuinely-last writes; it preserves writes from the fastest clock.
+</WorkedExample>
+
+### Worked Example: Version Numbers Recover What LWW Drops
+
+Replay the same race with the sibling algorithm. Client A writes `score = 900` after a read returning version 7; client B writes `score = 950` after *its* read, also returning version 7. The server receives A's write tagged v7, then B's write tagged v7. Because both writes claim the same base version, the server knows neither descended from the other: both survive as siblings — `900` and `950` — at version 8. A final read returns both values, the application picks the maximum (or prompts the user), and writes the resolution tagged v8, which overwrites both siblings. Both writes were preserved to the point of an explicit decision; the outcome reflects a policy, not an accident of clock sampling.
+
+## Step-by-Step Walkthrough
+
+The diagram below shows the opening failure case — the same two writes arriving in three different orders — and how the sibling protocol converts permanent divergence into a mergeable conflict.
+
+<ArchitectureDiagram
+  title="The Same Two Writes, Three Arrival Orders, One Convergent Outcome"
+  caption="Naive overwriting freezes each node's arrival order into permanent disagreement; version-tagged siblings preserve both writes everywhere, ready to merge."
+>
+```mermaid
+flowchart TD
+  subgraph Naive["Naive overwrite: permanent divergence"]
+    N1["Node 1: sees A only - holds a"]
+    N2["Node 2: sees A then B - holds b"]
+    N3["Node 3: sees B then A - holds a"]
+    N1 --- N2 --- N3
+  end
+  subgraph Sib["Versioned siblings: convergence"]
+    S1["Node 1: a and b as siblings"]
+    S2["Node 2: a and b as siblings"]
+    S3["Node 3: a and b as siblings"]
+    M["Client merges siblings and writes result"]
+    S1 --> M
+    S2 --> M
+    S3 --> M
+  end
+  Naive -.->|"add version metadata"| Sib
+```
+</ArchitectureDiagram>
+
+1. **Writes fan out** to all replicas; arrival order differs across nodes (transient outages, congestion).
+2. **Each replica stores both values as siblings** instead of overwriting, because each incoming write's version metadata shows it was not based on the other value.
+3. **Reads surface the conflict** — the client sees every sibling and the version number.
+4. **The client merges** — union for additive data, tombstone-aware merge for removals, CRDT datatypes where available — and writes the result tagged with the version it read.
+5. **The server overwrites the merged siblings** and retains any new concurrent values, so the cluster converges on a state that reflects *every* write.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Choosing a strategy for concurrent writes to the same key."
+  headers={["Strategy", "Writes Preserved", "Complexity", "When It Fits"]
+  }
+  rows={[
+    ["Single leader (avoid)", "All - leader serializes", "Low for clients; failover cost on server", "Contended keys, invariant-heavy data"],
+    ["LWW (avoid by discard)", "One random survivor among concurrent writes", "Trivial", "Immutable once-written keys, caches, disposable data"],
+    ["Siblings + manual merge", "All, until merged", "Moderate - clients must merge and handle multi-value reads", "Data with domain-specific merge rules"],
+    ["Siblings + CRDT merge", "All, merged automatically", "Higher server and metadata cost", "Collaborative, offline-first, additive data"]
+  ]}
+/>
+
+The table's second row deserves a final warning. LWW's apparent simplicity is a trap in any system where updates to existing keys matter: its "convergence" is bought by deleting acknowledged writes, and the deletion is invisible in logs and dashboards. The sibling approach costs real complexity — clients must handle multi-valued reads and merges, and servers must store and ship sibling sets — but it is the only foundation on which honest eventual consistency can be built.
+
+## Real-World Engineering Context
+
+- **Verified — Cassandra:** LWW on client-supplied timestamps is the only conflict resolution mechanism for regular writes, and the documented safe usage pattern is exactly the one described here: use a unique key (e.g., a UUID) per write and treat records as immutable, so the timestamp comparison never has to choose between overlapping intents.
+- **Verified — Riak:** siblings and version vectors are the core of Riak's conflict handling; Riak 2.0 introduced dotted version vectors and CRDT-based datatypes (counters, sets, maps, flags) that merge automatically and preserve removals via tombstones. Riak serializes the version vector into a string it calls the causal context.
+- **Verified — Amazon's Dynamo:** the original 2007 paper describes the shopping-cart sibling behavior and the item-resurrection anomaly that arises from union merges without tombstones — the example this lesson's cart inherits.
+- **Hypothetical teaching example:** the three-node `X = a/b` race and the score-update examples are simplified for teaching; real deployments add anti-entropy, hinted handoff, and rebalancing on top of the same version machinery.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Confusing Concurrent with Simultaneous">
+Concurrency is not about events happening at the same time. Two writes are concurrent when neither was based on a state containing the other — which can be true of writes seconds or hours apart, and false of writes that genuinely overlapped if the second one read the first. Always test for causal awareness ("did this write know about that one?"), not timestamps, when reasoning about conflicts.
+</Warning>
+
+<Warning title="Assuming the Database Will Handle Conflicts Correctly">
+Most replication products handle concurrency poorly or with sharp edges. LWW-based systems discard acknowledged writes; systems with siblings require application-side merging that many codebases never implement (clients that take the first sibling and drop the rest silently reintroduce data loss). If your data matters, learn your database's exact conflict semantics — and test them by injecting concurrent writes deliberately.
+</Warning>
+
+- **Writing without reading.** In the sibling protocol, a write must carry the version from a prior read. A blind write is concurrent with everything and will never overwrite — it just joins the sibling set, surprising authors who expected replace semantics.
+- **Ignoring tombstones.** Merging additive data with unions is easy; supporting deletion correctly is what separates toy merges from production ones. Without tombstones, deleted items resurrect from siblings that never saw the deletion — the Amazon cart lesson.
+- **Trusting timestamps.** Every LWW deployment on real-time clocks has a fast-clock node quietly defeating later writes. Logical, causality-carrying metadata (versions, vectors) is the only sound basis for ordering.
+
+## Failure Scenarios
+
+1. **Sibling explosion.** A hot key edited concurrently by thousands of clients (e.g., a popular counter updated by many application servers without causal context) accumulates siblings faster than clients merge them; reads return megabytes of siblings and latency collapses. *Detection:* sibling-count metrics per key. *Recovery:* force a merge (a client writing with the full current version), then redesign the access pattern — use CRDT counters or serialize that key through one writer.
+2. **The merge that loses data.** A developer merges siblings by picking the highest version, discarding the others — reintroducing exactly the data loss siblings existed to prevent, but now inconsistently, depending on which client ran the merge. *Detection:* compare sibling sets before and after merges in tests. *Prevention:* code-review merge functions against the "every write's intent preserved" property; prefer CRDT datatypes for standard shapes.
+3. **Cross-replica confusion.** A client reads key K from replica 1 (which was lagging) and writes the merged result to replica 2, which has newer values. Without version vectors, the write might overwrite values it never saw. With vectors, the write lands as a sibling of the unseen values — nothing lost. *Prevention:* never deploy read-from-one-replica, write-to-another workflows on a store that lacks version vectors.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A Cassandra-style cluster uses last-write-wins on client timestamps. Client A updates a counter field to 900 at wall-clock time 12:00:05, but its machine's clock runs 90 seconds fast. Client B updates the same field to 950 at 12:00:06 (accurate clock). Both writes are acknowledged by a quorum. What is stored after convergence?"
+  options={[
+    "950, because it is the most recent real write",
+    "900, because A's skewed timestamp (12:01:35) beats B's 12:00:06, so LWW discards B's later write",
+    "Both 900 and 950, stored as siblings",
+    "Undefined - quorum writes with LWW always fail under clock skew",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> LWW compares timestamps, not actual order of events. A's write is stamped 12:01:35 because of the skewed clock; B's write is stamped 12:00:06. On convergence, every replica applies the same rule — greatest timestamp wins — so 900 survives and the later, larger write 950 is silently discarded, despite being acknowledged by a quorum.</p>
+    <p>Answer C describes sibling-based systems (Riak-style), which preserve both values — Cassandra's LWW has no such mechanism. This example is why LWW is considered safe only for keys that are written once and never updated: any update path exposes you to clock-skew deletion.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="State the happens-before relation in your own words and use it to decide which pairs of operations are concurrent: (a) an insert of a row, and a later update of that same row by a client who read it after the insert; (b) two writes to the same key by clients who both read version 7 of that key and neither saw the other's write."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Operation A <strong>happens before</strong> operation B when B knows about, depends on, or builds upon A — that is, B was performed in a state where A had already taken effect. Two operations are <strong>concurrent</strong> when neither happens before the other.</p>
+    <p><strong>(a) Not concurrent:</strong> the update's client read the row after the insert, so the update was based on a state containing the insert — the insert happens before the update. The update should simply overwrite; no conflict exists.</p>
+    <p><strong>(b) Concurrent:</strong> both writes descend from the same version 7 state, and neither could have known about the other. Neither happens before the other, so the database must not treat one as an overwrite of the other — it should preserve both (siblings) and let a merge decide the outcome.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="advanced"
+  prompt="In the shopping-cart example, client 1's final write was [milk, flour, eggs, bacon] tagged with version 3, and the server kept [eggs, milk, ham] at version 4 as a concurrent sibling. Explain, step by step, (a) why the server overwrote the version-3 sibling, (b) why it kept the version-4 sibling, and (c) what the correct union merge of the final two siblings is."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>(a)</strong> The incoming write was tagged with version 3 — the version the client received when it last read (the response containing [milk, flour] and [eggs]). By the protocol, the server overwrites all values at version 3 or below, because the write is known to be based on them: the client merged them before writing. [milk, flour] at version 3 is therefore superseded.</p>
+    <p><strong>(b)</strong> The server also held [eggs, milk, ham] at version 4 — a write the client had never seen (its read returned version 3, before that write arrived). Version 4 is higher than the incoming write's tag, so the incoming write could not have known about it: the two are concurrent, and the server must keep version 4 as a sibling rather than overwrite it.</p>
+    <p><strong>(c)</strong> The final siblings are [milk, flour, eggs, bacon] and [eggs, milk, ham]. The deduplicated union is [milk, flour, eggs, bacon, ham]: five distinct items — milk and eggs appear in both siblings because siblings accumulate history, and each was only added once.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "In leaderless systems the same writes arrive in different orders on different replicas; naive overwriting freezes that disagreement into permanent divergence.",
+    "Last-write-wins converges by discarding concurrent writes - one acknowledged write survives at random, and with skewed real-time clocks, even genuinely later writes can lose. LWW is safe only for keys written once and never updated (e.g., UUID-keyed immutable records).",
+    "Concurrency is defined by the happens-before relation, not by clock time: two operations are concurrent when neither was performed in a state where the other had taken effect.",
+    "The sibling protocol preserves every write: reads return all non-overwritten values plus a version number; writes carry the prior version and the merge of prior values; the server overwrites at or below the carried version and keeps higher versions as concurrent siblings.",
+    "Merging siblings is the client's job - unions work for additive data, but deletions require tombstones, or removed items resurrect from siblings that never saw the deletion (the Amazon shopping-cart anomaly).",
+    "Version vectors - one counter per replica per key - generalize the sibling protocol to multi-replica clusters, make read-here-write-there safe, and underpin production systems like Riak's dotted version vectors and causal context.",
+    "The two grand strategies are avoiding concurrency (single leader, home-leader routing, or LWW's discard-by-timestamp) versus detecting it (siblings and vectors) and merging - preserving writes costs complexity, but it is the only honest eventual consistency."
+  ]}
+/>

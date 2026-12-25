@@ -1,0 +1,315 @@
+---
+title: "Stream Processing Fundamentals"
+description: "What stream processing is for — fraud detection, metrics, complex event processing, materialized views — plus the event-time versus processing-time distinction, the four window types with worked examples, handling stragglers, and when streaming beats batch."
+module: "11-stream-processing"
+order: 3
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["event-streams-and-messaging-systems", "databases-and-streams", "batch-processing-foundations"]
+tags: ["stream-processing", "windowing", "event-time", "processing-time", "complex-event-processing", "stragglers"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Name the main uses of stream processing — monitoring and alerting, stream analytics, complex event processing, search on streams, and materialized view maintenance — and the characteristics that distinguish them.
+- Distinguish **event time** (when something happened, per the event's timestamp) from **processing time** (when the processor sees it), and explain why windowing by processing time fabricates artifacts such as phantom traffic spikes.
+- Define the four common window types — tumbling, hopping, sliding, and session — and compute windowed aggregates over a concrete event stream.
+- Choose a policy for straggler events that arrive after their window was declared complete, and for the timestamps produced by untrustworthy clocks.
+- Decide when a workload genuinely needs streaming versus when batch processing is the better engineering answer.
+
+## Introduction
+
+We now have streams that can be transported ([log-based brokers](/courses/data-intensive-applications/11-stream-processing/event-streams-and-messaging-systems)) and streams flowing out of databases ([change data capture](/courses/data-intensive-applications/11-stream-processing/databases-and-streams)). This lesson is about what a **stream processor** does: consume one or more input streams and continuously produce output — derived streams, alerts, dashboards, or maintained state. An operator or job of this kind is a close cousin of the Unix pipelines and [dataflow jobs](/courses/data-intensive-applications/10-batch-processing/dataflow-engines-and-high-level-apis) we studied in batch processing; it reads inputs in a read-only fashion and appends outputs elsewhere.
+
+The one difference that changes everything is that **the input never ends**. Sorting an unbounded input is meaningless, so sort-merge joins from the batch world are unavailable. A failed task cannot restart "from the beginning" of a job that has been running for three years. And any aggregate like "the average over the last five minutes" must be defined over a **window** — which drags the hardest problems in stream processing into view: which clock defines the window, when is a window finished, and what happens to events that arrive late?
+
+## The Problem Before the Solution
+
+A payments company wants to detect a fraud pattern: five transactions above a threshold from one card within ten minutes, followed by a balance transfer. Written as a batch query over last night's data, this works — and catches the fraud a day late, after the money has left. Monitoring is the ur-use case of stream processing: fraud detection, trading systems, factory equipment, intrusion detection — all are pattern-matching over events where the value of the answer decays by the minute.
+
+The batch answer (run the query hourly) burns resources re-reading unchanged data and still leaves up to an hour of exposure. The naive streaming answer (check each event against the previous events as they arrive) requires remembering prior events — *state* — which must live somewhere, survive crashes, and be keyed somehow. And as soon as the rule mentions "within ten minutes," you must decide *whose* ten minutes: the timestamps written on the events (which lie about their order of arrival) or the processor's wall clock (which knows nothing about when events actually happened). Everything in this lesson flows from taking those two questions seriously.
+
+## First-Principles Explanation
+
+### What stream processing is used for
+
+**Monitoring and alerting.** Fraud detection, market trading rules, machine fault detection: recognize a condition and act within seconds. These applications demand sophisticated pattern matching, which generalizes into a distinct discipline:
+
+**Complex event processing (CEP).** CEP lets you specify *patterns* of events to search for in a stream, the way a regular expression matches patterns of characters in a string. You register a query — often in a SQL-like declarative language — and the engine maintains a state machine over the input; when a match completes, it emits a *complex event* describing what it detected. Note the inversion relative to a database: in a database, data is durable and queries are transient. In CEP, the *queries* are stored long-term and the data flows past them, continuously tested against every standing query. Esper, Apama, and TIBCO StreamBase are classic CEP engines; modern distributed processors like Flink and Spark Streaming expose SQL over streams with the same shape.
+
+**Stream analytics.** Less about specific sequences, more about aggregates over large volumes: event rates per interval, rolling averages, comparisons against the same period last week. These are the streaming versions of [batch analytics workloads](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations), computed continuously over windows. Analytics engines sometimes use probabilistic algorithms — Bloom filters for set membership, HyperLogLog for cardinality, percentile sketches — to bound memory. Beware the resulting folklore: stream processing is *not* inherently approximate; approximate algorithms are just a memory optimization some jobs opt into.
+
+**Search on streams.** A media monitoring service stores a search query in advance and matches incoming news articles against it continuously; a real estate site notifies a user when a listing matching their saved search appears. Again the database inversion: the queries are indexed and stored; the documents flow past. Elasticsearch's percolator is a well-known implementation of this inverted search.
+
+**Maintaining materialized views.** As established in the [previous lesson](/courses/data-intensive-applications/11-stream-processing/databases-and-streams), keeping a search index, cache, or CQRS read view current is stream processing: the view is state derived from the change stream. Unlike windowed analytics, view maintenance needs *all* history — a "window that stretches back to the beginning of time" — which is exactly what [log compaction](/courses/data-intensive-applications/11-stream-processing/databases-and-streams) provides: bounded *storage* (latest value per key) with unbounded *semantic reach*.
+
+### Event time versus processing time
+
+Every timestamped event carries two clocks' opinions about it:
+
+- **Event time**: the timestamp embedded in the event — when the thing actually happened, according to the device that observed it.
+- **Processing time**: the moment the stream processor processes the event, according to the processor's clock.
+
+In an ideal world these differ by a constant, negligible delay. In the real world, events queue in brokers, networks partition, consumers restart and chew through backlogs, and — because a message from a fast path can overtake one from a slow path — **events arrive out of event-time order**. Think of a film franchise that released its middle trilogy first: the episode numbers (event time) tell the story's order, but the release dates (processing time) are the order audiences experienced it. Humans cope; windowing algorithms must be explicitly written to cope.
+
+The classic failure is windowing by processing time while the event stream is delayed. A consumer goes down for a minute during a steady 1,000 events/second and then drains its backlog — every one of those 60,000 events carries a *processing* time inside the catch-up minute, so a processing-time dashboard shows a 30x spike that never happened in the real world. Windowing by event time keeps the output truthful and, as a bonus, deterministic: replaying the same log through the same job yields the same result — the property that makes [fault-tolerant recovery](/courses/data-intensive-applications/11-stream-processing/stream-fault-tolerance-and-exactly-once) tractable.
+
+### The four window types
+
+Once timestamps are settled, define the windows over which aggregates are computed:
+
+- **Tumbling windows** have fixed length and fixed boundaries; every event belongs to exactly one window. One-minute tumbling windows group everything from 10:03:00 to 10:03:59 together. Implementation: round each event's timestamp down to the window boundary.
+- **Hopping windows** have fixed length but advance by a *hop* smaller than the length, so consecutive windows overlap — smoothing at the cost of emitting multiple aggregates per event. A five-minute window with a one-minute hop covers 10:03:00–10:07:59, then 10:04:00–10:08:59, and so on. Implementation: aggregate adjacent tumbling windows.
+- **Sliding windows** contain all events within a given interval *of each other* — boundaries float with the events, so two events 4.5 minutes apart share a five-minute sliding window even though no five-minute tumbling or hopping window would contain both. Implementation: keep a time-sorted buffer, evict events as they expire.
+- **Session windows** have no fixed duration at all: group a user's events that occur close together in time, and cut the session when a gap (say, 30 minutes of inactivity) is exceeded. Sessionization is the standard unit of website analytics — one "session" is one visit.
+
+Window state differs in kind, not just size. A count over a tumbling window is *fixed-size* state (one counter), no matter the event volume. A sliding window or a join must *buffer the events themselves* until the window closes, so large windows on high-throughput streams translate directly into memory and disk capacity planning for your processors.
+
+### Knowing when a window is done — and what to do with stragglers
+
+With event-time windows comes an awkward epistemological problem: you can never be *sure* you have seen all events for a given window. Time has moved on to minute 39, but an event from minute 37 may still be buffered on a crashed producer or stuck behind a network partition. Two policies cover the field:
+
+1. **Ignore stragglers** once the window has been declared complete (typically after a timeout). Track dropped-event counts as a metric and alert when the drop rate grows — normally stragglers are a rounding error, but a network incident can turn them into a bias.
+2. **Publish corrections**: emit an updated value for the window that includes the straggler, and *retract* the previously published output. Downstream consumers must understand retractions.
+
+Some systems formalize "no more events older than t will arrive" as a **watermark** flowing through the pipeline; watermarks trade latency (you wait for them) against completeness (fewer stragglers). They work best when producers are few and well-behaved.
+
+### Whose clock wrote the timestamp?
+
+Event time is only as good as the clock that wrote it. A mobile app used offline buffers events locally and uploads them hours later — legitimate, extreme stragglers whose meaningful timestamps come from an untrustworthy, user-controlled device clock. A practical adjustment is to log *three* timestamps per event: when it occurred (device clock), when it was sent (device clock), and when the server received it (server clock). The send and receive timestamps bracket the network delay, so their difference estimates the device clock's offset, which can then correct the event timestamp. It is an estimate, not a guarantee — but a biased clock corrected is far better than a biased clock trusted.
+
+### Stream processing versus batch
+
+Batch and stream are the same activity at different time granularities — run the batch every second and you have reinvented microbatching, which we meet in the [fault tolerance lesson](/courses/data-intensive-applications/11-stream-processing/stream-fault-tolerance-and-exactly-once). Choose streaming when the *freshness* of the output carries value (fraud, alerting, personalization within a session, operational dashboards) and the input is naturally unbounded; choose batch when latency tolerance is hours, you want the simple restart-on-failure model and full-table access patterns, or the cost profile of running a job once a night beats running one continuously. Streams are also the better fit for feeding [derived state](/courses/data-intensive-applications/11-stream-processing/databases-and-streams): the moment a derived system needs to reflect changes within seconds, the batch snapshot approach stops being viable.
+
+## Practical Worked Examples
+
+### Window arithmetic on a request stream
+
+<Calculation title="Tumbling and Hopping Windows Over Per-Minute Request Counts" summary="Same data, three windowing schemes, three different outputs">
+A service records these event counts per minute
+(event-time buckets):
+
+  10:03 -> 120 requests
+  10:04 ->  90
+  10:05 -> 150
+  10:06 -> 110
+  10:07 -> 140
+  10:08 -> 130
+
+1-minute tumbling windows emit six values:
+  120, 90, 150, 110, 140, 130
+
+A 5-minute tumbling window starting at 10:03
+(one aggregate per 5 minutes, no overlap):
+  [10:03 to 10:07:59] = 120 + 90 + 150 + 110 + 140 = 610
+
+A 5-minute window with a 1-minute hop emits one
+aggregate per minute; the first two are:
+  [10:03 to 10:07:59] = 610 requests
+  [10:04 to 10:08:59] = 90 + 150 + 110 + 140 + 130 = 620
+
+Note each event contributes to 5 different hopping
+windows - that is the price of smoothing: more emitted
+results and more window state to maintain.
+</Calculation>
+
+### The phantom spike
+
+<WorkedExample title="Processing-Time Windows Fabricate a Traffic Spike">
+A stream processor counts requests per minute by
+processing time. True traffic is a flat 1,000
+events/second. The processor restarts for a deploy and is
+down for exactly 60 seconds, then drains its backlog at
+30,000 events/second:
+
+  Events backlog: 1,000/s x 60 s = 60,000 events
+  Drain duration: 60,000 / 30,000 = 2 seconds
+
+Every drained event is stamped with a processing time
+inside those 2 catch-up seconds. The processing-time
+dashboard reports roughly 30,000 events/second - a 30x
+spike - during catch-up, then a 60-second trough while
+no new events arrive. An alert fires; an engineer pages.
+Nothing was wrong with the traffic.
+
+Windowed by event time, the same backlog spreads
+evenly across the minute each event actually occurred
+in: flat 1,000/second throughout, replay after replay,
+identical output.
+</WorkedExample>
+
+### Sessionization and a three-timestamp correction
+
+Sessions with a 30-minute inactivity gap, for one user: events at 10:00:00, 10:04:12, 10:09:48, and 10:14:02, then nothing until 11:20:00. The gap between 10:14:02 and 11:20:00 is 65 minutes 58 seconds — over the threshold — so the user gets two sessions: a four-event session spanning 10:00:00–10:14:02, and a single-event session at 11:20:00.
+
+Now the clock problem: the device claims an event occurred at 09:00:00 device time; the device sent it at 09:05:00 device time; the server received it at 14:04:30 server time. Assuming network delay is negligible, the device clock offset is 14:04:30 − 09:05:00 = 4 hours 59 minutes 30 seconds behind the server. Corrected event time: 09:00:00 + 4:59:30 = 13:59:30 — plausible, instead of five hours wrong.
+
+## Step-by-Step Walkthrough
+
+The pipeline below shows how a stream processor turns raw events into windowed, event-time aggregates.
+
+<ArchitectureDiagram
+  title="An Event-Time Windowed Aggregation Pipeline"
+  caption="Events are keyed and partitioned, assigned to event-time windows, buffered until the window closes, then aggregated downstream — with stragglers routed to a correction or drop path."
+>
+```mermaid
+flowchart LR
+  SRC["Event source (unbounded)"] --> KEY["Key by user or entity"]
+  KEY --> PART["Partition by key"]
+  PART --> ASSIGN["Assign event-time windows"]
+  ASSIGN --> BUF["Window buffers (state)"]
+  BUF --> CLOSE["Window closes after timeout or watermark"]
+  CLOSE --> AGG["Aggregate and emit"]
+  AGG --> SINK["Output stream or dashboard"]
+  STR["Straggler arrives late"] --> |ignore and count| DROPD["Dropped-events metric"]
+  STR --> |publish correction| AGG
+```
+</ArchitectureDiagram>
+
+1. **Key and partition** so that all events for one user or entity land on the same operator, letting window state be local and per-key.
+2. **Assign windows by event time** — the timestamp embedded in the event, not the processor's clock.
+3. **Buffer until closure.** A window is declared complete by timeout or watermark; until then, state grows with the events in the window, which is the capacity you must plan for.
+4. **Emit, then handle stragglers.** Late events either increment a drop counter or trigger a correction/retraction downstream — pick the policy deliberately, per output.
+5. **Replay deterministically.** Because windows are defined on event time, reprocessing the same log reproduces the same outputs — the foundation on which checkpoint-based recovery stands.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Choosing between batch and stream processing for a workload."
+  headers={["Dimension", "Batch (scheduled jobs)", "Stream (continuous)"]}
+  rows={[
+    ["Output freshness", "Hours; bounded by the schedule", "Seconds; bounded by pipeline lag"],
+    ["Failure recovery", "Simple: restart the job from the start", "Complex: checkpoints, offsets, duplicate suppression"],
+    ["Data access pattern", "Full scans, sorting, sort-merge joins available", "Incremental; sorting and full sorts unavailable"],
+    ["Operational cost", "Bursty resource use between runs", "Steady resource use; state must be sized and monitored"],
+    ["Determinism", "Input files fixed at run time", "Achievable with event time; processing time is not replayable"],
+    ["Best fit", "Reporting, reprocessing, backfills, ML training", "Alerting, monitoring, derived state, in-session decisions"]
+  ]}
+/>
+
+Within streaming, window choice is its own trade-off stack: tumbling windows are cheapest (fixed, disjoint, one output per event) but jitter at boundaries; hopping windows smooth at a multiplicative cost in outputs and state; sliding windows give the most natural "recent behavior" semantics but must buffer raw events; session windows match human activity but produce unbounded, irregular state per key.
+
+## Real-World Engineering Context
+
+- **Verified — CEP lineage:** complex event processing dates to 1990s research and products (Esper, Apama, TIBCO StreamBase, IBM InfoSphere Streams); SQL-over-streams is now standard in Flink and Spark Streaming.
+- **Verified — frameworks:** Apache Storm pioneered distributed streaming analytics at scale; Spark Streaming popularized microbatching; Flink, Kafka Streams, Samza, Apache Beam, Google Cloud Dataflow, and Azure Stream Analytics make windowing an explicit API concept with named window types and watermark support.
+- **Verified — streaming SQL:** the CQL and Dataflow-model research lines (Stanford/Berkeley and Google's MillWheel/Dataflow work) formalized event-time windowing, watermarks, and trigger semantics; Flink's Kafka Summit talks popularized the "episode numbers versus release dates" analogy for event versus processing time.
+- **Verified — approximate algorithms:** HyperLogLog and Bloom-filter-based sketches are used in production stream analytics precisely because windowed exact state can exceed memory; they are optimizations, not intrinsic properties of streaming.
+- **Hypothetical teaching example:** the payments fraud pattern, the per-minute request counts, and the offline mobile device are invented for arithmetic clarity; substitute your own event sources.
+
+## Code Example
+
+A tumbling-window counter illustrating event-time assignment and straggler handling. Inputs are timestamped events; outputs are per-window counts. Limitations: single key, in-memory buffers, no watermarks.
+
+```ts
+interface Event { key: string; occurredAt: number }  // epoch millis
+
+class TumblingWindowCounter {
+  private windows = new Map<number, number>();
+  private closedBefore = 0;
+  dropped = 0;
+
+  constructor(private readonly sizeMs = 60_000) {}
+
+  private windowStart(t: number): number {
+    return Math.floor(t / this.sizeMs) * this.sizeMs;
+  }
+
+  add(e: Event): void {
+    const start = this.windowStart(e.occurredAt);
+    if (start < this.closedBefore) { this.dropped += 1; return; }  // straggler policy: ignore + count
+    this.windows.set(start, (this.windows.get(start) ?? 0) + 1);
+  }
+
+  // In production, "close" would be driven by a watermark or timeout,
+  // not by wall-clock polling - this is the didactic version.
+  closeOlderThan(now: number): Array<[number, number]> {
+    const results: Array<[number, number]> = [];
+    for (const [start, count] of this.windows) {
+      if (start + this.sizeMs <= now) {
+        results.push([start, count]);
+        this.windows.delete(start);
+      }
+    }
+    this.closedBefore = now - this.sizeMs;
+    return results.sort((a, b) => a[0] - b[0]);
+  }
+}
+```
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Windowing by Processing Time 'Because It Is Simpler'">
+Processing-time windows look simpler until the first consumer restart, broker backlog, or network hiccup — at which point your dashboards display fabricated spikes and troughs and your alerts page people for deploy-induced ghosts. Event-time windowing plus an explicit straggler policy is the only design whose output survives replay.
+</Warning>
+
+<Warning title="Assuming Event Timestamps Are Trustworthy">
+Event time is only as honest as the device that wrote it. Mobile clients buffer offline events and misreport clock time both accidentally and deliberately. Log the occurred-sent-received triple, estimate the offset, and treat corrected timestamps as estimates — a biased clock corrected beats a biased clock trusted.
+</Warning>
+
+- **Believing streaming is inherently approximate.** Probabilistic sketches are a memory optimization for specific aggregations; exact stream processing exists. If a job is inexact, it is because someone chose that trade-off, not because the paradigm demanded it.
+- **Unbounded straggler patience.** Waiting "until all events arrive" is not a policy; a network partition makes it an unbounded wait. Pick a timeout or watermark, and pick the drop-versus-correction policy per output deliberately.
+- **Forgetting window state sizing.** A sliding window over a hot stream buffers raw events for the window length; multiplying window size by throughput gives the state budget, and it must live in memory or disk on the processing nodes.
+- **Using sessions for everything.** Session windows match human activity but have irregular, hard-to-cap state. If the consumer only needs "per-minute rates," tumbling windows are cheaper and easier to reason about.
+
+## Failure Scenarios
+
+1. **The replay that changed history.** A team fixes a bug and reprocesses last month of logs; because the job windowed by processing time, the re-run's outputs differ from the original run's, and no one can tell the correction from the artifact. *Detection:* diff re-run outputs against originals. *Recovery:* rewrite the job to window on event time; from then on, replay is deterministic.
+2. **The watermark that never came.** A watermark-driven pipeline stalls because one slow producer stops advancing it; windows never close, alerts never fire, and state buffers grow without bound. *Detection:* oldest-open-window age metrics; state size metrics. *Recovery:* bound watermarks with idle-source heuristics, and alert on open-window age, not just lag.
+3. **The straggler flood.** After a network partition heals, an hour of buffered events floods in with old timestamps; the drop counter spikes and the correction path emits thousands of retractions. *Detection:* dropped-event and retraction rate alerts. *Recovery:* temporarily widen the straggler window during incident recovery, and make downstream consumers idempotent on retraction-plus-correction pairs.
+4. **Session state explosion.** A botnet generates alternating 29-minute-gapped events for a million fake users, pinning a session window per user in memory. *Detection:* per-operator state-size metrics, cardinality of open sessions. *Recovery:* cap open sessions per key range, evict stale sessions, and rate-limit key creation upstream.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An analyst wants a smoothed view of request rates: every minute, an aggregate of the last five minutes of data. Which window type matches this requirement exactly?"
+  options={["A 5-minute tumbling window", "A 5-minute window with a 1-minute hop", "A 5-minute sliding window", "A 30-minute session window"]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> A five-minute window advanced by a one-minute hop emits, every minute, an aggregate over the trailing five minutes — exactly the smoothed, frequently-updated series the analyst asked for. A five-minute tumbling window emits only every five minutes with disjoint data. A five-minute sliding window covers events within five minutes of each other with floating boundaries — it is natural for per-event lookback semantics but does not by itself produce a once-per-minute aggregate series. Session windows group user activity by inactivity gaps and are irrelevant here.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your event-time windowed job counts transactions per minute and has just emitted the final count for minute 10:37. A delayed event with timestamp 10:36:58 arrives two minutes later. Your business stakeholders need accurate totals for billing, not approximate ones. What are your options, and which fits the requirement?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Two policies exist. Option 1: ignore the straggler, increment a dropped-events metric, and accept a small undercount — cheap, but the billing total is now provably wrong, which fails the stated requirement. Option 2: publish a correction — recompute the window's count including the straggler, emit the updated value, and retract the previously published result. Downstream consumers (the billing store, in particular) must treat the retraction-plus-correction as one idempotent update so the final recorded total converges to the true value.</p>
+    <p>For billing accuracy, option 2 is the fit — with two accompanying engineering decisions: define how late a correction can arrive and still be applied (billing close-out), and make the downstream sink tolerate retractions, for example by keying on window start and overwriting rather than appending. The dropped-events metric stays useful in both cases as a measure of pipeline health.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain why event-time windowing makes stream processing replayable, and why that replayability matters for fault tolerance."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Event-time windows depend only on the timestamps stored inside the events, never on when the processor happens to see them. Replay the same input log through the same code and every event lands in the same window with the same neighbors, so the output is identical — the job is deterministic over its input.</p>
+    <p>Replayability is the foundation of fault tolerance because every streaming failure-recovery strategy is some form of "reprocess from an earlier point." After a crash, the operator re-reads the log from its last checkpointed offset; with event-time semantics the reprocessed events reproduce exactly the state and outputs the crashed instance would have produced, so recovery is invisible. With processing-time semantics, the reprocessed events carry new processing instants, and the recovered output diverges from what a healthy run would have produced — the failure becomes visible in the data itself.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Stream processing consumes unbounded inputs continuously; its main uses are monitoring/alerting (fraud, trading, equipment), complex event processing (stored queries, flowing data — the inversion of a database), stream analytics, search on streams, and materialized view maintenance.",
+    "Event time is the timestamp inside the event; processing time is when the processor sees it. Queueing, restarts, and reprocessing decouple them, and events arrive out of event-time order — windowing by processing time fabricates spikes and troughs that never happened.",
+    "The four window types: tumbling (fixed, disjoint), hopping (fixed length, overlapping, smoothing at multiplied cost), sliding (events within an interval of each other, buffers raw events), session (inactivity-gap-grouped, irregular state).",
+    "You can never be certain a window is complete: choose per output to either drop stragglers with a monitored counter or publish corrections with retractions; watermarks formalize the completeness assumption where producers are well-behaved.",
+    "Event timestamps come from untrustworthy clocks: log occurred/sent/received timestamps, estimate the device clock offset from send-versus-receive, and correct; treat the correction as an estimate.",
+    "Batch and stream are the same idea at different granularities; choose streaming when output freshness has value and the input is unbounded, batch when hours of latency, simple restart semantics, or full-data access patterns dominate — and event-time windows are what make streaming deterministic and therefore recoverable."
+  ]}
+/>

@@ -1,0 +1,288 @@
+---
+title: "Multi-Leader Replication"
+description: "Understand why some systems let several nodes accept writes at once: multi-region deployments, the conflict-resolution strategies that make replicas converge (and the dangers of last-write-wins), and how replication topologies can silently corrupt causality."
+module: "05-replication"
+order: 5
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["single-leader-replication", "failover-and-node-outages", "replication-lag-and-consistency-guarantees"]
+tags: ["replication", "multi-leader", "active-active", "conflict-resolution", "last-write-wins", "replication-topology"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain the multi-leader (active/active) replication model, why it is almost always asynchronous, and why a synchronous multi-leader setup degenerates into single-leader replication.
+- Compare single-leader and multi-leader deployments across write latency, tolerance of regional outages, tolerance of network problems, and achievable consistency guarantees.
+- Describe the main strategies for handling write conflicts: conflict avoidance, last-write-wins (LWW), deterministic merges, custom application code, and recording conflicts explicitly, along with the failure modes of each.
+- Analyze replication topologies (all-to-all, circular, star) and explain how replication loops arise, how node-ID tagging prevents them, and how message reordering can violate causality.
+
+## Introduction
+
+In [single-leader replication](/courses/data-intensive-applications/05-replication/single-leader-replication), every write funnels through one designated node. That gives a total order over writes and simple semantics, but it also creates a single point of coordination: if you cannot reach the leader, you cannot write. This lesson examines what happens when we relax that rule and allow more than one node to accept writes.
+
+In a **multi-leader configuration** (also called active/active or bidirectional replication), each of several leader nodes accepts writes from clients and forwards every change to all the other leaders, each of which simultaneously acts as a follower of the others. Replication between leaders is asynchronous in every practical deployment, because a synchronously replicated multi-leader system would block writes whenever any inter-leader link fails — at which point you might as well have had a single leader.
+
+The price of this flexibility is that two leaders can accept conflicting writes to the same record, and the system must resolve them. Almost everything hard about multi-leader replication — conflict resolution algorithms, version metadata, topology design — exists to answer one question: *when no single node ordered these writes, what should the final state be?*
+
+## The Problem Before the Solution
+
+Imagine you run a global note-taking service. Your users are split between a US region and an Australian region, and the database is replicated to both so that reads are fast everywhere and the service survives a full regional outage.
+
+With a single leader in the US, every Australian write must cross the Pacific twice: once to reach the leader and once for the acknowledgement. At a round-trip time of roughly 150 ms, a user in Sydney experiences a 30-fold worse write latency than a user in Virginia, defeating the point of having a nearby replica. Worse, if the trans-Pacific link has a bad hour — and inter-region links are consistently less reliable than intra-region networks — Australian users lose write access entirely, even though their local replicas are perfectly healthy.
+
+So you promote a replica in each region to be a local leader. Writes now complete in a few milliseconds against the nearby leader and replicate asynchronously across the ocean in the background. Latency is fixed, and each region can operate independently during a network interruption, catching up when the link recovers.
+
+Then, on a Tuesday, two support engineers edit the same help-center article from opposite sides of the world. Engineer Alice, in the US, changes the title from `Setup Guide` to `Getting Started`. Engineer Bob, in Australia, changes it from `Setup Guide` to `Installation Manual` five seconds earlier. Both writes succeed locally. Both are "correct" at the moment they are made. When the two change streams meet, the database must decide what the title is now — and neither Alice nor Bob is at their desk anymore. This is the write-conflict problem, and it is the defining cost of multi-leader replication.
+
+## First-Principles Explanation
+
+### How a Multi-Leader Cluster Is Organized
+
+Within each region, the cluster looks exactly like the single-leader setups you already know: one leader plus followers, potentially spread across availability zones, replicating via the mechanisms covered in [replication-log-implementations](/courses/data-intensive-applications/05-replication/replication-log-implementations). The difference is what happens *between* regions: each region's leader also streams its changes to the leaders of every other region.
+
+The comparison with single-leader replication plays out along four axes:
+
+- **Performance.** A single leader forces cross-region round trips onto every write. Multi-leader lets each write complete locally and hides inter-region delay from the user.
+- **Tolerance of regional outages.** In a single-leader system, losing the leader's region means a [failover](/courses/data-intensive-applications/05-replication/failover-and-node-outages) to another region, with the disruption that entails. In a multi-leader system, each region simply keeps operating and catches up when the failed region returns.
+- **Tolerance of network problems.** Single-leader deployments are hostage to the inter-region link, because writes must synchronously cross it. Multi-leader deployments with asynchronous replication shrug off temporary interruptions.
+- **Consistency.** This is where single-leader wins. A single leader can enforce uniqueness and other invariants (unique usernames, non-negative balances) because it sees every write. Multi-leader systems cannot: two leaders may each accept a write that is individually fine but jointly violates the constraint. If you need such guarantees, use a single-leader system.
+
+A subtle but important point: **synchronous multi-leader replication is not a real option.** If leader A must wait for leader B to acknowledge every write, then a network interruption between A and B stops writes at A — you have reinvented single-leader replication with B as the leader and A as a forwarding proxy. Everything that follows assumes asynchronous inter-leader replication.
+
+### What a Write Conflict Is
+
+Two writes are **concurrent** when neither one was made in a state where the other had already taken effect. It does not matter whether they happened at the same physical moment: two edits made hours apart while a device was offline can still be concurrent, because the second was made in ignorance of the first. Concurrency is about *causal dependency*, not clock time — a theme we develop fully in [versioning-and-concurrent-writes](/courses/data-intensive-applications/05-replication/versioning-and-concurrent-writes).
+
+In a single-leader database, concurrency between two writes is resolved by the leader's serialization order: one write wins, the other blocks or aborts. In a multi-leader system, both writes succeed immediately on their local leaders, and the conflict is only detected asynchronously, when the replication streams meet — long after it is practical to ask the user "which one did you mean?".
+
+<Callout type="info" title="Conflicts Are Not Always Obvious">
+Two writes to the same field are clearly a conflict. But consider a meeting-room booking system that appends a new booking record rather than updating a field. Two groups in different regions can both check availability, see the room free, and insert overlapping bookings. No field-level collision ever occurs — yet the application-level invariant "a room is booked by at most one group at a time" is violated. Detecting this kind of conflict requires understanding the application's invariants, not just comparing records.
+</Callout>
+
+### Strategies for Resolving Conflicts
+
+Every multi-leader system must converge: after all changes have propagated, all replicas must hold the same final value. Several strategies exist, in roughly increasing order of safety and complexity.
+
+**Conflict avoidance.** If the application guarantees that all writes to a given record go through the same leader, conflicts cannot occur. For example, route each user's writes to their "home" region's leader. This works well for data owned by a single user, but it breaks down the moment the designated leader changes — during a region outage, or when a user moves. At that moment, concurrent writes on different leaders become possible, and you need one of the mechanisms below anyway. A related trick for inserts: partition the ID space (one leader generates odd IDs, the other even) so two leaders can never assign the same key.
+
+**Last write wins (LWW).** Attach a timestamp to each write and let the greatest timestamp win, discarding the others. This is simple and popular, and it is dangerous. When two writes are concurrent, neither is really "last" — their timestamp order is essentially arbitrary, so LWW means *one of several successful writes is chosen at random and the rest are silently discarded*. Worse, if timestamps come from real-time clocks, a node with a fast clock poisons the system: writes made later by other nodes lose to the stale write from the fast node. LWW is acceptable only when lost updates are tolerable (caches, transient state) or when each key is written once and never updated — insert-with-unique-key workloads.
+
+**Deterministic value merging.** Pick a merge rule that depends only on the conflicting values, such as ordering them alphabetically and concatenating (yielding `Getting Started/Installation Manual` in our title example). This is convergent — every replica computes the same result — but semantically crude, and it can surprise users.
+
+**Custom conflict resolution in application code.** Because the right resolution depends on the application, most multi-leader tools let you provide code. It runs either *on write* — invoked the moment the replication log reveals a conflict, in a background process that cannot prompt a user — or *on read*, where the database stores all concurrent values (called **siblings**), returns them on the next read, and the application merges them and writes the result back. CouchDB popularized the on-read style.
+
+<Warning title="Automatic Merges Can Undo User Actions">
+Amazon's shopping cart famously used a merge that preserved items added in any sibling (a set union). Because removals were not tracked, an item deleted from one sibling but still present in another would reappear in the merged cart. A union merge cannot distinguish "this item was never added" from "this item was added and then removed" — distinguishing them requires deletion markers (tombstones) or merge algorithms that track history explicitly.
+</Warning>
+
+**Recording conflicts explicitly.** The most conservative approach preserves all information: the database records the full conflict in an explicit data structure (both values, their origins, and their causal metadata), and application code — or a human, through a merge-conflict UI like Git's — resolves it later. This loses nothing, but it changes the shape of your data (a field that was a string is now sometimes a list of strings), pushes real complexity into the application, and can itself create conflicts if two nodes resolve the same conflict concurrently and inconsistently (merging `B/C` and `C/B` can produce `B/C/C/B`).
+
+**Automatic conflict resolution.** The strongest modern answer is to merge concurrently written values with an algorithm that provably converges and preserves the intent of every write — conflict-free replicated datatypes (CRDTs) and operational transformation (OT). We treat these at introductory depth in [sync-engines-and-local-first-software](/courses/data-intensive-applications/05-replication/sync-engines-and-local-first-software), because they are the machinery that makes offline collaborative apps possible.
+
+### Replication Topologies and Their Risks
+
+A **replication topology** describes the paths along which writes flow between leaders. With two leaders there is only one option: each sends everything to the other. With three or more, several topologies are possible:
+
+- **All-to-all**: every leader sends its writes directly to every other leader. The most fault-tolerant arrangement — messages can travel via multiple independent paths.
+- **Circular**: each node forwards the writes it receives (plus its own) to exactly one neighbor, so a write circulates around the ring.
+- **Star / tree**: a designated root node distributes writes to all others; the star generalizes to a tree for many leaders.
+
+Circular and star topologies have two structural problems. First, a single failed node can sever the flow of replication messages between *other* nodes that are perfectly healthy, and re-routing around it is usually a manual operation. Second, because nodes must forward changes they received from elsewhere, a write can circle back to a node that has already processed it, looping forever. The standard defense is to tag every write in the replication log with the identifiers of all nodes it has passed through; when a node receives a change tagged with its own ID, it discards the change as already processed. This tagging is essential — real systems have shipped infinite-replication-loop bugs when it was mishandled.
+
+All-to-all topologies avoid the single-point-of-failure issue but introduce a subtler one: **message reordering**. Network links have different latencies, so a replication message can overtake an earlier one. Consider client A inserting a row on leader 1, then client B updating that row on leader 3. Leader 2 may receive B's update *first* — from its perspective, an update to a row that does not exist — and only later the insert that should have preceded it. The update is causally dependent on the insert, and applying it out of order produces garbage state. Attaching wall-clock timestamps does not fix this, because clocks cannot be trusted to order events across nodes (a problem we return to in *The Troubles of Distributed Systems*). Correctly ordering causally dependent writes requires version-vector-style metadata, which many multi-leader products simply do not implement. Treat multi-leader replication as a feature to be tested hard, not assumed safe.
+
+## Practical Worked Examples
+
+### Worked Example: Write Latency Across Regions
+
+<Calculation title="Single-Leader vs Multi-Leader Write Latency for a Sydney User" summary="Multi-leader replication turns a 150 ms cross-region write into a 4 ms local one">
+Given:
+- Intra-region round-trip time (Sydney app server to Sydney leader): 4 ms
+- Cross-region round-trip time (Sydney to US-East leader): 150 ms
+- Time for the leader to durably commit locally: 6 ms
+
+Single-leader, leader in US-East:
+  client -> leader -> client = 150 ms (request) + 6 ms (commit) + 150 ms (response)
+  = 306 ms perceived write latency
+
+Multi-leader, local leader in Sydney:
+  client -> leader -> client = 4 ms (request) + 6 ms (commit) + 4 ms (response)
+  = 14 ms perceived write latency
+
+Improvement: 306 ms / 14 ms is about 22x faster per write.
+The inter-region replication now happens in the background and never
+blocks the user, even though total time until US users can read the
+write is still roughly 150 ms (replication lag, not latency).
+</Calculation>
+
+### Worked Example: A Conflict Resolved Three Ways
+
+Return to the help-center title conflict: Alice (US leader) sets the title to `Getting Started` at 10:00:01; Bob (Australian leader) sets it to `Installation Manual` at 10:00:04, without having seen Alice's write.
+
+1. **LWW with wall clocks:** if the Australian node's clock is 30 seconds fast, Bob's write carries timestamp 10:00:34 and wins everywhere; Alice's edit vanishes even though it was made three seconds later. If clocks are accurate, Bob wins "legitimately" — but only by accident of timing; had the writes been five seconds further apart in a different order, the outcome would flip.
+2. **Alphabetical merge:** both replicas compute `Getting Started/Installation Manual`, converging deterministically. Nothing is lost, but the title is now nonsense until a human fixes it.
+3. **Siblings plus on-read resolution:** both replicas store both values. The next reader receives `['Getting Started', 'Installation Manual']`, the application prompts an editor, and the chosen value is written back, overwriting both siblings. Nothing is lost and the outcome reflects a human decision — at the cost of a database API that sometimes returns a list where callers expect a string.
+
+## Step-by-Step Walkthrough
+
+Let us trace the full life of a conflicting pair of writes through a two-region multi-leader cluster.
+
+<ArchitectureDiagram
+  title="Multi-Leader Replication Across Two Regions"
+  caption="Each region has its own leader and followers; leaders replicate asynchronously to each other, so writes complete locally and conflicts are detected only when the streams meet."
+>
+```mermaid
+flowchart LR
+  subgraph US["US Region"]
+    ClientA["Client in US"] --> L1["Leader 1"]
+    L1 --> F1a["Follower 1a"]
+    L1 --> F1b["Follower 1b"]
+  end
+  subgraph AU["Australia Region"]
+    ClientB["Client in AU"] --> L2["Leader 2"]
+    L2 --> F2a["Follower 2a"]
+    L2 --> F2b["Follower 2b"]
+  end
+  L1 -- "async replication stream" --> L2
+  L2 -- "async replication stream" --> L1
+```
+</ArchitectureDiagram>
+
+1. **Write A lands.** Alice's client writes `title = 'Getting Started'` to leader 1 in the US. The leader commits locally, acknowledges Alice in ~10 ms, and appends the change to its replication log.
+2. **Write B lands concurrently.** Bob's client writes `title = 'Installation Manual'` to leader 2 in Australia, which commits and acknowledges Bob. Neither leader knows about the other's write yet.
+3. **Streams cross.** Leader 1 ships its log entry to leader 2 and vice versa. When leader 2 applies Alice's write, its conflict detector notices that its local value (`Installation Manual`) was not derived from Alice's base state (`Setup Guide`) — the two writes share a common ancestor but neither descends from the other, so they are concurrent.
+4. **Resolution runs.** Depending on configuration, leader 2 (and leader 1, symmetrically) resolves the conflict with LWW, a merge rule, custom code, or by storing both values as siblings. Whatever the rule, it must be deterministic so both leaders compute the same outcome.
+5. **Convergence check.** Once both leaders have applied both writes and the resolution, a read from either region returns the same title. The system is eventually consistent — the guarantee is convergence, not that either user's write was preserved.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Multi-leader replication buys latency and availability at the cost of weak consistency and conflict handling."
+  headers={["Dimension", "Single-Leader", "Multi-Leader"]}
+  rows={[
+    ["Write latency in remote regions", "Every write crosses the inter-region link", "Writes complete against the local leader"],
+    ["Behavior during a regional outage", "Failover required to promote a distant replica", "Each region continues independently and catches up later"],
+    ["Behavior during network problems", "Writes block if the leader is unreachable", "Writes continue; replication is deferred"],
+    ["Consistency guarantees", "Strong guarantees possible (serialization, uniqueness)", "Much weaker; uniqueness and invariants cannot be enforced"],
+    ["Conflict handling burden", "None - the leader serializes writes", "Conflicts are guaranteed and must be resolved"],
+    ["Operational complexity", "Mature, well-understood tooling", "Retrofitted features, subtle configuration pitfalls"]
+  ]}
+/>
+
+The trade-off table hides an asymmetry worth stating plainly. The benefits of multi-leader replication — local writes and partition independence — are exactly the properties you need for geo-distributed services and offline-capable clients. The costs — conflicts, weak invariants, fragile tooling — are why many experienced operators consider multi-leader replication *dangerous territory* for general-purpose server databases and recommend it only when the use case genuinely demands it. Because multi-leader support is often a retrofitted feature, it interacts badly with autoincrementing keys, triggers, and integrity constraints, and each product's documentation deserves skeptical reading.
+
+## Real-World Engineering Context
+
+- **Verified — database support:** Multi-leader replication is supported natively or via add-ons in MySQL (circular replication by default; Tungsten Replicator as an external tool), PostgreSQL (BDR and pglogical), Oracle (GoldenGate), SQL Server, and YugabyteDB. Riak-style multi-leader between clusters underpins several Dynamo-derived systems.
+- **Verified — conflict resolution in practice:** CouchDB stores sibling values and lets applications resolve conflicts on read. Riak 2.0 added CRDT-based datatypes that merge siblings automatically, preserving deletions via tombstones.
+- **Verified — the Amazon cart anomaly:** Amazon's Dynamo paper and follow-up discussions document the shopping-cart behavior in which union merges resurrected deleted items — the canonical warning that "just merge everything" is not a resolution policy.
+- **Verified — topology bugs:** The Apache HBase issue tracker (HBASE-7709) records an actual infinite replication loop in a master/master setup, showing that loop prevention is a real engineering requirement, not a theoretical one.
+- **Hypothetical teaching example:** the two-region help-center wiki in this lesson is invented to make the conflict mechanics concrete; any resemblance to your production incidents is a sign you should read your database's conflict-resolution documentation more carefully.
+
+For a broader overview of replication models and their consistency implications, see the system design course's treatments of [replication](/courses/system-design/03-databases/replication), [strong and eventual consistency](/courses/system-design/05-distributed-systems/strong-and-eventual-consistency), and the [CAP theorem](/courses/system-design/05-distributed-systems/cap-theorem).
+
+## Code Example
+
+A minimal conflict-resolution hook illustrates the on-read resolution style. Inputs are the sibling values with their causal metadata; output is a single merged value. In production, the metadata comparison must use version vectors, not timestamps — see [versioning-and-concurrent-writes](/courses/data-intensive-applications/05-replication/versioning-and-concurrent-writes).
+
+```ts
+type CausalContext = Record<string, number>; // replica ID -> version
+
+interface Sibling {
+  value: string;
+  context: CausalContext;
+}
+
+// Deterministic merge: every replica that runs this on the same
+// siblings produces the same output, so the cluster converges.
+// Limitation: alphabetical concatenation is lossless but not
+// semantically meaningful - a production system would need
+// domain-specific merge logic instead.
+function resolveTitle(siblings: Sibling[]): string {
+  if (siblings.length === 1) return siblings[0].value;
+  return siblings
+    .map((s) => s.value)
+    .sort((a, b) => a.localeCompare(b))
+    .join(" / ");
+}
+```
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming Last-Write-Wins Means 'Latest Write Wins'">
+LWW does not preserve the most recent update. Among concurrent writes, the "winner" is whichever write carries the greatest timestamp — and since concurrent writes have no meaningful time order, the winner is effectively random. With skewed clocks, LWW can even discard a later write in favor of an earlier one from a fast-clock node. Treat LWW as "one random write survives," and only use it where that is acceptable.
+</Warning>
+
+<Warning title="Expecting Multi-Leader Systems to Enforce Uniqueness">
+A multi-leader database cannot guarantee that a username is unique, an account balance stays non-negative, or a room is booked by only one group: each leader accepts writes in isolation, and no asynchronous reconciliation can retroactively enforce an invariant that both sides already violated. If your application needs these guarantees, route those specific writes through a single leader (or a consensus-based system) even if the rest of your data is multi-leader.
+</Warning>
+
+- **Assuming conflict detection is synchronous.** In multi-leader systems, conflicts surface asynchronously, possibly hours after both writes were acknowledged. You cannot ask the user at that point; resolution must be automatic or deferred to the next read.
+- **Ignoring topology risks.** Circular and star topologies turn any single node failure into a replication outage for other nodes, and all-to-all topologies silently reorder causally dependent writes unless version metadata is carried along.
+- **Testing only the happy path.** Multi-leader replication is the classic "retrofitted feature": autoincrement counters, triggers, and constraint enforcement all behave differently under active/active operation. Load your topology with concurrent writes to the same rows before trusting it.
+
+## Failure Scenarios
+
+1. **The resurrected deletion.** Two regions concurrently modify a shopping cart; the merge takes a set union of items, so an item removed in one region but present in the other reappears after convergence. *Detection:* user reports of deleted items returning. *Recovery and prevention:* track deletions explicitly (tombstones) or use CRDT datatypes whose merge semantics preserve removals.
+2. **The infinite replication loop.** A circular topology forwards a write around the ring; because the node-ID tag is missing or malformed, no node recognizes the write as its own and it circulates forever, saturating the inter-region link. *Detection:* replication traffic volume grows monotonically with no corresponding client writes. *Recovery:* stop the replication streams, fix the tagging logic, and drain the looped entries.
+3. **The causality violation.** An insert replicates slowly while a dependent update replicates quickly; the receiving leader applies the update to a nonexistent row and discards it (or corrupts an unrelated row), then applies the insert — leaving the update permanently lost even though both messages arrived. *Detection:* row-level audit shows the update vanished. *Prevention:* version vectors or sequence metadata that order causally dependent changes, rather than best-effort arrival order.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A team runs a two-region multi-leader deployment of a key-value store using last-write-wins on wall-clock timestamps for conflict resolution. Users report that edits they made in the last hour sometimes disappear. Which explanation best fits the reports?"
+  options={[
+    "LWW is working correctly; the users are misremembering their edits",
+    "Concurrent writes have no meaningful time order, so LWW discards one of them at random; with clock skew, even later writes can lose to earlier ones",
+    "The database is failing to replicate between regions at all",
+    "Reads are being routed to stale followers, so the edits exist but are invisible",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> LWW resolves concurrent writes by comparing timestamps, but concurrent writes have no well-defined time order — the write with the greater timestamp is effectively chosen at random. Additionally, if timestamps come from unsynchronized real-time clocks, a node with a fast clock produces writes that beat everything made later by other nodes. The result is silent data loss: writes acknowledged to clients disappear after convergence.</p>
+    <p>Option D (stale followers) would show edits missing intermittently before convergence, not permanently after it — and the users describe edits that vanish permanently, which matches LWW discarding, not lag.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why is a synchronous multi-leader replication configuration essentially equivalent to single-leader replication?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Suppose leaders A and B replicate synchronously. Every write accepted at A must wait for B's acknowledgement before A can confirm the write to its client. If the network between A and B is interrupted, A can no longer process any writes at all — exactly the behavior of a single-leader system whose leader has become unreachable.</p>
+    <p>In that state, the only way to keep writing is to designate one node as the authority and have the other forward writes to it, which is single-leader replication with extra steps. The entire value of multi-leader replication — each leader accepting writes independently during a partition — depends on inter-leader replication being asynchronous.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You operate a three-leader cluster (leaders L1, L2, L3) in a circular topology: L1 forwards to L2, L2 to L3, L3 to L1. Each leader also serves local clients. Describe (a) what must be added to prevent infinite replication loops, and (b) two distinct risks this topology carries that an all-to-all topology would not."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>(a) Loop prevention:</strong> every write in the replication log must be tagged with the identifiers of all nodes it has already passed through. When a node receives a change whose tag contains its own identifier, it discards the change, since it has already processed it.</p>
+    <p><strong>(b) Topology-specific risks:</strong> first, a single failed node (say L2) interrupts replication between L1 and L3, which are otherwise healthy — writes can no longer flow around the ring, and rerouting typically requires manual reconfiguration. Second, causally dependent writes can arrive out of order: an insert at L1 may take the long way around the ring while a dependent update generated later at L3 takes a shortcut, so a downstream node applies the update before the insert. All-to-all topologies avoid the first risk entirely by providing multiple independent paths, though they remain exposed to the second unless version metadata is used.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Multi-leader (active/active) replication lets each leader accept writes independently and replicate asynchronously to the others; a synchronous variant would collapse back into single-leader replication.",
+    "It is motivated by multi-region deployments: local write latency, independence during regional outages, and tolerance of unreliable inter-region links — at the price of much weaker consistency.",
+    "Concurrent writes are those made in ignorance of each other; conflicts are detected asynchronously, so resolution cannot rely on asking the user at write time.",
+    "Conflict strategies, from riskiest to safest: last-write-wins (silently discards successful writes at random among concurrent updates), deterministic merges, custom on-write/on-read code, and recording conflicts explicitly with full history.",
+    "Multi-leader systems cannot enforce uniqueness or other cross-record invariants; if you need them, those writes belong on a single leader or a consensus-based store.",
+    "Topology matters: circular and star topologies need node-ID tagging to prevent infinite loops and can be severed by one failed node; all-to-all topologies avoid both but can reorder causally dependent writes unless version vectors are used."
+  ]}
+/>

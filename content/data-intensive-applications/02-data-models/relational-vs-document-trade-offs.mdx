@@ -1,0 +1,235 @@
+---
+title: "Relational vs. Document Trade-Offs"
+description: "Schema-on-read versus schema-on-write with concrete migration examples, document locality and size limits, access patterns as the deciding factor, and the convergence of relational and document features."
+module: "02-data-models"
+order: 3
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["relational-vs-document-models", "many-to-many-relationships-and-joins"]
+tags: ["data-models", "schema-on-read", "schema-on-write", "locality", "json-columns"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Contrast **schema-on-write** and **schema-on-read** and carry out the same data-format change under both regimes, with their respective costs.
+- Explain **document locality** quantitatively—when whole-document storage accelerates reads and when its rewrite-on-update behavior becomes a liability.
+- Use **query access patterns** as the primary decision criterion when choosing between relational and document models.
+- Describe the ongoing **convergence** of the two models: JSON columns in relational databases, joins and secondary indexes in document databases.
+
+## Introduction
+
+The first two lessons of this module mapped one-to-many and many-to-many data across the relational and document models. This lesson settles the three arguments that actually decide production deployments: who defines the structure of the data (the writer or the reader), what data locality costs when documents change, and which model your *access patterns* reward. It closes with the historical punchline—after two decades of divergence, the two families are converging, and the choice increasingly happens per-table rather than per-database.
+
+## The Problem Before the Solution
+
+Your profile application stores each user's full name in a single `name` field. The design is a year old. Now the product needs localized greetings ("Welcome back, Michelle") and alphabetical sorting by family name, so you must store `first_name` and `last_name` separately. You have 40 million existing records. Two teams propose opposite plans:
+
+- Team A (relational): run a schema migration, then a bulk `UPDATE` over the whole table.
+- Team B (document): start writing new-style documents immediately and teach every reader to handle both old and new formats.
+
+Both plans work. Both have costs the other team underestimates. This is the schema-flexibility debate in miniature, and it is worth resolving precisely.
+
+## First-Principles Explanation
+
+### Schema-on-Write versus Schema-on-Read
+
+A relational database enforces an **explicit schema** at write time: the database rejects a row that does not conform. This is **schema-on-write**. Most document databases (and the JSON types of relational databases) enforce nothing at write time; the structure is an **implicit schema** that reading code assumes and interprets. That is **schema-on-read**. The honest terminology matters here: "schemaless" is misleading, because some code somewhere always assumes a structure—the question is whether the database *checks* it.
+
+The parallel to programming languages is exact: schema-on-write behaves like static, compile-time type checking (mismatches are caught early, at the boundary), while schema-on-read behaves like dynamic, runtime checking (flexible entry, failures surface later, deep in application logic). And exactly like the static-versus-dynamic typing debates, neither side has a universal winner—only trade-offs per workload.
+
+**The document approach to the name split** looks like this:
+
+```ts
+if (user && user.name && !user.first_name) {
+  // Documents written before the migration don't have first_name
+  user.first_name = user.name.split(" ")[0];
+}
+```
+
+New documents are written with both fields; old documents are untouched. The cost lands on *every reader*, forever: each one must handle documents in the pre-migration format, and a bug in any reader's compatibility branch corrupts data silently. Old documents survive indefinitely unless someone sweeps the collection.
+
+**The relational approach** is a migration:
+
+```sql
+ALTER TABLE users ADD COLUMN first_name text;
+UPDATE users SET first_name = split_part(name, ' ', 1);   -- PostgreSQL
+```
+
+The `ALTER TABLE` itself is fast in most modern databases—adding a nullable column with no default rewrites no rows. The `UPDATE` is the expensive part: 40 million rows must be rewritten, taking locks and I/O. Tools like `pt-online-schema-change`, `gh-ost`, and `pgroll` perform such migrations in the background without downtime, but large-table migrations remain operationally serious. A pragmatic hybrid is also open to relational users: add the column as `NULL` (instant), and fill it lazily at read time—exactly the document strategy, but with a column you can backfill gradually.
+
+**When schema-on-read wins:** heterogeneous collections (many object types where one-table-per-type is impractical), and data whose structure is dictated by external systems you do not control and which may change without warning. **When schema-on-write wins:** when all records share a structure, the schema documents and enforces it, and violations are caught at the boundary instead of in a customer's page render.
+
+### Data Locality and Document Size Limits
+
+A document database stores a document as one continuous encoded string (JSON, XML, or binary variants such as BSON). If your application loads the whole document to render a page, one sequential read serves it. If the same data is shredded across four tables, four index lookups—and potentially four sets of disk seeks—reassemble it.
+
+The locality advantage is symmetric with its failure mode:
+
+- The database loads the **entire document** even when you need one field of a large document.
+- Any update **rewrites the entire document**; only size-preserving edits can happen in place. Growing a document may even force it to move.
+
+Hence the standing operational advice for document stores: keep documents small, and avoid frequent small updates to large documents. Neither limit applies to a normalized relational row update, which touches a few dozen bytes.
+
+Crucially, **locality is not the document model's exclusive property**. Google Spanner lets a schema declare that a child table's rows are *interleaved* within a parent table, giving relational data the same locality without giving up joins or an explicit schema. Oracle's multi-table index cluster tables and the column families of Bigtable-derived systems (HBase, Accumulo, Cassandra's wide-column heritage) pursue the same goal: co-locating data that is read together. Locality is a storage-engine decision, not a data-model religion—the next module, [storage and retrieval](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines), shows how engines implement it.
+
+### Access Patterns Decide the Model
+
+Structure, in the end, is not the decider—*use* is. The right questions:
+
+1. **Is the data a tree of one-to-many relationships, loaded all at once?** Document model. Relational shredding of a naturally document-shaped structure produces cumbersome schemas and application code.
+2. **Do you need many-to-many relationships and joins?** Relational model, or a document database whose join support you have tested.
+3. **Do you need to reference a nested item directly** ("position 9831", not "the second position of user 251")? Relational: every row has an ID; nested items inside documents do not.
+4. **Does the user reorder items?** Drag-and-drop lists (to-do apps, issue trackers) map naturally onto a JSON array. SQL has no standard ordering primitive for this, so engineers resort to integer sort columns (renumbering on insert), linked-list tricks, or fractional indexing—workable, but visibly a workaround.
+5. **Is the collection heterogeneous or externally dictated?** Schema-on-read wins.
+
+### Convergence: The Models Grow Toward Each Other
+
+Document databases and relational databases began as opposites; today each has absorbed the other's flagship feature:
+
+- **Relational databases gained documents:** PostgreSQL (JSONB with indexing and query operators), MySQL (JSON type and functions), SQL Server, Oracle, and IBM Db2 all store, index, and query JSON inside a relational schema. Codd's original 1970 paper had even sketched this—his "nonsimple domains" allowed a row value to be a nested relation.
+- **Document databases gained relational machinery:** MongoDB, Couchbase, and RethinkDB added joins (`$lookup`), secondary indexes, and declarative query languages.
+
+For application developers this convergence is the happy ending: a relational database with JSON columns is a **hybrid** in which one schema holds both normalized tables and flexible document sections—the many-to-many core plus the tree-shaped edges, without running two systems. The companion lesson [SQL vs. NoSQL](/courses/system-design/03-databases/sql-vs-nosql) in the system design course treats this hybrid as the practical default for new applications.
+
+## Practical Worked Examples
+
+<Calculation title="Update amplification: rewriting documents vs. rows" summary="A 2 KB document pays about 35x write amplification over a 60-byte row update">
+Scenario: users 'like' a product; the like count must increment.
+Document model: the counter lives inside a 2 KB product document
+  that also holds description, images, specs, reviews metadata.
+  Each increment rewrites the full document: 2,048 bytes of write
+  traffic for a 1-byte logical change.
+Relational model: likes live in a counter row (or a likes table).
+  The update touches roughly 60 bytes of index and row data.
+
+Throughput comparison on a modest 50 MB/s sustained write budget:
+  Document model: 50 MB/s / 2 KB = ~25,000 increments/sec ceiling
+  Relational row: 50 MB/s / 60 B = ~833,000 increments/sec ceiling
+
+Same arithmetic, read side: fetching ONE product title
+from a 2 KB document reads 2 KB; a 40-byte title column reads 40 bytes.
+</Calculation>
+
+<WorkedExample title="The name-split migration, three ways, on 40 million rows">
+Plan 1 (schema-on-write, eager): ALTER TABLE adds the column instantly; the bulk UPDATE rewrites 40M rows. At a well-tuned 20,000 rows/sec that is about 33 minutes of heavy I/O — done once, in a maintenance window or via an online migration tool; afterwards every reader sees one uniform format.
+Plan 2 (schema-on-read, lazy): new documents carry both fields; readers shim old documents at runtime. Zero migration cost; every reader carries compatibility code forever; testing must cover two formats.
+Plan 3 (relational, lazy backfill): add the nullable column (instant), backfill in batches of 100,000 during off-peak hours (400 batches), and let readers fall back to the name field until its batch completes. You keep the explicit schema and dodge the one giant UPDATE.
+Plan 3 is usually the production answer: it shows the regimes are a spectrum, not a binary.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Choosing a model for a new service—say, a recipe application where each recipe has ingredients, steps, and user comments:
+
+1. **Inventory relationships.** Recipe → steps and ingredients: one-to-many, always loaded together, user-reorderable. Recipe → comments: one-to-many but *unbounded*. Recipe ↔ tags: many-to-many. User ↔ recipes (favorites): many-to-many.
+2. **Match structures.** Steps and ingredients are tree data with ordering — document-shaped, embedded. Comments are unbounded — separate documents/rows referencing the recipe. Tags and favorites — join tables or references.
+3. **Pick a platform.** A relational schema with a JSON column for steps satisfies everything with joins for tags and favorites; a document database satisfies it with `$lookup`-style references for tags. Both work; the access patterns declared the structure, and the platform choice reduced to operational preference.
+4. **Document the schema either way.** If you use schema-on-read, write the schema down (JSON Schema, an application-level validator) — implicit schemas still need documentation and tests.
+
+```mermaid
+flowchart TD
+  Q1{"Tree of one-to-many, loaded whole?"} -->|Yes| Q2{"Lists bounded and small?"}
+  Q2 -->|Yes| DOC["Document model (or JSON column)"]
+  Q2 -->|No| REF["Separate tables / referenced documents"]
+  Q1 -->|No| Q3{"Many-to-many + joins needed?"}
+  Q3 -->|Yes| REL["Relational model"]
+  Q3 -->|No, everything connects to everything| GRAPH["Graph model (next lesson)"]
+```
+
+The flowchart is a heuristic, not a law; the convergence section means the boxes overlap in modern systems.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="The three recurring debates, condensed."
+  headers={["Dimension", "Schema-on-write / relational", "Schema-on-read / document"]}
+  rows={[
+    ["Bad data", "Rejected at the boundary by the database", "Accepted silently; fails in a reader, possibly far from the cause"],
+    ["Format change", "Migration (fast ALTER, slow bulk UPDATE, online tools exist)", "Write new format, shim old documents in every reader"],
+    ["Whole-object read", "Multiway join", "One lookup, best locality"],
+    ["Small-field update", "One row rewrite", "Entire document rewrite (update amplification)"],
+    ["Heterogeneous data", "Painful; one table per type or sparse columns", "Natural; documents vary freely"],
+  ]}
+/>
+
+The operational consequences follow from the table: schema-on-write systems concentrate change cost in migrations (planned, visible, reviewable) while schema-on-read systems distribute it across readers (unplanned, invisible until a bug). Neither is free; the difference is *when* you pay and *who* notices.
+
+## Real-World Engineering Context
+
+- **PostgreSQL JSONB** (since 9.3/9.4 era) gives a relational engine a binary JSON type with GIN indexes and a rich operator set; many production systems store flexible third-party API payloads in JSONB columns while keeping their relational core—verified feature, widely adopted.
+- **Google Spanner** implements interleaved tables for locality inside a relational, globally distributed schema (documented in the Spanner OSDI 2012 paper); **Oracle** offers multi-table index cluster tables; **HBase and Accumulo** inherit column families from Bigtable. These are verified, shipping implementations of "locality without documents".
+- **MongoDB's `$lookup`** (since 3.2) and Couchbase's N1QL bring joins and SQL-like declarative querying to document databases; MongoDB also supports schema validation rules on collections—an explicit schema layer for a document store, which rather proves the convergence point.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="'Schemaless means no schema to think about'">
+The schema moved into your code, it did not vanish. When the implicit schema changes, every consumer must be audited, exactly as with an explicit one. Teams that treat schema-on-read as 'no modeling work' discover their implicit schema only when a reader throws in production.
+</Warning>
+
+<Warning title="Giant documents with hot fields">
+Putting a frequently-updated counter (likes, view counts) inside a large multi-kilobyte document forces a full-document rewrite per increment — write amplification that can dominate your database's I/O budget. Keep hot, small, fast-changing values in their own rows or documents; keep big cold blobs out of the hot path.
+</Warning>
+
+## Failure Scenarios
+
+1. **The unbounded embedded array.** A team embeds order line items in a customer document, then a business account accumulates 15,000 orders. Reads slow (the whole document loads), writes slow (every line-item append rewrites megabytes), and replication lag grows because each update ships the entire document. Detection: document-size metrics and update-duration percentiles. Recovery: move line items to their own collection/table keyed by customer ID; embed only a bounded summary.
+2. **The forgotten reader during a schema-on-read change.** A new event type with renamed fields is deployed; one internal analytics job still reads the old field name and silently emits zeros. Detection: end-to-end data-quality checks on consumed fields, not just producers. Recovery: add a contract test enumerating every consumer's expected fields, and version the format explicitly rather than relying on convention.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A 4 MB product document contains a view counter that increments 500 times per second. Which change most directly fixes the write-amplification problem?"
+  options={[
+    "Increase the document cache size so reads stay fast",
+    "Move the counter to its own small row or document and update that instead",
+    "Batch counter increments into a nightly job",
+    "Compress the document encoding to reduce rewrite bytes",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Answer: move the counter to its own small row or document.</strong></p>
+    <p>The pathology is that each increment rewrites the entire 4 MB document—thousands of bytes written per one-byte logical change, times 500 writes/sec, which saturates I/O and inflates replication traffic. Extracting the hot field into a tiny record makes each update touch ~60 bytes instead of 4 MB. Option A treats a symptom (read latency) and not the cause; option C destroys the counter's freshness, which is the feature; option D reduces the constant factor but leaves the amplification and the per-update rewrite of cold data intact.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain why 'the database enforced no schema' is a misleading complaint against document databases, and what the accurate statement is instead."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>It is misleading because it implies no structure exists. In reality the <strong>reading code assumes a structure</strong>; the database simply declines to verify it. The accurate statement is: the schema is <strong>implicit and interpreted on read</strong> (schema-on-read) rather than explicit and enforced on write (schema-on-write).</p>
+    <p>The practical consequence is where errors surface. A schema-on-write database rejects a malformed record at the boundary, at write time, with the offending producer in the stack trace. A schema-on-read database accepts it, and the failure appears later, in some reader, possibly far from the cause—which is why implicit schemas still need documentation, validators, and consumer contract tests.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You must add a middle-name field to 40 million user records during business hours, with zero downtime, and your team uses PostgreSQL. Sketch the migration and justify why it beats a single bulk UPDATE."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Step 1:</strong> <code>ALTER TABLE users ADD COLUMN middle_name text;</code> — in modern PostgreSQL, adding a nullable column without a default is a fast catalog-only change; no rows are rewritten.</p>
+    <p><strong>Step 2:</strong> backfill in batches (for example 100,000 rows per transaction keyed on primary key ranges), scheduled off-peak, so the database never holds long locks or saturates I/O during business hours.</p>
+    <p><strong>Step 3:</strong> readers treat NULL as 'no middle name' until its batch lands — and once the backfill completes, the fallback branch can be deleted.</p>
+    <p><strong>Why it beats one bulk UPDATE:</strong> a single <code>UPDATE users SET ...</code> over 40M rows is one enormous transaction — heavy I/O, long-running locks blocking other writers, WAL pressure, and replication lag spikes. The batched approach distributes the same total work into small, interruptible, throttled units while keeping the schema explicit the whole time. (Tools such as <code>pgroll</code> or <code>pt-online-schema-change</code> for MySQL automate this pattern.)</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Schema-on-write enforces structure at the boundary and pays for changes in migrations; schema-on-read accepts anything and pays in per-reader compatibility code—neither is 'schemaless', both are schemas with different enforcement points.
+- The classic name-split change can be done eagerly (one bulk rewrite), lazily (reader shims), or as a hybrid (nullable column plus batched backfill)—the regimes are a spectrum.
+- Document locality accelerates whole-object reads but taxes small-field updates with **full-document rewrites**: keep documents small and keep hot counters out of large documents.
+- **Access patterns decide the model**: tree-shaped whole-loaded data favors documents; joins and direct references to nested items favor relational; reorderable user data favors JSON arrays.
+- The models are **converging**: relational JSON columns (PostgreSQL JSONB, MySQL JSON) and document-database joins (`$lookup`) make the hybrid relational-plus-documents design the practical default.
+</KeyTakeaways>

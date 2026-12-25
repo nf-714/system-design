@@ -1,0 +1,365 @@
+---
+title: "Distributed Transactions: 2PC, 3PC, and When to Prefer Sagas"
+description: "Understand what it takes to commit atomically across shards and services: two-phase commit mechanics and its blocking coordinator problem, why three-phase commit still fails, and when sagas, Spanner-style consensus, or Percolator-style designs are the better answer."
+module: "05-distributed-systems"
+order: 13
+difficulty: "advanced"
+readingTime: 18
+prerequisites: ["consensus-fundamentals", "transactions-and-acid", "partitioning-and-sharding"]
+tags: ["distributed-systems", "two-phase-commit", "three-phase-commit", "xa", "sagas", "spanner", "truetimetime", "blocking"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- State the **distributed atomic commit problem** precisely and why single-database ACID does not transfer across shards and services.
+- Walk through **two-phase commit (2PC)** mechanics—prepare, vote, commit/abort— including write-ahead-log roles, lock hold windows, and the coordinator's decision record.
+- Analyze **2PC's failure modes**: coordinator failure leaving participants **blocked and in-doubt**, lock amplification, and throughput collapse—and explain why **3PC** attempts to remove blocking yet still fails under partitions.
+- Decide **when to prefer sagas** over atomic commit, using the availability/latency/isolation trade-off rather than habit.
+- Describe how real systems ship distributed transactions today: **XA**, **Google Spanner** (Paxos groups + TrueTime), and **Percolator**-style batch systems.
+
+## Introduction
+
+A single database gives you atomic commit for free, sort of: one process, one log, one lock manager, one recovery routine. The moment one logical transaction must write data in two places—a shard here and a shard there, or an inventory service and a payment service—that comfort evaporates. Machine A can crash after committing while machine B is still deciding; the network can lose exactly the message that carried the verdict; there is no shared log to replay. **Distributed transactions** are the discipline of making "all nodes commit or none do" survive these failures without lying about the outcome.
+
+The canonical protocol is **two-phase commit (2PC)**, and it is simultaneously indispensable and widely disliked: it is the only way to get true atomicity across heterogeneous systems, and it is also a availability- and latency-hungry design that blocks under precisely the failure conditions you built it for. This lesson dissects 2PC's mechanics honestly, sketches why **3PC** does not fix it (and why nobody uses 3PC), and frames the decision the rest of the module keeps returning to: strong coordination versus [sagas](/courses/system-design/05-distributed-systems/saga-patterns), where correctness comes from compensations rather than from holding locks while everyone agrees.
+
+This lesson builds directly on [Consensus Fundamentals](/courses/system-design/05-distributed-systems/consensus-fundamentals)—quorums, terms, and FLP-style reasoning reappear when we discuss making the coordinator itself fault-tolerant—and on the local ACID guarantees from [Transactions and ACID](/courses/system-design/03-databases/transactions-and-acid).
+
+## The Problem Before the Solution
+
+An order-placement flow must do three things as one unit of work: reserve one unit of SKU `A-88` in the inventory service (a separate database), debit $42 from the customer's wallet (a third database), and mark the order confirmed. Every database involved runs perfectly. Now consider the executions the network permits:
+
+1. Inventory commits the reservation, the wallet debits the balance, and then the order service crashes before confirming the order. The customer is out $42 for an order that does not exist.
+2. The wallet debit commits but the inventory reservation fails (item sold out). The customer is out $42 with nothing reserved.
+3. The order service sends the debit, gets a timeout (the wallet had actually committed), retries, and debits twice—the duplicate-write problem from [Idempotency](/courses/system-design/05-distributed-systems/idempotency), but at transaction granularity.
+
+The temptation is to "just use a transaction." But there is no transaction to use: `BEGIN ... COMMIT` is scoped to one database's log. Stretching a database transaction across three systems requires a protocol in which all participants reach a *single* verdict—commit or abort—despite crashes and lost messages, and in which no participant can be left having committed while a sibling aborted. That protocol is 2PC, and every one of its costs flows from one hard rule: **a participant that has promised to commit may not unilaterally change its mind.**
+
+## First-Principles Explanation
+
+### The Atomic Commit Problem, Stated Precisely
+
+Given `N` participants (each controlling its own durable log and locks) and one coordinator, the protocol must guarantee:
+
+- **Atomicity:** all participants commit or all abort—no mixed outcomes, ever, in any crash pattern.
+- **Durability:** a committed decision survives any subsequent crash (decisions are forced to disk before being reported).
+- **Non-blocking progress when possible:** if nothing fails, the transaction finishes quickly.
+
+The honest impossibility lurking here: **atomic commit with a single coordinator cannot be non-blocking under coordinator failure.** A participant that has voted "yes" and then hears nothing cannot distinguish "coordinator crashed before deciding (so I may abort)" from "coordinator crashed just after deciding commit (so I must eventually commit)." Committing alone risks atomicity; aborting alone risks atomicity. It must wait for the coordinator's recovery. Every design below is an argument with this fact.
+
+### Two-Phase Commit Mechanics
+
+**Phase 1: prepare (vote).** The coordinator writes a `prepare` record for the transaction into its own log (in XA terms, the transaction enters the `IN-DOUBT` state), then sends `PREPARE` to each participant. Each participant, on receiving `PREPARE`:
+
+1. Flushes enough of its own WAL (undo and redo information) to guarantee that it can *either* commit or roll back after any subsequent crash—this is the crucial durability step.
+2. **Locks remain held**: the participant's write locks (row locks on the reserved SKU row, the debited wallet row) are *not released* and *not yet committed*—it enters a **prepared** state where it has surrendered its right to unilaterally decide.
+3. Replies `YES` (can commit) or `NO` (must abort).
+
+**Phase 2: commit or abort.** If *all* participants voted `YES`, the coordinator force-writes a `COMMIT` decision record to its own log, sends `COMMIT` to everyone, and each participant applies and releases locks, replying `ACK`. If *any* participant voted `NO` (or a participant was unreachable and timed out), the coordinator writes and broadcasts `ABORT`, and everyone rolls back.
+
+Two subtleties carry all the correctness:
+
+- **A `YES` vote is a binding promise.** Once prepared, a participant must be able to commit at any future time, after any crash, purely from its own log. That is why prepare flushes the WAL first. If a participant crashes after voting yes, its recovery routine finds the prepared transaction in its log and *must* recover into the prepared state again—still waiting for the verdict, not aborting.
+- **The coordinator's decision record is the source of truth.** Commit is decided the moment the coordinator's `COMMIT` record is durable. If the coordinator crashes after writing that record, recovery must relay the decision to any participant that asks. This is why the coordinator's log must be replicated if the coordinator is not itself a single point of failure—which is exactly the point where consensus re-enters.
+
+### Coordinator Failure and the Blocking Problem
+
+Watch the failure that defines 2PC's reputation. Say participants `P1` and `P2` both voted `YES` and are prepared. The coordinator crashes *before* writing its decision record.
+
+- `P1` holds locks on the inventory rows, in the prepared state. It cannot abort (the decision might have been commit). It cannot commit (the decision might have been abort). It is **in-doubt**: blocked, holding locks, for as long as the coordinator is down.
+- Every transaction that subsequently touches those rows queues behind `P1`'s locks. If the coordinator is down for an hour, related inventory and wallet rows are effectively frozen for an hour—*availability of unrelated transactions collapses because of one in-doubt transaction*.
+- If the coordinator *never* recovers (disk lost), the participants are stuck forever; an operator must intervene with a heuristic decision (XA systems call this *heuristic completion*: manually forcing commit or abort), which can violate atomicity if the operator guesses differently on different nodes.
+
+The blocking is not an implementation flaw; it is a theorem-shaped consequence of the atomicity contract. The only structural fixes are (a) make the coordinator highly available by replicating it with consensus, or (b) weaken the contract—which is what 3PC attempts and what sagas do more radically.
+
+<Callout type="info" title="Consensus and 2PC Are Different Problems">
+Do not confuse the two: consensus agrees on one value among equal peers (any node may propose), while atomic commit needs all participants' unanimous promise. But they compose: a coordinator backed by a Raft/Paxos group (as in Spanner's two-phase commit over Paxos-replicated participants) turns the coordinator from a single point of blocking into a highly available service—the decision record survives coordinator crashes, and in-doubt participants always have a live decision server to ask. The cost is that every phase message is now a quorum write.
+</Callout>
+
+### Three-Phase Commit: The Sketch and Why It Still Fails
+
+**3PC** adds a `PRE-COMMIT` phase: after all votes are `YES`, the coordinator broadcasts "get ready to commit" (`PRE-COMMIT`), and only after receiving acknowledgments does it send the final `COMMIT`. The idea: participants can now distinguish "the coordinator definitely decided commit (I saw pre-commit)" from "the coordinator may not have decided," so a crashed coordinator no longer blocks progress—survivors can *derive* the decision from each other's state (that is the design intent: a state machine with no ambiguous middle state).
+
+The reason 3PC is essentially unused: its non-blocking property depends on **synchronous communication with bounded delays**. Under an asynchronous network or a partition, the same derivation logic can split: one group of participants concludes "commit" (they saw pre-commit) while another concludes "abort" (they saw nothing)—a direct violation of atomicity, which is worse than blocking. 2PC chose safety (block) over liveness; 3PC trades a theorem-shaped hole in safety for better liveness under assumptions real networks do not make. The industry verdict: **2PC with a consensus-replicated coordinator** dominates 3PC in practice—you get liveness back without ever risking a mixed outcome.
+
+### When to Prefer Sagas
+
+2PC is the right tool when you need *isolation*—no intermediate states visible—across systems that can afford coordinated blocking: financial ledgers within one organization's trust domain, multi-shard updates inside a single database product, booking systems with hard inventory invariants. It is the wrong default when:
+
+- **Transactions are long-lived** (minutes or hours): holding locks for that duration under 2PC collapses throughput.
+- **Participants are heterogeneous services you do not control**: most third-party APIs cannot hold a prepare promise.
+- **Availability outweighs isolation**: the business prefers "eventually consistent with compensation" over "blocked rows during failures."
+
+In those cases the right design is the [Saga pattern](/courses/system-design/05-distributed-systems/saga-patterns): a sequence of local transactions, each committed immediately, with compensating transactions that semantically undo earlier steps if a later one fails. Sagas give up isolation (intermediate states are visible) in exchange for availability and long-running suitability—the atomicity is *semantic* (compensations reverse effects) rather than *physical* (locks prevent intermediate states). The two designs bracket the same trade-off space: 2PC pays locks and blocking for isolation; sagas pay anomaly handling and compensation logic for availability.
+
+## Practical Worked Examples
+
+<Calculation title="2PC Latency Budget with fsyncs" summary="Atomic commit costs at least 2 coordinator log forces plus per-participant WAL forces">
+Setup: order coordinator C, participants P1 (inventory shard) and
+P2 (wallet shard). Coordinator and participants on separate hosts.
+WAL fsync = 5 ms everywhere. Network RTT = 2 ms. All message
+round-trips are sequential (worst case).
+
+Phase 0 (coordinator log): PREPARE record fsync     =  5 ms
+Phase 1: send PREPARE to P1 and P2 (parallel)      =  2 ms
+  P1 fsyncs prepared WAL                            =  5 ms
+  P2 fsyncs prepared WAL                            =  5 ms
+  replies return (parallel)                         =  2 ms
+Phase 2 decision: COMMIT record fsync on C          =  5 ms
+  send COMMIT to P1, P2 (parallel)                  =  2 ms
+  P1/P2 apply + fsync commit record                 =  5 ms
+  ACK return                                        =  2 ms
+Total                                               = 33 ms best case
+  (parallel participants; sequential would be ~47 ms)
+
+Compare single-database local transaction: 1 fsync = 5 ms.
+The distributed transaction costs roughly 6-9x a local commit,
+and every millisecond of the prepare window is a millisecond
+of ROW LOCKS HELD on both shards.
+</Calculation>
+
+<Calculation title="What One In-Doubt Transaction Costs a High-Traffic Shard" summary="A single prepared transaction can cascade queues behind its locks">
+Setup: wallet shard processes 2,000 writes/s touching
+random rows; P2 is in-doubt holding a lock on the wallet
+row for user U-4171 for 90 seconds (coordinator down).
+
+Direct effect: writes to U-4171's row block -> those
+transactions stall. Assume U-4171 is an active account
+generating 0.5% of traffic: 2,000 * 0.005 = 10 writes/s
+now queue behind the lock.
+
+Cascade: each stalled write holds a connection; at 90s,
+queued writes = 10 * 90 = 900 transactions (assuming no
+client timeouts yet). Connection pool (max 200) exhausts at
+200 / 10 = 20 seconds. After 20s, ALL wallet traffic on the
+shard fails -- not just U-4171's -- because the pool is
+consumed by waiters on one locked row.
+
+Lesson: the blast radius of in-doubt locks is the product of
+lock duration, traffic on locked rows, and pool sizes; the
+transaction that timed out on the coordinator is rarely the
+one that takes the shard down.
+</Calculation>
+
+<WorkedExample title="Choosing 2PC vs. Saga for Two Real Flows">
+A same-region transfer between two accounts in your own bank's ledger: both shards are yours, the transaction is milliseconds long, and regulators require no intermediate states (a debit without its credit must never be visible). Choose 2PC over the two shards—locks for 30 ms are irrelevant, and isolation is a requirement. The same bank's customer-onboarding flow (create profile, issue KYC check, provision a card with an external vendor, send a welcome email): it spans 20 minutes and a third-party card vendor that cannot hold prepared state. Choose a saga—each step commits locally, a failure triggers compensations (cancel card request, mark profile pending), and intermediate states are acceptable business states. The decision axis is not 'distributed vs. not'—it is transaction duration, participant controllability, and whether intermediate states are tolerable.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Reason through a complete 2PC execution with a mid-protocol coordinator crash and recovery, as an operator would trace it:
+
+1. **Decision point:** the coordinator writes `PREPARE(T1)` to its log and sends prepare to `P1` (inventory) and `P2` (wallet).
+2. **Promises made:** both participants force-write their prepared WAL records (locks pinned) and vote `YES`.
+3. **Crash:** the coordinator dies before writing its `COMMIT`/`ABORT` decision record. Both participants are now in-doubt, holding locks.
+4. **Blocking window:** any transaction touching the reserved SKU row or the wallet row queues; timeouts begin to fire on those clients (they see lock-wait errors, not the in-doubt transaction itself).
+5. **Recovery:** the coordinator restarts and reads its log: it has `PREPARE(T1)` but no decision. In standard 2PC the coordinator must resolve the outcome conservatively—it asks participants for their states; both are prepared (they voted yes and never received a decision), so the coordinator is free to decide `ABORT` (nothing committed anywhere) and force-writes that decision, then relays `ABORT` to both. Locks release; queues drain.
+6. **The fatal variant:** had the coordinator crashed *after* writing the `COMMIT` decision record but before relaying it, recovery finds the decision and must relay `COMMIT`—and participants, still prepared, must commit. This asymmetry is why the decision record is force-written to a *replicated* log in production systems: the moment the decision is durable on a quorum, no coordinator crash can strand the participants.
+7. **Client view:** the client's transaction either succeeded or failed cleanly (assuming recovery completed within the client's patience). What the client must never see is partial application—which is exactly what the blocking preserved.
+
+## Architecture Diagram
+
+The sequence diagram shows both the happy path and the crash window that defines 2PC's blocking behavior.
+
+<ArchitectureDiagram
+  title="2PC: Happy Path, Coordinator Crash, and the In-Doubt Window"
+  caption="A crash after the yes votes but before the decision record strands both participants in the prepared state, holding locks, until coordinator recovery relays the verdict."
+>
+```mermaid
+sequenceDiagram
+  participant C as "Coordinator"
+  participant P1 as "P1: Inventory shard"
+  participant P2 as "P2: Wallet shard"
+
+  Note over C: "Transaction T1 begins"
+  C->>C: "fsync PREPARE(T1) to log"
+  C->>P1: "PREPARE(T1)"
+  C->>P2: "PREPARE(T1)"
+  P1->>P1: "fsync prepared WAL, locks held"
+  P2->>P2: "fsync prepared WAL, locks held"
+  P1-->>C: "YES"
+  P2-->>C: "YES"
+
+  Note over C: "Coordinator crashes BEFORE decision record"
+  Note over P1: "IN-DOUBT: locks held, cannot abort alone"
+  Note over P2: "IN-DOUBT: locks held, cannot abort alone"
+
+  Note over P1: "Writes to locked rows queue behind T1"
+  Note over P2: "Writes to locked rows queue behind T1"
+
+  Note over C: "Coordinator recovers 90s later"
+  C->>C: "Read log: PREPARE only, no decision"
+  C->>P1: "Resolve conservatively: ABORT(T1)"
+  C->>P2: "ABORT(T1)"
+  P1-->>C: "rolled back, locks released"
+  P2-->>C: "rolled back, locks released"
+  Note over P1,P2: "Queues drain; atomicity preserved (all aborted)"
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Failure Behavior
+
+- **Coordinator:** owns the state machine (`PREPARING -> COMMITTING/ABORTING -> DONE`), force-writes decision records, and on recovery must finish or abort every in-doubt transaction before accepting new work. In production, its log is consensus-replicated.
+- **Participants:** on `PREPARE`, flush WAL and enter prepared (locks held); on recovery, re-enter prepared if the log says so, and never decide unilaterally; serve outcome queries to a recovering coordinator.
+- **Timeouts:** participants time out waiting for prepare-vote replies (coordinator aborts if a participant is unreachable); in-doubt waiting has *no* safe timeout—that asymmetry is the blocking problem itself.
+- **Scaling behavior:** 2PC throughput is bounded by the slowest participant in each transaction and by lock-hold amplification; coordinators are usually per-transaction or per-service, and the consensus-replicated coordinator log becomes the throughput ceiling.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Atomic Commit and Its Alternatives"
+  caption="Each design picks a different point on the isolation-availability-latency triangle."
+>
+
+| Design | Atomicity | Isolation (no visible intermediates) | Blocks on Coordinator Failure | Latency per Transaction | Typical Fit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **2PC (single coordinator)** | Guaranteed | Full (locks held) | **Yes—in-doubt locks** | ~2 log forces + 2 RTT rounds | Small numbers of high-value internal transactions |
+| **2PC over consensus (Spanner-style)** | Guaranteed | Full | No (decision log is quorum-replicated) | Quorum writes per phase (highest) | Global databases with money-grade invariants |
+| **3PC** | **Violable under partitions** | Full in theory | No (in theory) | One extra phase | Essentially unused in production |
+| **Sagas (local txns + compensation)** | Semantic (compensations undo) | **None—intermediates visible** | No | Local commit per step | Long-lived flows, heterogeneous services |
+| **Best-effort + idempotency + reconciliation** | Eventual, audited | None | No | Lowest | Systems with reconciliation pipelines (payments between companies) |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified: XA transactions.** The X/Open XA standard implements 2PC between a transaction manager and resource managers; PostgreSQL and MySQL support XA. Operationally famous for `XA RECOVER` sessions hunting in-doubt transactions—the blocking problem is a routine operator experience, which is why many teams disable or avoid XA in high-traffic paths.
+- **Verified: Google Spanner.** Spanner stores data in Paxos groups per tablet and executes distributed transactions with two-phase commit *across those groups*, using TrueTime (GPS/atomic-clock-based bounded clock uncertainty) to assign externally consistent commit timestamps. Spanner is the flagship demonstration that 2PC becomes a production-grade building block when both the coordinator's decision record and the participants are consensus-replicated—and its paper explicitly frames itself around making two-phase commit work at global scale.
+- **Verified: Google Percolator.** Percolator (used for web indexing at Google) implements distributed transactions over Bigtable using client-coordinated two-phase commit with snapshot isolation and a lazy snapshot check—proof that 2PC variants are adaptable to batch workloads where lock-hold windows are long but throughput demands are modest.
+- **Verified: consensus-coordinator synergy.** The pattern "replicate the coordinator's decision log with Paxos/Raft" is exactly how modern NewSQL systems (CockroachDB, TiDB) commit across Raft ranges: each shard's data and each coordinator step is quorum-replicated, inheriting both the safety of 2PC and the fault tolerance of consensus.
+- **Hypothetical for contrast:** the three-service checkout in this lesson's opening is a teaching composite; a real large-scale checkout rarely holds cross-service locks and instead runs a saga (the next lesson's subject), precisely because of the blocking mathematics worked above.
+
+## Code / Pseudocode Example
+
+A minimal participant state machine for 2PC, showing the two rules that carry all the correctness: durable prepared state, and never deciding unilaterally.
+
+```ts
+type TxnState = "ACTIVE" | "PREPARED" | "COMMITTED" | "ABORTED";
+
+class TwoPhaseParticipant {
+  private state = new Map<string, TxnState>();
+
+  /** Coordinator asks: can you commit? Durably promise, or refuse. */
+  prepare(txnId: string, redoLog: Uint8Array): "YES" | "NO" {
+    if (this.state.get(txnId) !== "ACTIVE") return "NO";
+    // The load-bearing step: force the WAL so we can recover into
+    // PREPARED after a crash. Locks on affected rows stay held.
+    walForceWrite({ txnId, state: "PREPARED", redo: redoLog });
+    this.state.set(txnId, "PREPARED");
+    return "YES"; // from here on, only the coordinator's word matters
+  }
+
+  commit(txnId: string): void {
+    // Prepared implies the redo is already durable; apply is local.
+    this.assertState(txnId, "PREPARED");
+    walForceWrite({ txnId, state: "COMMITTED" });
+    applyRedo(txnId);
+    releaseLocks(txnId);
+    this.state.set(txnId, "COMMITTED");
+  }
+
+  abort(txnId: string): void {
+    const s = this.state.get(txnId);
+    if (s === "ACTIVE") { this.rollback(txnId); return; }
+    this.assertState(txnId, "PREPARED"); // a NO-voter would be ACTIVE
+    walForceWrite({ txnId, state: "ABORTED" });
+    applyUndo(txnId);
+    releaseLocks(txnId);
+    this.state.set(txnId, "ABORTED");
+  }
+
+  /** Crash recovery: never invent a decision. */
+  replay(txnId: string): TxnState {
+    const rec = walReadLast(txnId);
+    if (rec?.state === "PREPARED") this.state.set(txnId, "PREPARED"); // in-doubt again
+    return rec?.state ?? "ACTIVE";
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `prepare` returns a durable promise (`YES`) or a refusal; `commit`/`abort` apply the coordinator's verdict; `replay` reconstructs post-crash state. The `assertState` guards encode the protocol's state discipline—only prepared participants can receive `COMMIT`.
+- **Design rationale:** every transition is force-written to the WAL *before* being acted on, so recovery lands in exactly the state the coordinator expects. `replay` deliberately leaves `PREPARED` transactions prepared—recovering into "abort" would violate atomicity if the coordinator's decision record said commit.
+- **Limitations:** this shows the participant side only; the coordinator's decision record, its recovery protocol, and participant-outcome queries are omitted, as are lock-wait timeouts and the operator-facing in-doubt listing (XA's `XA RECOVER`). The blocking window is fully present by design: a prepared participant simply waits.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming 2PC Is 'Slower 1PC' Rather Than a Different Contract">
+2PC is not a performance tax on ordinary transactions; it is a different *contract*: participants surrender unilateral abort rights in exchange for a global verdict. Everything painful about it—locks held through the vote, the in-doubt window, coordinator recovery—is the price of that contract, not incidental overhead to be optimized away.
+</Warning>
+
+<Warning title="Adding a Timeout to the In-Doubt Wait">
+Timing out a prepared transaction and aborting it unilaterally is the classic atomicity violation: the coordinator may have decided (and relayed) commit while you were timing out. The in-doubt wait is unbounded by design; the correct fixes are a consensus-replicated coordinator (so the wait is always answerable) or protocol-level redesign (sagas), never a unilateral guess.
+</Warning>
+
+- **Putting a third-party API inside a 2PC transaction:** an external payment provider will not hold prepared WAL for you; if it cannot participate in prepare/commit, it is not a participant—it is a saga step (or an idempotency-keyed call), and pretending otherwise produces "committed" transactions with external side effects outside the atomic boundary.
+- **Choosing 3PC because 'it removes blocking':** the non-blocking property assumes bounded message delays; under partitions/asynchrony, 3PC can produce mixed commit decisions—violating the one guarantee 2PC exists to provide. The production answer to blocking is a replicated coordinator, not an extra phase.
+- **Confusing consistency across shards with consistency across services:** 2PC over your own shards gives you genuine ACID isolation; 2PC-like flows across independently owned services usually cannot (their schemas, upgrade schedules, and SLAs are not jointly controlled), which is why cross-organization flows standardize on effectively-once + reconciliation, not atomic commit.
+
+## Failure Scenarios
+
+1. **Coordinator disk loss with prepared participants:** the decision record is gone forever; participants cannot resolve unilaterally without risking atomicity. **Recover:** reconstruct the verdict from participant logs and any downstream side effects; if the decision is unrecoverable, operators perform heuristic completion knowing a mixed outcome is possible. **Prevent:** replicate the coordinator's log (consensus) so the decision is never a single disk.
+2. **Participant crash in prepared state:** it recovers into prepared (from its WAL) and waits—correct, but the locks it holds were re-acquired at recovery and remain held until the verdict arrives. **Detect:** in-doubt listing per participant (`XA RECOVER`); **recover:** query the coordinator's (replicated) decision service.
+3. **Lock cascade from one in-doubt transaction (worked above):** a single prepared row starves a connection pool, taking an entire shard's availability down with it. **Detect:** lock-wait histograms and in-doubt counts as first-class metrics. **Recover:** resolve in-doubt transactions *first*—restarting the shard re-acquires the same locks from the WAL and restarts the same cascade.
+4. **Slow participant stretches prepare windows:** the whole transaction waits for the slowest vote, multiplying everyone's lock-hold time. **Recover:** participant health gating (do not enlist a struggling service in distributed transactions—fail fast, the [Circuit Breakers](/courses/system-design/05-distributed-systems/circuit-breakers) pattern applied to enlistment), and per-participant prepare timeouts that abort the transaction rather than waiting indefinitely.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="In a 2PC execution, both participants have voted YES. The coordinator crashes before writing any decision record, and remains down for one hour. What are the participants allowed to do during that hour, and why?"
+  options={[
+    "Abort after a 30-second timeout, because the coordinator's silence implies abort",
+    "Commit after a 30-second timeout, because all votes were YES",
+    "Neither abort nor commit: they must hold locks in the prepared state until the coordinator's decision becomes available, because either choice could violate atomicity",
+    "Split: the participant that voted first may commit, the second must abort",
+  ]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: C.</strong> A prepared participant has made a durable promise and surrendered its right to decide. The coordinator's crash before the decision record means the verdict genuinely does not exist yet—both commit and abort are still possible futures. Aborting unilaterally breaks atomicity if the coordinator recovers with a commit decision (as in the crash-after-decision variant); committing unilaterally breaks atomicity if the coordinator would have aborted (say, because a third participant voted NO). The only safe state is prepared-and-waiting, holding locks—the blocking behavior is the price of the safety guarantee.</p>
+    <p>Options A and B are the same mistake in opposite directions: inventing a decision from silence. Option D has no basis in the protocol at all. The production fixes for the wait itself are a consensus-replicated coordinator decision log (the wait is always answerable) or a different protocol (saga) where no participant ever promises without a verdict.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain why three-phase commit's extra PRE-COMMIT phase removes the blocking window in an idealized synchronous network, and why that guarantee evaporates under partitions—making 3PC effectively unused in production."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>3PC's insight is to eliminate the ambiguous middle state. In 2PC, a prepared participant cannot tell 'coordinator decided commit' from 'coordinator decided nothing.' 3PC adds an explicit pre-commit broadcast: a participant that receives PRE-COMMIT knows the decision is <em>commit</em> (all votes were yes and the coordinator committed to that outcome); a participant still in the prepared-but-not-precommit state knows the decision cannot have been commit. When the coordinator crashes, survivors can query each other's phase and derive the verdict deterministically—no blocking, in a network where messages either arrive or fail cleanly within a known bound.</p>
+    <p>Under partitions and unbounded delays, the derivation splits: participants reachable from the pre-commit broadcast conclude 'commit must proceed,' while partitioned-away participants conclude 'no decision—abort.' A partition heals into a mixed outcome—precisely the atomicity violation 2PC never permits. In other words, 3PC trades 2PC's safe-but-blocking behavior for liveness that is conditional on synchrony assumptions real networks do not honor. Since a consensus-replicated coordinator already removes the blocking window without ever risking mixed outcomes, the production path is '2PC + replicated coordinator,' leaving 3PC as a textbook detour.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your platform has two flows: (1) a same-region inter-account ledger transfer inside your own sharded database, completing in under 50 ms; (2) a subscription flow that creates an account, calls a third-party card issuer over their API, provisions entitlements, and sends emails—total duration about 15 minutes. Which flows warrant 2PC, and what should the other flow use instead?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Flow 1 (ledger transfer): 2PC is appropriate.</strong> Both shards are under your control and can hold prepare promises; the transaction is milliseconds long, so the lock-hold window is negligible; and the invariant is hard—money that leaves one account must appear in the other with no visible intermediate state. Two-phase commit across the two shards (or a consensus-native database that commits across ranges for you, CockroachDB/Spanner-style) is exactly the right tool.</p>
+    <p><strong>Flow 2 (subscription): a saga.</strong> The third-party card issuer cannot participate in prepare/commit—it will not hold prepared WAL state for 15 minutes on your behalf—so a true atomic boundary across all four steps is impossible to construct. And holding your own locks for 15 minutes would collapse throughput. The saga design commits each step locally, tracks overall state, and compensates on failure (cancel the card, revoke entitlements, mark the account pending); intermediate states ('card requested, entitlements pending') are legitimate business states. This is the classic duration-and-controllability test: 2PC for short, controlled, isolation-critical work; sagas for long, heterogeneous, intermediate-state-tolerant work.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Distributed atomic commit requires a protocol because there is no shared log: 2PC's prepare phase makes participants durably promise to abide by a verdict they have not yet seen, holding locks while they wait.",
+    "2PC's coordinator is its structural weakness: a crash between the yes votes and the decision record strands every prepared participant in-doubt—blocked, holding locks, until the coordinator's recovery—collapsing availability for unrelated transactions behind those locks.",
+    "The in-doubt wait cannot be safely timed out: aborting or committing unilaterally can produce mixed outcomes, the exact atomicity violation the protocol exists to prevent; the production fix is a consensus-replicated coordinator decision log.",
+    "3PC's extra pre-commit phase removes blocking only under bounded-delay synchrony; under partitions it can derive conflicting decisions across participant groups, which is why it is essentially unused—'2PC plus a replicated coordinator' dominates it.",
+    "Real systems: XA ships 2PC to databases (and its in-doubt recovery sessions to operators); Spanner runs 2PC across Paxos-replicated participant groups with TrueTime-bounded timestamps; Percolator adapts two-phase commit for long-running batch transactions over Bigtable.",
+    "Choose 2PC when transactions are short, participants are controllable, and isolation is required; choose sagas when transactions are long-lived, participants are heterogeneous, and intermediate states are tolerable—the next lesson builds the saga machinery.",
+  ]}
+/>

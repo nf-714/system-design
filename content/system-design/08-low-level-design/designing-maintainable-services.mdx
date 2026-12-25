@@ -1,0 +1,479 @@
+---
+title: "Designing Maintainable Services"
+description: "Turn low-level design craft into service architecture: explicit module contracts, dependency injection, configuration and feature flags, graceful degradation, typed error taxonomies, and testable seams—demonstrated with a full refactor of a tangled service."
+module: "08-low-level-design"
+order: 9
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["solid-principles", "interfaces-and-abstractions", "composition-vs-inheritance", "circuit-breakers"]
+tags: ["service-design", "module-boundaries", "dependency-injection", "feature-flags", "error-handling", "graceful-degradation", "testability"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Draw **module boundaries** around a service so each module owns one contract, one reason to change, and one folder.
+- Apply **dependency injection** in TypeScript without a framework—constructor-injected ports plus a single composition root.
+- Centralize **configuration and feature flags** into validated, typed objects instead of scattered `process.env` reads.
+- Design **graceful degradation**: timeouts, fallbacks, and partial responses that keep the main flow alive when dependencies misbehave.
+- Build an **error taxonomy** with typed failures that distinguish transient from permanent errors, mapping each to a correct caller response.
+- Identify and create **testable seams**—the specific points where a test substitutes behavior without touching production code.
+
+## Introduction
+
+The previous lessons in this module gave you the craft: object-oriented fundamentals, [SOLID principles](/courses/system-design/08-low-level-design/solid-principles), [interfaces and abstractions](/courses/system-design/08-low-level-design/interfaces-and-abstractions), [composition over Inheritance](/courses/system-design/08-low-level-design/composition-vs-inheritance), the [design patterns](/courses/system-design/08-low-level-design/common-design-patterns) that organize behavior, the [class diagrams](/courses/system-design/08-low-level-design/class-diagrams) to model it, [state machines](/courses/system-design/08-low-level-design/state-machines) for lifecycles, and [concurrency](/courses/system-design/08-low-level-design/concurrency-fundamentals) for safe interleaving. This lesson is where the craft cashes out: how do you assemble a *service*—a deployable unit with routes, dependencies, configuration, failures, and tests—so that it stays maintainable for years rather than weeks?
+
+A maintainable service has a recognizable shape regardless of domain. Its logic is a small pure core with infrastructure at the edges. Its modules talk to each other through narrow interfaces that could be printed on one page. Its behavior changes via configuration and flags, not code edits in the hot path. Its failures are values you can switch on, not strings you grep for. And its tests run in milliseconds because every seam a test needs already exists as an injected dependency.
+
+## The Problem Before the Solution
+
+Meet `NotificationService`, a real-world-shaped tangle from a mid-stage SaaS company. It sends push notifications when events happen (invoice paid, subscription expiring, new login). Its single file does all of this:
+
+```ts
+export class NotificationService {
+  async notify(event: string, userId: string) {
+    // 1. Read preferences straight from the DB
+    const prefs = await pg.query("SELECT * FROM prefs WHERE user_id = $1", [userId]);
+
+    // 2. Resolve device tokens via a Redis read, inline
+    const tokens = await redis.smembers(`tokens:${userId}`);
+
+    // 3. Localize the message with a giant switch over event + locale
+    let body: string;
+    switch (event) {
+      case "invoice_paid": body = prefs.rows[0].locale === "de" ? "Rechnung bezahlt" : "Invoice paid"; break;
+      case "sub_expiring": body = prefs.rows[0].locale === "de" ? "Ablaufend" : "Expiring"; break;
+      // ... 14 more cases
+      default: body = event;
+    }
+
+    // 4. Call APNs and FCM directly, with ad-hoc retries
+    for (const t of tokens) {
+      if (t.startsWith("apns_")) {
+        await fetch("https://api.apns.example/push", { method: "POST", body: JSON.stringify({ token: t, body }) });
+      } else {
+        await fetch("https://fcm.example/send", { method: "POST", body: JSON.stringify({ token: t, body }) });
+        if (!false) { /* retry once, always */ await new Promise(r => setTimeout(r, 2000));
+          await fetch("https://fcm.example/send", { method: "POST", body: JSON.stringify({ token: t, body }) }); }
+      }
+    }
+
+    // 5. Errors: throw strings and log inconsistently
+    if (!prefs.rows.length) throw new Error("no prefs " + userId);
+    console.log("sent", event, userId);
+  }
+}
+```
+
+Two years of growth produced these concrete pains:
+
+- **Untestable:** every test needs PostgreSQL, Redis, and both push providers; the suite takes minutes, so nobody runs it locally, so it rots.
+- **Hard failures:** one flaky APNs call rejects the whole `notify`, so a user with three devices gets either all notifications or none.
+- **Config via folklore:** staging keys, rate limits, and retry counts are hardcoded; changing the FCM retry means redeploying.
+- **Errors as strings:** `throw new Error("no prefs " + userId)` is indistinguishable from a transient Redis hiccup; callers respond to both with `500`, so clients retry permanent errors forever.
+- **Concurrency hazards:** the blind "retry once, always" logic re-sends on any failure—including the ones that already delivered—causing duplicate pushes and, per the [concurrency fundamentals](/courses/system-design/08-low-level-design/concurrency-fundamentals) lesson, racing with itself across webhook retries.
+
+The rest of this lesson refactors this service, principle by principle, into a design you could still change three years later.
+
+## First-Principles Explanation
+
+### Module Boundaries and Contracts
+
+A module is a unit of *ownership*: one folder, one purpose, one public contract. The contract is the module's exported interface—types plus function signatures—documented with preconditions and failure modes. Everything behind the contract is replaceable; everything in front of it is a consumer that must not peek inside. The test of a good boundary is the *cost of change*: when product wants German plurals fixed, exactly one module (message composition) should be touched, read, and reviewed.
+
+Boundaries follow the **dependency rule** you met in the SOLID lesson: domain logic owns and defines the ports; infrastructure implements them. Concretely, `NotificationService` should never import `pg`, `redis`, or `fetch`—those are adapter concerns. If you can delete a module's `node_modules` references to every SDK, you have found the domain core.
+
+### Dependency Injection Without a Framework
+
+Dependency injection is just this: a module receives its collaborators from the outside instead of constructing them. Constructor injection is enough in TypeScript—no decorator metadata or container required:
+
+- The **core** (`composeMessage`, `sendNotification`) declares what it needs as small interfaces.
+- The **composition root**—one function in one file at the application's entry point—builds the real implementations and wires them together.
+- The **tests** use the same constructors with in-memory fakes.
+
+The composition root is the only place in the codebase where concrete infrastructure classes are instantiated. That single constraint is what makes the rest of the service testable, and it costs zero dependencies.
+
+### Configuration and Feature Flags
+
+Configuration is any value that operators might want to change without a code edit: connection strings, timeouts, retry counts, feature toggles. The maintainable pattern has three rules:
+
+1. **Read once, validate, freeze.** Parse `process.env` exactly once at startup into a typed object, validate it (fail fast on a missing `FCM_URL`—not at 2 a.m. on the first send), and pass it through injection. Every scattered `process.env.SOMETHING` read is a hidden global dependency and an untestable branch.
+2. **Flags are a variant axis, not scattered booleans.** A flag registry maps flag names to typed resolvers backed by your config service, so a test flips `flags.get("use-fcm-v2")` rather than monkey-patching globals. And beware combinatorics: 5 independent boolean flags yield 32 runtime variants; keep flags orthogonal and expire dead ones, or your test matrix explodes exactly like the boolean soup of the state-machine lesson.
+3. **Default to safe.** Every flag needs a safe default so a config-service outage degrades to yesterday's behavior, not a crash.
+
+### Graceful Degradation
+
+Dependencies fail; the question is what the *user* experiences. Graceful degradation means the main flow survives partial failure by design: an optional dependency fails, and you serve a reduced answer instead of an error. The toolkit, most of which you have already met across this course:
+
+- **Timeouts everywhere** (an unbounded call is a production outage scheduled for your busiest hour).
+- **Retry only transient failures, with backoff and jitter**, and only when the operation is idempotent—the discipline of the [retries lesson](/courses/system-design/05-distributed-systems/retries-and-exponential-backoff).
+- **Circuit breakers** to stop hammering a dying dependency, as covered in [Circuit Breakers](/courses/system-design/05-distributed-systems/circuit-breakers).
+- **Fallbacks with intent:** skip a failed channel and still deliver via another; cache the last good value; send a generic message when personalization fails. Distinguish *degraded success* from *failure*, and make it observable (a metric, a log line) so degradation is visible in dashboards.
+- **Partial success as an explicit result type:** if 2 of 3 devices were reached, return `DeliveredTo2Of3`—not a throw, not a silent log.
+
+### Error Taxonomy and Typed Failures
+
+String errors force callers to guess. A maintainable service has a small, closed taxonomy of typed errors, classified by *what the caller should do next*:
+
+- `TransientError` — retrying may succeed (network timeout, 503). Callers retry with backoff.
+- `PermanentError` — retrying cannot succeed (invalid token, user not found). Callers surface a client error and stop.
+- `RateLimitedError` — retry later, after the indicated delay.
+- `DegradedError` — the operation completed partially; the payload says what was skipped.
+
+In TypeScript, model these as a discriminated union returned from operations (the "errors as values" style) or as typed error classes that a single helper maps to HTTP responses. The mapping at the edge is small and exhaustive: `TransientError -> 503` with `Retry-After`, `PermanentError -> 4xx`, `RateLimitedError -> 429`, `DegradedError -> 200` with a warning header. Note the family resemblance to the state machines lesson: a closed set of variants, exhaustively handled, with illegal combinations unrepresentable.
+
+### Testable Seams
+
+A **seam** is a place where you can alter behavior without editing the code under test. Every constructor-injected port is a seam; so are the clock, the random source, and the config object. The maintainability test is mechanical: to test "what happens when APNs times out", can you cause that *without* network manipulation, environment variables, or `jest.mock` patching module internals? If the answer is yes—inject a `PushChannel` fake whose `send` rejects with `TransientError`—the design is testable. If no, the missing seam is the bug.
+
+<Callout type="info" title="The Core Test of Service Design">
+You should be able to test every business rule of the service—message localization, retry policy, degradation decisions, error mapping—with zero I/O, by feeding plain objects into pure functions and constructor-injected fakes. Everything that remains untestable that way is infrastructure, and infrastructure gets thin adapter tests plus production monitoring.
+</Callout>
+
+## Practical Worked Examples
+
+Graceful degradation is easiest to design with numbers in hand. Suppose the APNs dependency's latency distribution measured in production is: 80% of calls complete under 100 ms, 15% between 100 and 300 ms, and 5% slower than 300 ms (tail up to 2 s).
+
+<Calculation title="Choosing the APNs Timeout and Measuring the Degradation Rate" summary="A 300 ms timeout truncates 5% of calls into the fallback path while capping worst-case fan-out latency">
+Deadline budget: notify() is called from a webhook handler whose
+caller timeout is 1 second. With up to 3 devices per user, worst
+case serial APNs time must stay well under 1 s.
+
+Option A: no timeout:
+  Worst case = 3 calls x 2,000 ms = 6,000 ms -> webhook caller times
+  out, notification status unknown, retries create duplicates.
+  Truncated into fallback: 0% (nothing is ever cut off; everything
+  is allowed to hang).
+
+Option B: 300 ms timeout per device, calls issued in parallel:
+  Worst case = ~300 ms + overhead -> fits the budget with room to spare.
+  Calls cut off at the deadline = 5% (the measured slow tail).
+  Of that 5% tail, most would have completed eventually; these
+  become 'channel degraded' outcomes: skip APNs for that device,
+  mark delivery partial, emit a metric, and let the daily digest
+  email cover the content later.
+
+Blended outcome at 1,000 notifications/day:
+  - Delivered fully: 1,000 x (1 - 0.05) = 950
+  - Degraded (skipped device, content still covered by fallback): 50
+  - Hard failures: 0
+  Compare with Option A's outcome under an APNs brownout: webhook
+  timeouts cascade, retries duplicate sends, and the failure is
+  user-visible rather than silently absorbed.
+</Calculation>
+
+<WorkedExample title="Counting Seams Before and After the Refactor">
+Before the refactor, causing "APNs times out" in a test requires intercepting real HTTPS traffic—so teams skipped the test. The testable behaviors actually covered: zero. After the refactor, the same scenario is one line: `fakeChannel.send = () => Promise.reject(new TransientError("apns down"))`.
+
+Enumerate the seams the refactored service gains: `Preferences` (repo), `TokenResolver`, `PushChannel` per provider, `MessageComposer` inputs (event + locale), `Clock` (retry timing), `Flags` (feature toggles), `Config` (timeouts). Seven seams, all injectable through two constructors. Each seam converts a previously untestable *environmental* scenario into a deterministic unit test, and each one doubles as an operator's control point (swap the FCM adapter, flip a flag, tune a timeout) without code edits in the domain.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Here is the refactor of `NotificationService`, executed as five commits-sized steps:
+
+1. **Extract the pure core.** Move the localization switch into `composeMessage(event, locale, params): MessageBody`—a pure function. No I/O, no classes. Add a table of translations instead of a switch, so a new locale is data, not code.
+2. **Define ports for every dependency.** `Preferences` (a `get(userId)` returning prefs), `TokenResolver`, `PushChannel` (a `send(token, message)` that returns a typed `ChannelResult` or throws from the taxonomy), `Clock`. These interfaces live in the domain folder, named in domain language—the same dependency-inversion move as the SOLID lesson's billing example.
+3. **Classify errors at the adapter boundary.** Each adapter translates raw SDK failures into the taxonomy: an APNs `410 Unregistered` becomes `PermanentError` (delete the token), a socket timeout becomes `TransientError`, an HTTP `429` becomes `RateLimitedError` with the retry-after. The domain never sees a raw `fetch` error again.
+4. **Orchestrate with degradation in the service core.** For each device token: resolve channel, send with a timeout, catch typed errors; `PermanentError` removes the token; `TransientError` retries once (idempotently keyed, per the [Idempotency](/courses/system-design/05-distributed-systems/idempotency) lesson) and then skips with a `DegradedError` marker; the call returns `DeliveredResult` with per-device outcomes. The webhook replies `200` unless *nothing* was deliverable.
+5. **Wire everything at the composition root.** One `buildNotificationService(env)` parses and validates env into a frozen `Config`, constructs adapters with that config, injects them, and returns the service. The route handler becomes four lines: parse input, call the service, map the typed result to HTTP, done.
+
+## Architecture Diagram
+
+<ArchitectureDiagram
+  title="Refactored Notification Service: Ports, Adapters, and the Composition Root"
+  caption="The domain core owns narrow ports; infrastructure adapters implement them; the composition root is the only place where concrete dependencies are constructed."
+>
+```mermaid
+classDiagram
+  class NotificationService {
+    -prefs: Preferences
+    -tokens: TokenResolver
+    -channels: Map~string, PushChannel~
+    -flags: Flags
+    -config: Config
+    +notify(event: DomainEvent, userId: string) Promise~DeliveredResult~
+  }
+
+  class Preferences {
+    <<interface>>
+    +get(userId: string) Promise~UserPrefs~
+  }
+
+  class TokenResolver {
+    <<interface>>
+    +deviceTokens(userId: string) Promise~DeviceToken[]~
+  }
+
+  class PushChannel {
+    <<interface>>
+    +send(token: DeviceToken, message: MessageBody) Promise~ChannelResult~
+  }
+
+  class ChannelResult {
+    <<enumeration>>
+    DELIVERED
+    DEGRADED
+  }
+
+  class MessageComposer {
+    +compose(event: DomainEvent, locale: Locale) MessageBody
+  }
+
+  class PostgresPreferences
+  class RedisTokenResolver
+  class ApnsChannel
+  class FcmChannel
+
+  class Config {
+    +apnsTimeoutMs: int
+    +fcmUrl: string
+    +retryPolicy: RetryPolicy
+  }
+
+  class Flags {
+    <<interface>>
+    +isEnabled(name: string) boolean
+  }
+
+  class PushError {
+    <<enumeration>>
+    TRANSIENT
+    PERMANENT
+    RATE_LIMITED
+  }
+
+  Preferences <|.. PostgresPreferences
+  TokenResolver <|.. RedisTokenResolver
+  PushChannel <|.. ApnsChannel
+  PushChannel <|.. FcmChannel
+  NotificationService --> Preferences
+  NotificationService --> TokenResolver
+  NotificationService --> PushChannel
+  NotificationService --> MessageComposer
+  NotificationService --> Config
+  NotificationService --> Flags
+  PushChannel ..> PushError : throws typed failures
+  NotificationService ..> PushError : classifies outcomes
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities, Flow, and Failure Behavior
+
+- **`NotificationService` (core orchestrator):** owns the workflow—fetch prefs, resolve tokens, compose, fan out, classify—knowing nothing about SQL, Redis, APNs, or FCM.
+- **Adapters (`PostgresPreferences`, `RedisTokenResolver`, `ApnsChannel`, `FcmChannel`):** translate infrastructure reality into domain contracts, including the raw-error-to-taxonomy mapping. Each is independently replaceable and independently testable with a stubbed SDK.
+- **`MessageComposer`:** pure, table-driven localization; adding a locale or event changes data, not control flow.
+- **`Config` + `Flags`:** validated once at startup, frozen, and injected; feature toggles decide channel selection without branching debt inside business logic.
+- **Failure behavior:** a failing APNs degrades that device only; a failing Redis token lookup falls back to last-known tokens from cache; if everything fails, the typed result lets the caller map `DeliveredResult` with zero deliveries to a retryable response, and the circuit breaker on each channel prevents retry storms—the failure containment covered in [Circuit Breakers](/courses/system-design/05-distributed-systems/circuit-breakers).
+
+## Code / Pseudocode Example
+
+The refactored core, condensed:
+
+```ts
+// --- Error taxonomy: classified by what the caller should do next ---
+export type PushErrorKind = "TRANSIENT" | "PERMANENT" | "RATE_LIMITED";
+export class PushError extends Error {
+  constructor(readonly kind: PushErrorKind, readonly retryAfterMs?: number) {
+    super(`push ${kind}`);
+  }
+}
+
+// --- Ports, owned by the domain ---
+export interface PushChannel {
+  readonly name: "apns" | "fcm";
+  send(token: DeviceToken, message: MessageBody): Promise<"DELIVERED">;
+}
+
+export interface Preferences {
+  get(userId: string): Promise<UserPrefs>; // throws PushError(PERMANENT) if absent
+}
+
+export interface TokenResolver {
+  deviceTokens(userId: string): Promise<DeviceToken[]>;
+}
+
+// --- Result: partial success is a value, not a throw ---
+export interface DeliveredResult {
+  delivered: string[];
+  degraded: { token: string; reason: PushErrorKind }[];
+}
+
+// --- The orchestrator: pure seam wiring, typed errors, degradation ---
+export class NotificationService {
+  constructor(
+    private readonly prefs: Preferences,
+    private readonly tokens: TokenResolver,
+    private readonly channels: Readonly<Record<"apns" | "fcm", PushChannel>>,
+    private readonly compose: MessageComposer,
+    private readonly config: { perCallTimeoutMs: number },
+  ) {}
+
+  async notify(event: DomainEvent, userId: string): Promise<DeliveredResult> {
+    const prefs = await this.prefs.get(userId);
+    const message = this.compose.compose(event, prefs.locale);
+    const result: DeliveredResult = { delivered: [], degraded: [] };
+
+    for (const token of await this.tokens.deviceTokens(userId)) {
+      const channel = this.channels[token.platform];
+      try {
+        // Timeout converts hangs into TRANSIENT failures
+        await withTimeout(channel.send(token, message), this.config.perCallTimeoutMs);
+        result.delivered.push(token.id);
+      } catch (err) {
+        const pushErr =
+          err instanceof PushError ? err : new PushError("TRANSIENT");
+        // One failing device never aborts the fan-out
+        result.degraded.push({ token: token.id, reason: pushErr.kind });
+      }
+    }
+    return result;
+  }
+}
+
+// --- The composition root: the ONLY place concrete infrastructure exists ---
+export function buildNotificationService(env: Record<string, string | undefined>) {
+  const config = parseAndValidateConfig(env); // fails fast at boot, not at 2 a.m.
+  const channels = {
+    apns: new ApnsChannel(config.fcmUrl, config.apnsTimeoutMs), // adapter maps raw errors to PushError
+    fcm: new FcmChannel(config.fcmUrl, config.fcmTimeoutMs),
+  };
+  return new NotificationService(
+    new PostgresPreferences(config.pgPool),
+    new RedisTokenResolver(config.redis),
+    channels,
+    new TableMessageComposer(translations),
+    config,
+  );
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `notify` takes a domain event and user ID, returns a `DeliveredResult` that distinguishes delivered from degraded devices; the composition root takes raw env and returns a wired service.
+- **Design rationale:** every `catch` branches on the typed taxonomy rather than on message strings; every collaborator arrives by constructor; the caller (route handler) can exhaustively map `DeliveredResult` and `PushError` kinds to HTTP statuses. The unit-test story is now: fake four interfaces, call `notify`, assert on the result—milliseconds, no containers.
+- **Limitations:** the in-process timeout (`withTimeout`) does not cancel the underlying HTTP request unless the adapter wires an `AbortController`—the seam exists, but each adapter must honor it. The result type as written does not emit metrics; in production the orchestrator should report degraded outcomes to your metrics pipeline so degradation shows on dashboards (the [metrics lesson](/courses/system-design/07-security-reliability/metrics)). And for at-scale fan-out you would eventually push delivery onto a queue with per-user ordering rather than blocking the webhook—but that is a high-level scaling decision, not a low-level one.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="The refactoring techniques in this lesson each buy a specific property at a specific cost."
+  headers={["Technique", "Buys You", "Costs You", "Skip It When"]}
+  rows={[
+    ["Constructor injection + composition root", "Millisecond tests; swappable adapters; explicit dependency graph", "More files; indirection between a bug and its cause", "Never for services; maybe for one-file scripts"],
+    ["Typed error taxonomy", "Exhaustive, reviewable error handling; correct retry vs surface decisions", "Upfront design of the failure model; discipline at adapter boundaries", "Prototypes with no retry or caller-mapping logic"],
+    ["Config objects parsed once", "Fail-fast validation; one place to audit every knob", "A schema layer to maintain", "Trivial tools where defaults never change"],
+    ["Feature flags", "Decouple deploy from release; instant kill switches", "Flag combinatorics (5 flags = 32 variants); dead-flag cleanup debt", "Changes you are happy to deploy-and-pray"],
+    ["Graceful degradation / fallbacks", "Main flow survives dependency brownouts; better user experience", "Silent staleness if degradation is not made observable", "Flows where partial results are more dangerous than errors (payments booking)"],
+    ["Result objects over exceptions", "Partial success expressible; callers cannot forget failure cases", "More verbose call sites than try/catch", "Truly exceptional, unhandleable states (boot failures)"]
+  ]}
+/>
+
+The over-arching trade-off is **directness versus optionality**. A direct service that calls `fetch` inline is easier to *read the first time*; an injected-ports service is easier to *change and test for years*. The whole craft of this module is spending indirection only where change and testing actually demand it—which is why SOLID's advice (wait for the second variant before abstracting) still governs.
+
+## Real-World Engineering Context
+
+- **Verified — Twelve-Factor App:** The Twelve-Factor methodology's third factor ("config stored in the environment") and its store-config-outside-code stance are the industry-standard form of this lesson's "read once, validate, freeze" rule; the pattern's failure mode (scattered env reads, missing validation) is exactly what the refactor fixes.
+- **Verified — Go and NestJS conventions:** Go's standard practice of accepting `*sql.DB`, HTTP clients, and clocks as constructor arguments (visible across the standard library and most open-source Go services) is framework-free DI exactly as taught here. On the TypeScript side, NestJS formalizes the same idea with a DI container and providers—useful at large scale, but the principle precedes the framework.
+- **Verified — feature flags at scale:** Products like LaunchDarkly, and the flag systems inside Facebook (described publicly in their engineering posts on Gatekeeper) and Google, exist because decoupling deploy from release is operationally valuable; their documented struggles with stale flags and combinatorial testing are the cautionary side of this lesson's flag-orthogonality rule.
+- **Verified — errors as values:** Go's explicit `(value, error)` returns, and Rust's `Result` type, are language-level embodiments of the typed-failure taxonomy; TypeScript teams commonly approximate them with discriminated unions (the `never` exhaustiveness trick the state-machine lesson used applies to error unions too).
+- **Teaching contrast:** In interviews, candidates often stop at "I would add a queue." The maintainability answer is more mundane and more valuable: *which module owns retries, what error types cross module boundaries, and how would you test a timeout*—precisely the questions this refactor forces you to answer.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="DI Means a DI Framework">
+No. Dependency injection is the pattern (collaborators arrive from outside); a container is one convenience for the pattern. A one-function composition root gives you the testability and wiring clarity with zero new dependencies. Reaching for decorators and reflection metadata in a small service adds magic exactly where readability matters most.
+</Warning>
+
+<Warning title="Catching Errors Just to Log Them">
+A bare `catch (e) { log(e) }` in the middle of a service converts a typed, actionable failure into an untyped observation and continues with missing context. Handle at the boundary you own (map to taxonomy, degrade, or rethrow), and let the structured logging lesson's principle apply: log at the edge with full context, not scattered mid-flow.
+</Warning>
+
+- **Retrying permanent errors:** retrying a `410 Unregistered token` or a validation failure burns latency and provider quota. The taxonomy's whole point is that retry policy is a property of the error class, not of the caller's mood.
+- **Flags as architecture:** shipping every behavior change behind a flag accumulates untested variant combinations (32 variants for 5 flags). Treat flags as deploy-time risk management with an expiry date, not as a configuration system.
+- **Graceful degradation that nobody can see:** a fallback that silently serves stale data without a metric hides incidents for weeks. Every degradation path must be observable or it is a lie you tell your dashboards.
+- **Interface-per-class cargo cult:** wrapping every concrete class in an interface "for testing" without a second implementation or a volatility reason is boilerplate. Inject the seam where tests need control (clock, network, randomness, storage)—the [interfaces lesson](/courses/system-design/08-low-level-design/interfaces-and-abstractions) covers when an abstraction earns its keep.
+
+## Failure Scenarios
+
+1. **The unvalidatable config outage.** A typo'd `FCM_URL` in production sails through deploy because the config is read lazily inside the send path; the first notification at 02:00 throws mid-request. **Detection:** none until the incident. **Recovery:** parse-and-validate at boot; the process refuses to start with a precise message, and the deploy pipeline catches it before traffic shifts.
+2. **The silent degradation drift.** APNs brownouts are absorbed by the fallback for six weeks; nobody notices because degradation emits no metric, and product believes push delivery is 99.9% when it is 82%. **Detection:** a `delivery_degraded_total` counter and an alert on degraded ratio. **Recovery:** make every degraded path observable, per the [monitoring](/courses/system-design/07-security-reliability/monitoring) discipline.
+3. **The untestable timeout.** The team sets a 300 ms timeout but the adapter ignores `AbortController`, so the timeout resolves the promise while the HTTP request keeps running—connections leak, the pool exhausts (the exact failure from the [concurrency lesson](/courses/system-design/08-low-level-design/concurrency-fundamentals)), and "timed-out" calls still deliver, causing duplicates when retried. **Detection:** pool metrics plus provider-side duplicate-send reports. **Recovery:** the timeout seam must cancel the work, and retries must be idempotency-keyed.
+4. **Flag rot.** A `use-fcm-v2` flag stays on for a year; the v1 code path is now untested, so turning the flag off becomes impossible "until we fix v1," and the flag outlives the team that added it. **Recovery:** flag expiry dates in the registry; dead-path deletion chores attached to the flag ticket.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Where should a service read and validate its environment configuration, and why?"
+  options={[
+    "Inside each function the moment a value is needed, so the latest env var changes always apply",
+    "Once at startup into a typed, validated, frozen config object that is injected through the composition root, so misconfiguration fails fast at boot instead of mid-request at 2 a.m.",
+    "Never—environment variables are an anti-pattern; hardcode values and redeploy to change them",
+    "In a middleware on every request, re-parsing env for freshness",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>Reading <code>process.env</code> scattered through business code creates hidden global dependencies: tests cannot control behavior without mutating global environment state, and a missing variable surfaces as a runtime failure during a real request rather than at boot. Parse-and-validate-once gives you fail-fast deploys (a bad config never takes traffic), typed access, and an injectable seam—tests pass a different frozen config object instead of touching globals. Per-request or per-call re-reading buys nothing but flakiness; hardcoding redeploy cost is precisely what configuration exists to avoid.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain the difference between a TransientError and a PermanentError in a service error taxonomy, and give the correct caller behavior for each."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A <strong>TransientError</strong> means the failure may resolve without any change to the request: a network timeout, a dependency 503, a rate limit. The caller should retry (with backoff and jitter, honoring any retry-after), possibly through a circuit breaker.</p>
+    <p>A <strong>PermanentError</strong> means retrying the same request can never succeed: an invalid device token, a missing user, a validation failure. The caller must not retry—it should surface a client-facing error (typically a 4xx) and trigger cleanup specific to the failure (e.g., unregistering the dead token).</p>
+    <p>The taxonomy's value is that retry policy becomes a property of the error class, decided once at the adapter boundary, rather than a guess at each call site based on error message strings.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your refactored notification service fans out to APNs and FCM. Product wants: 'if one provider is down, users on the other provider should still get notified, and we should know about it.' Which two design elements from this lesson deliver that, and how do they work together?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Graceful degradation per device:</strong> the fan-out loop catches each channel's typed failures independently, so an APNs outage only degrades APNs devices; FCM deliveries proceed, and the result type records <code>degraded</code> entries rather than throwing away the whole request.</p>
+    <p><strong>Observable degradation + circuit breaking:</strong> each degraded delivery increments a metric (and the channel's circuit breaker counts the failure), so the outage is visible on dashboards and the breaker stops hammering the dead provider after its threshold—turning a would-be outage into a partial-service state with an alert attached.</p>
+    <p>Together they satisfy both halves of product's ask: FCM users are unaffected (containment), and the team knows within minutes (observability). Without the typed-error taxonomy, the loop could not distinguish 'retry the whole request' from 'skip this device and continue.'</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="advanced"
+  prompt="You inherit a service where every route handler reads process.env directly, constructs its own database client, catches all errors with a bare catch-and-log, and calls three dependencies without timeouts. List the concrete refactorings you would apply, in the order you would apply them, and state what each unlocks."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>1. Parse and validate config once at boot.</strong> Unlocks: fail-fast deploys, a single place where every knob is auditable, and an injectable <code>Config</code> seam for tests.</p>
+    <p><strong>2. Introduce the error taxonomy and translate at the boundaries.</strong> Map raw driver/SDK errors to transient/permanent/rate-limited at the adapter. Unlocks: correct retry decisions and exhaustive caller-side HTTP mapping.</p>
+    <p><strong>3. Extract ports and inject collaborators via constructors, wiring in a composition root.</strong> Unlocks: millisecond tests with in-memory fakes, and swappable infrastructure.</p>
+    <p><strong>4. Add timeouts (that actually cancel) to every dependency call, plus idempotency keys on retries.</strong> Unlocks: bounded worst-case latency, no leaked connections, no duplicate side effects.</p>
+    <p><strong>5. Make degradation observable: metrics on fallbacks, typed partial-success results.</strong> Unlocks: dashboards that reveal brownouts and a caller that can distinguish 'delivered 2 of 3' from 'failed.'</p>
+    <p>The order matters: config and errors are prerequisites for meaningful ports and timeouts; observability rides on the typed outcomes that the earlier steps produce.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways points={[
+  "A maintainable service is a small pure core plus infrastructure adapters behind domain-owned ports—deletable SDK imports are the test of a clean domain core.",
+  "Dependency injection needs no framework: constructor-injected ports plus a single composition root give you the entire testability and wiring payoff.",
+  "Read, validate, and freeze configuration once at boot; treat feature flags as expiring deploy-risk tools, not architecture—5 independent flags already mean 32 runtime variants.",
+  "Design graceful degradation with numbers: timeouts sized to latency distributions, per-device containment, fallbacks with intent, and metrics on every degraded path so partial failure is visible.",
+  "Use a typed, closed error taxonomy (transient, permanent, rate-limited, degraded) so retry policy and caller responses are properties of the error class, not string matching.",
+  "A seam is where a test changes behavior without editing code—clock, randomness, network, storage, config. If a scenario needs monkey-patching to test, the missing seam is the design bug."
+]} />

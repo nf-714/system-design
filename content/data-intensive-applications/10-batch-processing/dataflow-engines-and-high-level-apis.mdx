@@ -1,0 +1,294 @@
+---
+title: "Dataflow Engines and High-Level APIs: Spark, Tez, Flink, Hive, and Pregel"
+description: "Understand why dataflow engines beat MapReduce - intermediate state in memory instead of materialized to the filesystem, whole-graph optimization, and pipelined execution - plus the declarative Hive/Pig/Spark SQL layer and its optimizer opportunities, the Pregel bulk-synchronous model for graphs, and when to choose batch over stream processing."
+module: "10-batch-processing"
+order: 3
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["batch-processing-foundations", "mapreduce-internals", "query-execution-compilation-and-vectorization"]
+tags: ["dataflow-engines", "spark", "tez", "flink", "hive", "pig", "spark-sql", "query-optimizer", "pregel", "bulk-synchronous-parallel", "rdd"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain the materialization problem in chained MapReduce jobs and how dataflow engines (Spark, Tez, Flink) fix it: one job per whole workflow graph, intermediate state in memory or local disk, sorting only where required, and pipelined operator execution.
+- Build a quantitative intuition for why avoiding intermediate writes to HDFS changes job runtimes by an order of magnitude.
+- Describe fault tolerance by recomputation — lineage tracking (Spark's RDDs) and checkpointing (Flink) — and the determinism discipline it demands.
+- Show how declarative APIs (Hive, Pig, Spark SQL, DataFrames) unlock cost-based optimizers: automatic join algorithm selection, join reordering, column pruning, and vectorized or code-generated execution.
+- Sketch the Pregel bulk-synchronous model for iterative graph processing and explain why single-machine graph tools often beat distributed ones.
+- Decide between batch and stream processing from first principles: bounded versus unbounded data, and the freshness latency your workload can tolerate.
+
+## Introduction
+
+By the early 2010s, the physical infrastructure of batch processing was solved: Hadoop clusters of ten thousand machines were storing and processing petabytes reliably. The bottleneck had moved up the stack — to the *programming model*. Two pain points dominated: chained MapReduce jobs ([lesson 1](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations)) wrote every intermediate dataset to the replicated distributed filesystem and read it all back in the next job; and writing joins, aggregations, and multi-stage pipelines as raw mapper and reducer callbacks was laborious, forcing every engineer to hand-roll algorithms that databases had automated for decades.
+
+Two generations of tools answered these pain points. **Dataflow engines** — Spark, Tez, and Flink batch — replaced the job-by-job execution model with a single engine for the whole workflow graph, keeping intermediate data away from the filesystem. **High-level, declarative APIs** — Hive, Pig, and later Spark SQL and DataFrames — let you state *what* you want (a join, a filter, an aggregation) and let a cost-based optimizer decide *how* to execute it, on whatever engine sits underneath. Together they turned batch processing from an exercise in distributed systems plumbing into something much closer to a very large database — and then, increasingly, into one.
+
+## The Problem Before the Solution
+
+A recommendation team maintains a workflow of 50 MapReduce jobs: ingest logs, clean them, join with user profiles, compute features, train a model's input tables. Each job's output feeds several others. The pipeline takes eight hours nightly, and the team cannot understand why: the CPUs are mostly idle, the disks are grinding constantly, and the job graphs show every job spending its first minutes just re-reading what the previous job just wrote.
+
+The diagnosis is structural, not accidental. Because each MapReduce job is an independent program whose only contact with the world is its input and output directories in HDFS, *every* arrow in the 50-job graph is a full materialization: the producing job writes the dataset to HDFS (replicated three times across the cluster — three disk writes and network transfers per byte), and the consuming job waits for *all* upstream tasks to finish, then launches fresh JVMs whose mappers' first act is to read the whole thing back. The data is written to durable, replicated storage not because anyone will read it a week from now, but because it happens to be the only channel between two jobs. The team is running their nightly pipeline on a file server.
+
+## First-Principles Explanation
+
+### Materialization: The Core MapReduce Inefficiency
+
+Recall the Unix analogy from [lesson 1](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations): chained MapReduce jobs are *not* like Unix pipes, which stream data through a small in-memory buffer with backpressure. They are like a sequence of commands that each write their output to a temporary file and exit. Writing intermediate results out eagerly like this is called **materialization** — the same word we met for [materialized views](/courses/data-intensive-applications/03-storage-and-retrieval/materialized-views-and-data-cubes), and it means the same thing: compute a result now and store it, rather than computing it on demand.
+
+Materializing *published* datasets — the ones other teams will consume — is a feature: it decouples producers from consumers, lets any number of jobs read the output later, and gives durable checkpoints for free. The waste is materializing **intermediate state**: data whose only consumer is the very next stage of the same logical pipeline, built by the same team. Three specific costs follow:
+
+- **Staged waiting.** A job can start only when *all* tasks of its input-producing jobs finish. One straggler ([lesson 2](/courses/data-intensive-applications/10-batch-processing/mapreduce-internals)) — or one hot key — delays every downstream job, even if 99% of the data has been ready for an hour.
+- **Redundant mappers.** The next job's mappers frequently do nothing but read the freshly written files back and re-partition them — work that could have been part of the previous job's reducers, because a mapper does not change a dataset's partitioning.
+- **Over-replicated scratch data.** HDFS replicates every block three times and writes each byte to disk on every replica. For temporary data that no one will read after tonight, that is triple the disk writes and network traffic for durability nobody asked for.
+
+### Dataflow Engines: Pipelines With a Plan
+
+Spark, Tez, and Flink batch share one structural idea: **they execute the entire workflow as a single job.** You declare the steps and their data dependencies explicitly — the engine holds a directed acyclic graph (a DAG) of **operators**, the generalization of mappers and reducers. That single change enables a cascade of optimizations:
+
+- **Sort only where needed.** MapReduce always sorts between map and reduce, because the model has no other way to group keys. A dataflow engine knows the whole graph, so it sorts (or hash-partitions without sorting) only where a join or aggregation actually requires grouping. Expensive work becomes opt-in rather than a tax on every stage.
+- **Fused operators.** Consecutive operators that do not change the dataset's partitioning — filters, projections, per-record transformations — are combined into one task, eliminating data copies. The redundant re-reading mappers simply disappear: a reducer's output can be handed to the next operator directly.
+- **Locality-aware scheduling.** Because all data dependencies are declared, the scheduler knows what data each operator needs and can place consumers on the same machines as producers, exchanging data through shared memory buffers instead of the network.
+- **Intermediate state in memory, spilling to local disk.** Where MapReduce writes between-job data to the replicated distributed filesystem, dataflow engines keep operator-to-operator data in memory (or local disk), writing only the final result to durable storage. This is the headline win — quantified below.
+- **Pipelined execution.** Operators start as soon as their input begins arriving, rather than waiting for the previous stage to finish entirely. Flink is built around pipelining; only operators that genuinely need full input (a sort, or a hash-join build side) accumulate state before emitting. This is the Unix pipe model, at last, distributed.
+- **Process reuse.** Instead of launching a fresh JVM per task, engines reuse long-lived executor processes, eliminating startup overhead that MapReduce paid thousands of times per job.
+
+Crucially, engines do not restrict you to alternating map and reduce roles — operators connect through shuffle-style repartitioning, partition-without-sort, or broadcast, which is exactly the plumbing that hand-written MapReduce made you build per job.
+
+### Fault Tolerance by Recomputation
+
+Keeping intermediate state in memory creates the obvious problem MapReduce never had: when a machine dies, that state is gone — there is no replicated HDFS copy to re-read. Dataflow engines' answer is **recomputation from lineage**. The framework records how every dataset partition was derived: which input partitions it came from and which operators transformed it. When a partition is lost, the engine re-executes just that lineage — from a still-available earlier stage if possible, otherwise from the original (durable, immutable) input on the distributed filesystem. Spark's abstraction for this ancestry is the **resilient distributed dataset (RDD)**; Flink instead periodically **checkpoints** operator state so a failed operator can resume from the snapshot.
+
+The price is the determinism discipline from [lesson 2](/courses/data-intensive-applications/10-batch-processing/mapreduce-internals), now with higher stakes. If a recomputed partition differs from the lost original (unseeded randomness, wall-clock reads, hash-iteration order), downstream operators may already have consumed the old version — so engines handling nondeterministic operators must kill and rerun downstream operators too, cascading the failure. And recomputation is not always the right economics: if intermediate data is far smaller than the source, or the computation is CPU-bound, materializing the intermediate result to files can be cheaper than recomputing it. Materialize-when-expensive, recompute-when-cheap is a real tuning decision.
+
+### Declarative High-Level APIs and the Optimizer's Opportunity
+
+Hand-writing the operators of even one join — extract keys, partition, sort, merge, handle skew — is a lot of code, and 50-job pipelines of such code are unmanageable. The Hadoop ecosystem answered with higher-level interfaces, and their history is instructive:
+
+- **Hive** translated SQL into MapReduce workflows (later into Tez and Spark jobs), bringing warehouse-style analytics to the cluster. **Pig** took a step-by-step style — a pipeline of relational operators written in sequence rather than one big SQL statement — which suited engineers who think in transformations. **Cascading and Crunch** offered the same relational building blocks as library APIs.
+- **Spark SQL and DataFrame APIs** unified the ideas: call filter, join, group, aggregate methods on a distributed table object, and the framework plans, optimizes, and executes the whole graph — lazily, only when a result is actually requested.
+
+The declarative shift is not just about less typing. When you write *how* (a sort-merge join in callbacks), the execution strategy is frozen at code time. When you write *what* (join events to users on `user_id`), the engine can choose *how* at run time, based on statistics about the actual data. A **cost-based optimizer** — the same machinery we met for single-node engines in the [query execution lesson](/courses/data-intensive-applications/03-storage-and-retrieval/query-execution-compilation-and-vectorization), scaled out — can:
+
+- **Pick the join algorithm per join.** A 500 MB dimension table against a 20 TB fact table becomes a broadcast hash join ([lesson 1](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations)); two 10 TB tables become a sort-merge or partitioned hash join. Recall from [lesson 2](/courses/data-intensive-applications/10-batch-processing/mapreduce-internals) how much shuffle volume that choice can save.
+- **Reorder joins** to minimize intermediate state — joining the small table first can shrink everything downstream.
+- **Push predicates down and prune columns**, so filters run before shuffles and only referenced columns are read — a huge win on [columnar storage](/courses/data-intensive-applications/03-storage-and-retrieval/column-oriented-storage) like Parquet, where unread columns cost nothing.
+- **Generate tight inner loops** — JVM bytecode in Spark, native code via LLVM in Impala — and vectorized iteration, avoiding a function call per record for simple filters and projections.
+
+These are precisely the tricks of MPP databases, and their arrival in batch frameworks is why the two worlds converged: batch engines gained SQL, columnar formats, and cost-based optimization, while cloud warehouses (BigQuery, Snowflake) gained the same scheduling, shuffling, and fault-tolerance machinery — BigQuery even routes its shuffle through in-memory services. What SQL still cannot express well — iterative graph algorithms, many ML workloads, multimodal AI data preparation — remains the domain of programmatic dataflow and DataFrame APIs, which is why engines keep both.
+
+<Callout type="info" title="DAG Confusion: Dataflow Graphs Versus Graph Data">
+The DAG in a dataflow engine describes the flow of data between *operators*, while the data itself is usually relational tuples. In graph processing — next section — the *data itself* is a graph. Two unrelated uses of the word "graph" that coexist in the same systems.
+</Callout>
+
+### Graph Processing: Pregel and Bulk Synchronous Parallel
+
+Many graph algorithms — PageRank, recommendations over social graphs, transitive closure — are inherently *iterative*: propagate information along edges, repeat until a metric converges. Plain MapReduce cannot express "repeat until done" in one job, so the pattern was an external loop: run a job, check convergence, re-read the *entire* graph and write a fresh copy, repeat — even if one iteration changed a sliver of the data.
+
+The **bulk synchronous parallel (BSP) model**, popularized by Google's Pregel paper, fits batch execution to graphs. Think of it as MapReduce with **memory**:
+
+- Each vertex runs a user function and can **send messages** to other vertices, usually along edges — the moral equivalent of a mapper keying output to a destination.
+- Computation proceeds in **supersteps**: all messages sent in superstep *k* are delivered exactly once at the start of superstep *k + 1*. Between supersteps, the framework synchronizes: every vertex finishes, every message is copied over the network, and only then does the next round begin.
+- Unlike a reducer, **a vertex remembers its state** across supersteps, so each round only processes *new* messages. Parts of the graph that receive no messages do no work.
+
+Fault tolerance follows the checkpoint pattern: vertex state is periodically written to durable storage, and a failed node rolls the computation back to the last checkpoint (with deterministic message logs, only the lost partition is redone). The model is implemented by Apache Giraph, Spark's GraphX, and Flink's Gelly. Its known cost is communication: the framework partitions vertices arbitrarily across machines (often by hashed vertex ID), so messages constantly cross the network, and intermediate messages can exceed the graph itself in size. The practical corollary surprises people: if the graph fits in one machine's memory — and most do — a single-threaded, cache-friendly implementation frequently outperforms the distributed version; only graphs too large for one machine truly need Pregel-style distribution.
+
+### When Batch, When Stream?
+
+The engine choices above all assume one thing: the job *finishes*. That assumption — a **bounded** input dataset, processed in full, with results replacing yesterday's — is the definition of batch, and it determines when batch is right:
+
+- **Choose batch when** data is naturally bounded (yesterday's logs, a nightly snapshot), freshness measured in hours is acceptable, and you want maximum throughput per dollar, full recomputation on demand, and the debuggability of immutable inputs and outputs (the "human fault tolerance" of [lesson 1](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations)).
+- **Choose stream processing when** the input is unbounded, results must appear seconds after the input events occur, or you cannot afford to reprocess the whole dataset for every small change — the exact inefficiency that opened this module.
+
+Note the direction of travel, though: even batch outputs usually end up serving *online* systems (search indexes, recommendation stores, OLAP databases), and the handoff itself — bulk-loading freshly built datasets or pushing them through a log like Kafka so downstream stores can throttle their ingestion — is where batch meets the event-stream world of [Module 11](/courses/data-intensive-applications/11-stream-processing/event-streams-and-messaging-systems). The [durable execution lesson](/courses/data-intensive-applications/04-encoding-and-evolution/durable-execution-and-workflows) draws the neighboring line: workflow engines orchestrate sequences of steps (often RPCs) with durability per step, while batch workflows orchestrate *data* transformations between jobs.
+
+## Practical Worked Examples
+
+<Calculation title="The Intermediate-State Tax, Quantified" summary="Materializing 1 TB per stage boundary versus pipelining through memory">
+Take the 10-stage pipeline from the opening problem. Each stage produces
+1 TB of intermediate data consumed only by the next stage.
+
+MapReduce: every boundary materializes to HDFS.
+Per boundary, cluster-wide:
+  - write 1 TB, replicated 3x -> 3 TB of disk writes + replication network
+  - next job's mappers read 1 TB back
+  Effective intermediate I/O per boundary: 3 TB written + 1 TB read = 4 TB
+Assume the cluster sustains 2 GB/s aggregate for this traffic:
+  3 TB write = 3,072 GB / 2 GB/s = 1,536 s = 25.6 min
+  1 TB read  = 1,024 GB / 2 GB/s = 512 s  = 8.5 min
+  Per boundary: about 34 minutes of pure staging I/O
+9 boundaries in a 10-stage pipeline: 9 x 34 = 306 min = 5.1 hours
+spent moving temporary data to and from replicated disk.
+
+Dataflow engine: intermediate state stays in memory or local disk;
+data crosses the network once per boundary (the shuffle):
+  1 TB / 2 GB/s = 512 s = 8.5 min per boundary
+  9 boundaries: about 77 minutes
+Savings: roughly 3.8 hours of the pipeline's runtime - before counting
+staged waiting (jobs no longer idle until every upstream task finishes)
+and JVM startup for thousands of redundant mapper processes.
+</Calculation>
+
+<WorkedExample title="An Optimizer Picks a Broadcast Join Behind Your Back">
+The same query, written declaratively in two styles, over a 20 TB event table and a 500 MB user table:
+
+Hand-written MapReduce: the author sorts and shuffles both tables by `user_id` — 20.5 TB through the shuffle machinery of lesson 2, per the sorting tax of lesson 1. Runtime: dominated by the shuffle.
+
+Spark SQL: `SELECT e.url, u.age FROM events e JOIN users u ON e.user_id = u.id` — the optimizer statistics show `users` is small; it chooses a broadcast hash join: ship 500 MB to each map task (with, say, 512 tasks, that is 512 x 500 MB = 256 GB of reads, far less than 20 TB of shuffle), build an in-memory hash table, and scan the events once with no reduce phase at all. Same result, different plan, order-of-magnitude less data movement — and if the user table grows to 300 GB next year, the optimizer silently switches strategies without your code changing.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+The diagram contrasts the two execution models for the same three-stage computation.
+
+<ArchitectureDiagram
+  title="MapReduce Job Chain Versus a Dataflow Engine DAG"
+  caption="The same logical pipeline: MapReduce materializes every stage to replicated HDFS and waits for whole jobs; the dataflow engine executes one DAG with in-memory handoffs and pipelined operators."
+>
+```mermaid
+flowchart TB
+  subgraph MR["MapReduce: three independent jobs"]
+    A1["Job 1: map - shuffle - reduce"] -->|"write 1 TB to HDFS (3x replicated)"| A2["Job 2: mappers re-read input, shuffle, reduce"]
+    A2 -->|"write 1 TB to HDFS (3x replicated)"| A3["Job 3: mappers re-read input, shuffle, reduce"]
+    A3 -->|"final output to HDFS"| OUT1["Result"]
+  end
+  subgraph DF["Dataflow engine: one job, one DAG"]
+    B1["Operator 1 (filter + project, fused)"] -->|"in-memory or local-disk handoff, pipelined"| B2["Operator 2 (broadcast hash join)"]
+    B2 -->|"in-memory handoff, pipelined"| B3["Operator 3 (group by + aggregate, sort only here)"]
+    B3 -->|"final output to HDFS"| OUT2["Result"]
+  end
+```
+</ArchitectureDiagram>
+
+1. **Declare, do not orchestrate.** The author writes the pipeline once, as operators on DataFrames or as a SQL query. There are no job boundaries to wire by directory name, and no workflow scheduler needed *within* the pipeline (external scheduling still handles nightly timing).
+2. **Plan globally.** The optimizer sees the whole DAG, prunes columns, pushes filters ahead of shuffles, picks per-join algorithms from statistics, and fuses partition-preserving operators.
+3. **Execute pipelined.** Tasks start as their input arrives; only genuinely blocking operators (sorts, hash-build phases) buffer. Lost partitions are recomputed from lineage; only the final result is materialized to durable storage.
+4. **Publish once.** The output lands in the distributed filesystem or an object store as before — immutable, regenerable, and available as some other team's input. The batch contract from lesson 1 is unchanged; only the plumbing inside the job got better.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Execution models and interfaces for the same batch workload."
+  headers={["Dimension", "Raw MapReduce", "Dataflow engine (Spark / Tez / Flink batch)", "Cloud data warehouse (BigQuery / Snowflake)"]}
+  rows={[
+    ["Workflow execution", "One job at a time, chained by directories", "One DAG, pipelined", "One service, fully managed"],
+    ["Intermediate state", "Materialized to HDFS, replicated", "Memory or local disk, recomputed on loss", "Service-managed, hidden from user"],
+    ["Fault tolerance", "Task retry re-reads durable input", "Lineage recomputation (RDD) or checkpoints", "Managed, opaque"],
+    ["Interface", "Mapper/reducer callbacks", "Dataflow, SQL, DataFrames, arbitrary code", "SQL (plus UDFs and DataFrames)"],
+    ["Optimization", "None - strategy fixed by the code you wrote", "Cost-based, whole-graph", "Cost-based, whole-query, mature"],
+    ["Freedom to run arbitrary code", "Total", "Total (UDFs, ML libraries)", "Constrained by the service's model"],
+    ["Operational burden", "Cluster + orchestrator you run", "Cluster or service you mostly run", "Minimal - it is the vendor's cluster"]
+  ]}
+/>
+
+Reading the table by row explains the industry's trajectory: MapReduce's freedom came with zero optimization and heavy staging I/O; dataflow engines kept the freedom and added the optimizer; cloud warehouses kept the optimizer and removed the cluster — at the price of cost, lock-in, and the row-by-row and non-SQL workloads (iterative graph algorithms, ML pipelines, multimodal AI data) that still spill back onto Spark- or Flink-style engines.
+
+## Real-World Engineering Context
+
+- **Verified — engine lineage:** Spark grew out of UC Berkeley's RDD research; Tez was built at Hortonworks to execute Hive's DAGs without MapReduce's job-per-stage model; Flink came from European database research (Stratosphere) and treats pipelined execution as its default. All three run the same Pig/Hive/Cascading-era logical plans, which is why those tools could switch engines with a configuration change rather than a rewrite.
+- **Verified — Google moved on:** Google retired MapReduce internally, replacing it with successors like FlumeJava-style dataflow and Cloud Dataflow; BigQuery implements its shuffle with in-memory external sorting services that replicate shuffled data for resilience.
+- **Verified — the convergence:** Hive, Spark, and Flink all ship cost-based optimizers; Spark generates JVM bytecode for inner loops and Impala uses LLVM native code generation; Snowflake's Snowpark and BigQuery's DataFrames bring DataFrame APIs into warehouses; lakehouse architectures (Parquet or Iceberg tables on object storage, queried by Spark/Trino/DuckDB) run ETL and ad-hoc analytics on the same files.
+- **Verified — Pregel:** Google's Pregel paper (2010) popularized the BSP model for graph processing; Apache Giraph (used at Facebook scale for graph analytics), Spark GraphX, and Flink Gelly implement it; GraphChi demonstrated that single-machine out-of-core graph processing can beat distributed frameworks for graphs that fit on one machine's disk.
+- **Verified — serving derived data:** production patterns for getting batch results into serving systems include bulk-building database files (Voldemort, HBase bulk load, RocksDB SST ingestion, Pinot and TiDB import jobs) and publishing batch output through Kafka so downstream stores (Elasticsearch, Pinot, Druid, ClickHouse, Venice) ingest at their own pace.
+- **Hypothetical teaching example:** the 50-job, 8-hour recommendation pipeline is a composite drawn from the recommendation-workload patterns described in the source material; the arithmetic in the Calculation is illustrative, using round numbers, not a benchmark of any specific cluster.
+
+## Code Example
+
+The same analysis in two idioms — note the absence of any mapper or reducer plumbing:
+
+```python
+# Spark-style DataFrame API (executed lazily as one optimized DAG)
+events = spark.read.parquet("s3://lake/events/2025/06/")      # 20 TB fact table
+users  = spark.read.parquet("s3://lake/users/")               # 500 MB dimension
+
+top_pages = (
+    events.join(users, events.user_id == users.id)           # optimizer picks broadcast
+          .groupBy(events.url)
+          .agg(F.countDistinct(users.id).alias("visitors"))
+          .orderBy(F.desc("visitors"))
+          .limit(10)
+)
+top_pages.write.parquet("s3://lake/reports/top_pages/")       # action: the DAG runs now
+```
+
+Inputs: two Parquet datasets in object storage. Output: a 10-row report. Three things to notice: nothing executes until the final `write` (laziness is what gives the optimizer the whole graph); no code mentions partitioning, sorting, or join algorithms (the optimizer decides); and nothing here would run differently on a laptop or a thousand machines — parallelism is a deployment concern, not a code concern. The limitation is equally instructive: because execution is lazy and optimized, *reasoning about physical behavior* (which stage spilled, which join broadcast) requires reading the engine's query plans — a skill every serious batch author needs.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Expecting DataFrame operations to execute immediately">
+DataFrame APIs are lazy: calling `join` or `filter` builds a plan fragment; only an action (a write, a count, a collect) triggers execution. Code that assumes each line ran — for example, checking intermediate results between calls, or holding a mutated external variable expecting it to change per line — is wrong by construction. Read the plan (`explain`) instead of guessing, and remember that the optimizer may legally reorder or fuse your steps.
+</Warning>
+
+<Warning title="Porting single-machine DataFrame habits to distributed ones">
+Pandas executes eagerly and preserves row order and an index; distributed DataFrames generally do neither. Code that assumes stable ordering without an explicit sort, relies on positional indexing, or measures progress by side effects in the driver will behave differently — or nondeterministically — on a cluster. Nondeterminism here is not just confusing: it breaks the recomputation-based fault tolerance of this lesson, because a recomputed partition must be identical to the lost one.
+</Warning>
+
+- **Assuming dataflow engines made skew disappear.** The shuffle still exists in Spark and Flink; a celebrity key still lands in one task. Engines add tools (skew hints, salting, adaptive partitioning) but the problem and the arithmetic of [lesson 2](/courses/data-intensive-applications/10-batch-processing/mapreduce-internals) carry over wholesale.
+- **Treating recomputation as free.** Lineage recovery re-executes operators, so a CPU-heavy stage lost late in a long job can cost more to recompute than materializing its output would have cost. Engines let you checkpoint or persist expensive intermediates; measure before assuming memory is always right.
+- **Calling the workflow engine when you meant the execution engine.** Airflow-style schedulers orchestrate *jobs and their timing*; Spark executes *one job's internal DAG*. A 50-step pipeline is a scheduler DAG of jobs; a 5-step transformation inside one job is an engine DAG of operators. Confusing the two leads to absurd architectures like 50 one-operator "jobs".
+
+## Failure Scenarios
+
+1. **The nondeterministic operator cascade.** A random split without a fixed seed loses its machine mid-job; the engine recomputes the partition, which now splits differently; downstream operators have already consumed the old partition, and their state contradicts the new data. Detection: lineage-recovery logs show repeated recomputation, or results differ across retries. Recovery: re-run the job with determinism fixed (seeded randomness) — outputs are regenerable, which is the batch model saving you — and add determinism tests for UDFs.
+2. **Memory-resident state eviction.** An intermediate dataset exceeds the executors' memory; the engine spills to local disk, and a badly skewed stage spills pathologically, cratering throughput. Detection: spill metrics and task-straggler dashboards. Recovery: tune the partitioning (more reduce partitions), fix the hot key per lesson 2, or persist-to-disk deliberately where recomputation is expensive.
+3. **The silently repartitioned output.** A team's downstream job assumes the upstream job's output is partitioned by user ID (as an old MapReduce chain guaranteed by construction); a Spark rewrite ends with a different partitioning, and the downstream join silently degrades from a partitioned map-side join to a full shuffle. Detection: query plans showing unexpected shuffles; runtime regression. Recovery: declare the output's partitioning explicitly (bucketing) and verify layouts in the metastore — physical layout remains a contract even when the API is declarative.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A 12-stage pipeline runs nightly as 12 chained MapReduce jobs. It is migrated unchanged to a dataflow engine, executed as one DAG with in-memory intermediate state, and runs 8x faster. Which single change contributes most of that speedup?"
+  options={[
+    "The dataflow engine's operators are written in a faster language",
+    "Intermediate datasets are no longer written to and read back from the replicated distributed filesystem at every stage boundary, and stages no longer wait for all upstream tasks to finish",
+    "Dataflow engines automatically compress all input data",
+    "The shuffle was eliminated entirely, so no data ever moves between machines",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> The dominant cost of chained MapReduce jobs is staging I/O: each job boundary materializes its dataset to HDFS (writing each byte three times across replicas) and the next job re-reads it — plus staged waiting, since a job cannot start until every upstream task finishes, so one straggler gates the whole pipeline. The Calculation in this lesson put pure staging I/O at roughly five hours for a 1 TB-per-stage, 10-stage pipeline. A dataflow engine keeps intermediate state in memory or local disk and pipelines operators, eliminating both costs.</p>
+    <p>D is wrong — shuffles still exist wherever grouping or joins require them; the engine merely sorts and shuffles where needed instead of everywhere. A is a minor factor (code generation helps inner loops, not staging), and C is unrelated.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your Spark job joins a 30 TB clickstream table with a 2 GB lookup table, then groups by URL. Mid-job, a node holding several gigabytes of in-memory intermediate state dies. Explain what the engine does next, and what property of your code determines whether this recovery is clean."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The engine detects the lost executor's partitions and re-executes their recorded lineage: it identifies which input partitions and operators produced the lost data and re-runs just that slice — ideally from a still-available upstream partial result, otherwise from the original input on durable storage. Downstream operators that had consumed the lost data are handled according to the engine's protocol, which for nondeterministic operators means killing and re-running them too.</p>
+    <p>Whether recovery is clean depends on <em>determinism</em>: if the recomputed partition is byte-identical to the lost one, everything downstream remains consistent and the job finishes correctly with no one the wiser. If the transformation depended on wall-clock time, unseeded randomness, or hash-iteration order, the recomputed data can differ from what downstream already consumed, forcing cascading re-execution or producing contradictory results. The join's broadcast hash table and the group-by counters are deterministic by design; any custom UDF is where the risk hides — which is why the lesson insists on seeded randomness and stable iteration order.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why does moving from handwritten mapper/reducer code to a declarative API like Spark SQL or Hive improve *machine-level* execution efficiency, not just developer productivity?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Productivity is the visible half: less code, fewer bugs. The machine-level half comes from what the engine learns. Handwritten callbacks freeze the physical strategy at code-writing time — the author already chose the join algorithm, the partitioning, and the order of operations, usually without statistics about the data. A declarative statement carries only the logical requirement, so a cost-based optimizer can choose the physical plan at execution time from actual statistics: broadcast the 2 GB side instead of shuffling the 30 TB side, reorder joins to shrink intermediate state, push filters ahead of shuffles, prune unreferenced columns before reading columnar files, and compile simple per-record logic into vectorized loops or generated bytecode instead of a function call per record.</p>
+    <p>None of these choices is available to the engine when the author has already spelled out the how — that is the fundamental trade: you surrender control of physical execution in exchange for optimizations you would not have hand-implemented, and the plans can improve over time without your code changing.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "MapReduce's structural inefficiency is materialization: every job boundary writes intermediate state to the replicated distributed filesystem and the next job re-reads it, adding triple disk writes, staged waiting on stragglers, and redundant mappers.",
+    "Dataflow engines (Spark, Tez, Flink batch) execute the whole workflow as one DAG: sorting and shuffling only where needed, fused partition-preserving operators, locality-aware placement, pipelined execution that starts before upstream stages finish, and in-memory intermediate state.",
+    "Fault tolerance becomes recomputation from lineage — Spark's RDDs record each partition's ancestry, Flink checkpoints operator state — trading MapReduce's durable intermediate files for speed, and requiring deterministic operators for clean recovery.",
+    "Declarative APIs (Hive, Pig, Spark SQL, DataFrames) unlock cost-based optimizers: per-join algorithm selection from statistics, join reordering, predicate pushdown, column pruning on columnar formats, and vectorized or code-generated inner loops — the MPP database playbook, ported to batch.",
+    "Iterative graph algorithms fit neither MapReduce nor SQL; the Pregel bulk-synchronous model gives vertices persistent state and message passing in synchronized supersteps, with checkpoint-based recovery — and single-machine graph tools often beat it when the graph fits on one machine.",
+    "Choose batch when data is bounded and hours of freshness is acceptable and you want throughput, reproducibility, and re-runnability; choose stream processing when data is unbounded and results must lag the events by seconds — the boundary Module 11 takes across."
+  ]}
+/>

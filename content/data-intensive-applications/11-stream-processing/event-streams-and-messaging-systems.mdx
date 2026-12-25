@@ -1,0 +1,300 @@
+---
+title: "Event Streams and Messaging Systems"
+description: "How unbounded streams of events move between producers and consumers: message brokers with load-balancing and fan-out delivery, acknowledgments and redelivery, and log-based brokers such as Kafka with partitioned append-only logs, consumer offsets, and rebalancing."
+module: "11-stream-processing"
+order: 1
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["event-driven-dataflow", "single-leader-replication", "sharding-techniques"]
+tags: ["event-streams", "message-broker", "kafka", "log-based-messaging", "consumer-offsets", "fan-out", "load-balancing"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain what makes a data stream *unbounded*, why polling a datastore cannot deliver events with low latency at scale, and what a messaging system adds.
+- Describe the two delivery patterns of a messaging system — load balancing and fan-out — and how consumer groups combine them.
+- Reason about acknowledgments, redelivery, and the message reordering they inevitably introduce, plus dead letter queues as the escape hatch for poison messages.
+- Explain log-based message brokers: partitioned append-only logs, offsets, consumer offset checkpointing, and rebalancing within consumer groups.
+- Choose between a traditional broker and a log-based broker for a given workload using explicit trade-offs around retention, replay, ordering, and throughput.
+
+## Introduction
+
+Every dataset we have processed so far in this course had an edge. A file ends; a table has a last row; a [batch job](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations) knows when it is finished reading its input. That boundedness is what lets a batch framework sort its entire input before writing its first output record, and it is what lets a failed task restart from the beginning with nothing lost.
+
+Most real data does not respect this boundary. Users generated events yesterday and today, and they will generate more tomorrow; sensors keep sampling; servers keep logging. The dataset is never *complete* in any meaningful sense — it is **unbounded**, arriving incrementally over time. A batch pipeline copes by slicing time artificially: process a day of data at the end of every day. The cost is that everything downstream of the pipeline is up to a day stale. Shrink the slice to an hour, a minute, a second, and the limiting case is to abandon slices entirely and process each event as it arrives. That is the idea behind **stream processing**, and before we can process streams we have to answer a more basic question: how do events travel from the place they happen to the places that need them?
+
+The unit of travel is the **event**: a small, self-contained, immutable record of something that happened at a point in time, usually carrying a timestamp and encoded in a format like JSON or a binary schema (see [data encoding formats](/courses/data-intensive-applications/04-encoding-and-evolution/data-encoding-formats)). An event is generated once by a **producer** and can be processed by any number of **consumers**; related events are grouped into a **topic** (also called a stream) — the streaming counterpart of a file. For a systems-level view of producers, consumers, and pub/sub APIs, the system design course covers [producers and consumers](/courses/system-design/06-event-driven-architecture/producers-and-consumers) and [message queues](/courses/system-design/06-event-driven-architecture/message-queues); this lesson goes after the internals that determine correctness.
+
+## The Problem Before the Solution
+
+Imagine a ride-hailing company that wants trip events — ride requested, driver assigned, ride completed — to reach three consumers: a fraud detector that must react within a second, a metrics service computing per-city demand, and a billing pipeline. The naive design writes every event to a database table and has each consumer poll the table for new rows.
+
+Polling fails in two ways. First, it is *wasteful in proportion to its speed*: if consumers poll once per second, most polls return nothing new, and the faster you poll to cut latency, the more of your database's capacity is spent answering "nothing yet." Databases are not designed for this notification-style access; even triggers, the closest built-in mechanism, are limited and have historically been an afterthought. Second, polling creates tight coupling: every consumer must know the producer's table, schema, and insertion conventions, and a producer schema change breaks them all.
+
+What the consumers really want is to be *told* when an event appears, with the producer unaware of who is listening. That is the job of a messaging system. But as soon as events are in flight between processes, two questions stop being hypothetical and start being correctness bugs: what happens when consumers are slower than producers, and what happens when machines crash mid-flight? The rest of this lesson is mostly about how different systems answer those two questions.
+
+## First-Principles Explanation
+
+### Two questions that define every messaging system
+
+**1. Producers outrun consumers.** There are three possible responses: *drop* messages, *buffer* them in a queue, or apply *backpressure* (block the producer). Unix pipes and TCP connections use backpressure — a small fixed buffer, and the sender blocks when it fills. If a system buffers instead, you must ask where the buffer lives (memory or disk), what happens when it overflows, and how the broker's performance degrades when queues grow long.
+
+**2. Nodes crash or go offline.** Durability requires writing to disk and possibly replicating, which costs throughput and latency. Whether message loss is acceptable depends entirely on the application: a periodic sensor reading that goes missing is quickly superseded, but a lost event in a counting pipeline means the count is silently wrong forever.
+
+Different answers to these two questions produce the two great families of messaging infrastructure: traditional **message brokers** and **log-based message brokers**.
+
+### Message brokers: server-mediated queues
+
+A message broker (RabbitMQ, ActiveMQ, and IBM MQ are canonical implementations of the JMS and AMQP traditions) is essentially a database optimized for message streams rather than queries. Producers write messages to the broker; the broker pushes them to consumers. Centralizing durability in the broker means clients can connect, disconnect, and crash freely. Note the contrast with [databases](/courses/data-intensive-applications/01-foundations-of-data-systems/data-intensive-applications-and-trade-offs): databases keep data until explicitly deleted and answer point-in-time queries; brokers delete delivered messages and push notifications of change. They are duals, not rivals.
+
+### Load balancing versus fan-out
+
+When multiple consumers read the same topic, two distinct delivery patterns exist, and confusing them is a classic design error:
+
+- **Load balancing:** each message is delivered to *one* consumer in a group, so the group shares the work. Use it when messages are expensive to process and you want to parallelize.
+- **Fan-out:** each message is delivered to *all* consumers. Independent consumers "tune in" to the same broadcast without affecting each other — the streaming equivalent of several batch jobs reading the same input file.
+
+The two compose. Kafka's **consumer groups** give load balancing within a group and fan-out across groups: two different services, each running four instances, can subscribe to the same topic, and each message goes to one instance *per group*.
+
+### Acknowledgments, redelivery, and reordering
+
+Consumers crash mid-message, so brokers use **acknowledgments**: a consumer explicitly confirms it finished processing a message, and only then does the broker remove it. If the connection drops or times out without an ack, the broker **redelivers** the message — to a different consumer if load balancing is in effect.
+
+Here is the subtlety that bites engineers: redelivery plus load balancing *inevitably reorders messages*, even in brokers that guarantee ordered delivery within a queue. Suppose a producer sends messages m3 and m4; consumer A is processing m4 while consumer B crashes partway through m3. The broker redelivers m3 to A, which now processes the sequence m4, m3, m5. If m3 and m4 have a causal dependency — say, "create account" before "update account" — the consumer sees them backwards. The fix is architectural: give each consumer its own queue (sacrificing load balancing) or use a log-based broker and partition by key, so causally related messages always land on the same consumer.
+
+Redelivery can also wedge a system permanently. A message with a malformed payload that crashes the consumer will never be acknowledged, so the broker redelivers it, which crashes another consumer, forever — under strict ordering guarantees, nothing behind it can progress either. The standard escape hatch is a **dead letter queue** (DLQ): after a retry threshold, the message is diverted to a separate queue that consumers can inspect, and an operator decides to drop it, repair it, or fix the consumer code. Anything in a DLQ is an error worth alerting on; see the system design lesson on [dead letter queues](/courses/system-design/06-event-driven-architecture/dead-letter-queues) for the operational playbook.
+
+### Log-based brokers: the partitioned append-only log
+
+Traditional brokers inherit a *transient* mindset: messages are deleted after delivery, so consuming is destructive, a new consumer sees only messages sent after it registered, and you can never run the same consumer twice. Databases and files take the opposite view — write once, read many times, forever. **Log-based brokers** (Apache Kafka is the archetype; Amazon Kinesis is similar) combine the durability of a database with the low-latency notification of a broker:
+
+- A producer sends a message by **appending it to the end of a log**; a consumer reads the log sequentially and waits at the head for new appends — the same shape as `tail -f` on a file, and the same log structure you met in [log-structured storage engines](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines).
+- To scale past one disk, the log is **partitioned** (in the sense of [sharding](/courses/data-intensive-applications/06-sharding/sharding-techniques)): a topic is a group of partitions, each an independent log on its own machine. Writes are spread across partitions; the broker achieves fault tolerance by replicating each partition, much like [single-leader replication](/courses/data-intensive-applications/05-replication/single-leader-replication).
+- Within a partition, the broker assigns each message a monotonically increasing **offset**. Because the partition is append-only, its messages are *totally ordered*. Across partitions, there is no ordering guarantee at all — so anything that must be consistently ordered (all events for one user, one account, one session) is routed to the same partition using the relevant ID as the partition key.
+
+Load balancing is coarser-grained than in a traditional broker: the broker assigns *whole partitions* to consumers rather than individual messages. Consequences: a consumer group can have at most as many active consumers as the topic has partitions, and one slow message head-of-line-blocks everything behind it in that partition. In exchange you get throughput in the millions of messages per second, per-partition ordering, and durability.
+
+### Consumer offsets and rebalancing
+
+Because a partition consumer reads sequentially, "which messages have I processed?" has a one-number answer: everything below my current offset. The broker does not track per-message acknowledgments; consumers merely **checkpoint their offset** periodically, which slashes bookkeeping overhead and enables batching.
+
+The offset is structurally identical to the **log sequence number** a follower records when [setting up new replicas](/courses/data-intensive-applications/05-replication/single-leader-replication): the broker behaves like a leader database, the consumer like a follower. When a consumer fails, the group **rebalances** — another consumer inherits the failed consumer's partitions and resumes from the last recorded offset. If the failed consumer had processed past that offset without checkpointing, those messages are processed twice on restart. That duplicate is not a bug in the design; it is the fundamental at-least-once behavior that the [exactly-once lesson](/courses/data-intensive-applications/11-stream-processing/stream-fault-tolerance-and-exactly-once) teaches you to suppress.
+
+### Retention, replay, and independent consumption
+
+A log that only grows would exhaust any disk, so the broker divides it into **segments** and deletes or archives old ones — effectively a very large bounded circular buffer. Two operational consequences follow:
+
+- A consumer that falls behind by more than the retention window starts *missing messages*; you monitor consumer lag (head of log minus consumer offset) and alert before that happens.
+- Everything within retention is **replayable**. Consuming is non-destructive — the only side effect is the consumer's own offset, which the consumer controls. Start a new consumer from an old offset, and it re-reads history; point it at offset 0 and it reads the topic from the beginning. You can run experimental consumers against a production log for debugging without disrupting anyone, because independent consumers of the same stream cannot affect one another at all.
+
+This is what makes log-based brokers the substrate for derived data: the same repeatability that [batch pipelines](/courses/data-intensive-applications/10-batch-processing/dataflow-engines-and-high-level-apis) get from immutable input files, streaming pipelines get from a durable log. For a product-level comparison of Kafka against RabbitMQ, read the companion system design lesson on [Kafka and RabbitMQ](/courses/system-design/06-event-driven-architecture/kafka-and-rabbitmq).
+
+## Practical Worked Examples
+
+### How much time does a disk-based log buy you?
+
+<Calculation title="Retention Window of a Disk-Backed Log" summary="A large disk buffering at full sequential write speed holds roughly a day of messages">
+Take a typical large hard drive today: 20 TB capacity,
+250 MB/s sequential write throughput, writing at the
+fastest possible rate.
+
+Time to fill the disk:
+  20 TB = 20,000,000 MB (decimal units)
+  20,000,000 MB / 250 MB/s = 80,000 seconds
+  80,000 s / 3600 s per hour is about 22.2 hours
+
+So even at maximum write rate, the log always buffers
+at least 22 hours of messages - and the ratio stays the
+same if you add machines, because more disks add both
+space and write bandwidth.
+
+Real deployments rarely saturate the disk. If producers
+write at an average 25 MB/s (10 percent of capacity):
+  20,000,000 MB / 25 MB/s = 800,000 s = about 9.3 days
+  of retention on that single drive.
+
+Alerting rule of thumb: consumer lag measured in time
+(retention window) matters more than lag measured in
+messages, because it tells you how close a slow
+consumer is to the deletion horizon.
+</Calculation>
+
+### Rebalancing in action: a duplicate by design
+
+A consumer group of three processes consumes a 6-partition topic, two partitions each. Consumer 2, holding partitions 2 and 3, has checkpointed offset 1000 but processed ahead to offset 1050 when its host loses power.
+
+1. The group coordinator notices the dead member (via session timeout) and triggers a **rebalance**.
+2. Partitions 2 and 3 are reassigned to the two surviving consumers, which now hold three partitions each.
+3. The new owners resume from offset 1000 — messages 1001 through 1050 are processed a second time. No message is lost; up to fifty are duplicated.
+4. The duplicate wave is bounded and deterministic: replay from the last checkpoint reproduces the same messages in the same order, which is exactly the property that later makes [idempotent recovery](/courses/data-intensive-applications/11-stream-processing/stream-fault-tolerance-and-exactly-once) possible.
+
+## Step-by-Step Walkthrough
+
+The diagram shows one topic with two partitions feeding two independent consumer groups — analytics (three instances) and billing (two instances) — with load balancing inside each group and fan-out between them.
+
+<ArchitectureDiagram
+  title="A Partitioned Log Topic With Two Consumer Groups"
+  caption="Within a consumer group, partitions are load-balanced one-to-one; across groups, every message is fanned out to each group independently."
+>
+```mermaid
+flowchart LR
+  P1["Producer A"] --> T["Topic: trip-events (2 partitions)"]
+  P2["Producer B"] --> T
+  T --> P0["Partition 0 (offsets 0..n)"]
+  T --> P1p["Partition 1 (offsets 0..m)"]
+  P0 --> A1["Analytics consumer 1"]
+  P0 --> A3["Analytics consumer 3"]
+  P1p --> A2["Analytics consumer 2"]
+  P0 --> B1["Billing consumer 1"]
+  P1p --> B2["Billing consumer 2"]
+```
+</ArchitectureDiagram>
+
+1. **Producers append.** Each event is keyed by trip ID; the producer hashes the key to pick a partition, guaranteeing all events for one trip are totally ordered in one partition.
+2. **Groups subscribe independently.** The analytics group and the billing group each hold their own offsets — one group falling behind does not affect the other, and a replay by analytics never disturbs billing.
+3. **Assignment and rebalance.** The coordinator assigns partitions to group members. If a member dies, its partitions move; members that merely restart replay from their last checkpointed offset.
+4. **Monitor lag.** Consumer lag per partition is the primary health metric of the pipeline; rising lag is the early warning before the retention horizon starts swallowing messages a consumer still needs.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Traditional (JMS/AMQP-style) message brokers versus log-based message brokers."
+  headers={["Dimension", "Traditional broker (RabbitMQ-style)", "Log-based broker (Kafka-style)"]}
+  rows={[
+    ["Retention", "Bounded: message deleted after acknowledgment", "Durable: retained by time or size, replayable until segments expire"],
+    ["Consumption", "Destructive: acknowledging removes the message", "Read-only: consuming never modifies the log"],
+    ["Load balancing granularity", "Per message: add consumers freely", "Per partition: at most one active consumer per partition"],
+    ["Ordering under failure", "Redelivery plus load balancing reorders messages", "Per-partition total order preserved, even across rebalances"],
+    ["Throughput", "Great for slow, expensive per-message work", "Millions of msgs/s via sequential disk writes and batching"],
+    ["Replay / new consumers", "Not possible: new consumers see only new messages", "Reset offsets and reprocess any retained history"],
+    ["Slow consumers", "Unbounded queues consume broker memory; delete idle queues", "Lag tracked per consumer; only the laggard is affected"],
+    ["Best fit", "Task queues, fine-grained work stealing, ordering unimportant", "Event streams feeding derived data systems, high throughput, ordering matters"]
+  ]}
+/>
+
+The distinction is blurring in practice — Kafka now offers queue-style consumer groups that let several consumers share one partition — but the underlying tension is permanent: fine-grained per-message flexibility versus coarse-grained durable ordered logs. When in doubt, ask whether the consumers are building *derived state that might need to be rebuilt*; if so, the log's replayability is worth more than the queue's flexibility.
+
+## Real-World Engineering Context
+
+- **Verified — Kafka's design:** LinkedIn built Kafka around partitioned, replicated, append-only logs precisely to feed derived systems (search indexes, recommendations) from activity events; its 2011 NetDB paper and 2014 benchmarks reported millions of writes per second on three commodity machines.
+- **Verified — RabbitMQ's lineage:** RabbitMQ implements AMQP 0-9-1, with per-message acknowledgment, exchange-to-queue bindings for fan-out, and dead letter exchanges; it excels at task-style workloads rather than replayable event storage.
+- **Verified — broker convergence:** Google Cloud Pub/Sub is architecturally log-like but exposes a push/pull subscription API instead of raw offsets, while recent Kafka proposals add queue semantics — evidence that the two families are converging from both sides.
+- **Verified — tiered storage:** modern Kafka and Redpanda move older log segments to object storage, extending retention from days to months; some systems (WarpStream, Bufstream) keep the entire log in an object store.
+- **Hypothetical teaching example:** the ride-hailing pipeline is invented to make the delivery semantics concrete; substitute any event-fed microservice topology you operate.
+
+## Code Example
+
+A miniature log consumer showing offset checkpointing and the at-least-once duplicate it produces. Inputs are append operations; outputs are processed-message logs. Limitations: single partition, no replication, no transactional offset commit.
+
+```ts
+class MiniLogConsumer {
+  private offset = 0;         // last checkpointed offset
+  private processed = 0;
+
+  constructor(private readonly log: string[], private readonly checkpointEvery = 3) {}
+
+  pollUntilHead(): void {
+    while (this.offset < this.log.length) {
+      this.process(this.log[this.offset]);      // may run BEFORE checkpoint
+      this.offset += 1;
+      this.processed += 1;
+      if (this.offset % this.checkpointEvery === 0) {
+        // In real brokers this is a separate network call, which is why
+        // processed-but-not-checkpointed messages get reprocessed after a crash.
+        console.log(`checkpoint offset=${this.offset}`);
+      }
+    }
+  }
+
+  // Simulate a crash: state is restored from the last checkpoint, not from
+  // the in-memory position, so everything after the checkpoint is replayed.
+  crashAndRestore(checkpoint: number): void {
+    this.offset = checkpoint;
+    console.log(`restored at offset=${checkpoint}, will reprocess the rest`);
+  }
+
+  private process(msg: string): void {
+    console.log(`processed: ${msg}`);
+  }
+}
+
+const log = ["m1", "m2", "m3", "m4", "m5"];
+const c = new MiniLogConsumer(log);
+c.pollUntilHead();            // checkpoints at 3; m4, m5 processed but un-checkpointed
+c.crashAndRestore(3);          // restores to offset 3 -> m4, m5 are processed AGAIN
+```
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming a Broker That Guarantees Ordered Delivery Gives You Global Ordering">
+JMS and AMQP require ordered delivery within a queue, and Kafka totally orders messages within a partition — but load balancing with redelivery reorders messages in a traditional broker, and cross-partition ordering does not exist in a log. Ordering is a property you must *engineer* by keying messages so related events share a queue or partition, not a property you inherit from the middleware.
+</Warning>
+
+<Warning title="Forgetting to Delete Idle Queues on Traditional Brokers">
+With destructive delivery, a queue whose consumer was shut down keeps accumulating messages indefinitely, quietly consuming memory that active consumers need. Log-based brokers invert this: a dead consumer costs nothing but a stale offset. Teams migrating between the two models routinely export their cleanup habits in the wrong direction.
+</Warning>
+
+- **Treating consumer lag in message count as the only metric.** A million pending messages at 100 messages per second is an emergency; at a million per second it is one second of lag. Convert lag to *time behind head* before alerting, and compare it against the retention window.
+- **Over-partitioning "just in case."** Every partition is an ordered queue, a file set, and replica traffic. Thousands of mostly idle partitions slow down brokers and rebalances; size partitions for realistic consumer parallelism instead.
+- **Believing fan-out requires copying data per consumer.** Fan-out on a log is free — every group reads the same shared log. Teams sometimes run three Kafka topics with identical contents because they modeled the design on per-consumer queues.
+
+## Failure Scenarios
+
+1. **The poison message loop.** A malformed event crashes every consumer that touches it; the broker redelives it indefinitely, and with strict ordering nothing behind it progresses. *Detection:* redelivery-count metrics per queue; consumer restart storms. *Recovery:* dead letter queue plus alerting; repair and re-inject the message once the consumer is fixed.
+2. **Retention overrun.** A slow consumer falls further behind the head every day; eventually its offset points into a deleted segment and it silently skips messages. *Detection:* time-based consumer lag versus retention. *Recovery:* fix the consumer, reset its offset to the oldest retained message (or replay from a snapshot), and accept the gap — or extend retention next time.
+3. **Rebalance storm.** Consumers exceed their session timeouts under garbage-collection pauses or load spikes; the group bounces between members, partitions migrate repeatedly, and processing throughput collapses exactly when the system is stressed. *Detection:* rebalance-rate metrics and session timeout logs. *Recovery:* lengthen session timeouts, reduce per-consumer partition churn, and scale consumers within the partition count.
+4. **The unkeyed topic.** A team produces to a multi-partition topic without partition keys; downstream code assumes per-user ordering that never existed and corrupts state machine logic. *Detection:* schema review and ordering tests under partitioned consumers. *Prevention:* define the ordering key at topic creation and enforce it in the producer library.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A team runs four consumer instances against a three-partition Kafka topic in one consumer group. What happens to the fourth instance?"
+  options={["It shares one partition with another instance, splitting that partition's messages between them", "It sits idle: active consumers in a group can never exceed the partition count", "The broker creates a fourth partition automatically to include it", "It receives a duplicate copy of one partition's messages"]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Log-based brokers load-balance at the granularity of whole partitions: each partition is assigned to exactly one consumer in the group, and its messages are delivered in order to that consumer. With three partitions and four instances, one instance receives no assignment and remains idle. (There are experimental schemes where two consumers split a partition by offset parity, but they complicate offset management and are not the standard model.) To use four consumers productively, the topic needs at least four partitions.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A single queue is load-balanced across two consumers, A and B, and the broker guarantees in-order delivery within the queue. Consumer B crashes while processing message m3; consumer A is mid-way through m4. Explain what each consumer processes next, and what this teaches about ordering guarantees."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The broker sees no acknowledgment for m3, so it redelivers m3 — and with load balancing, it may redeliver it to consumer A. Consumer A therefore finishes m4, then processes the redelivered m3, then m5. Even though the broker delivered queue messages strictly in order, the <em>processing</em> order observed across the group is m4, m3, m5.</p>
+    <p>The lesson: ordering guarantees from the broker apply to delivery, not to the point of completion after failures. Redelivery plus load balancing inevitably reorders when consumers are capable of failing. If causal ordering matters (account created before account updated), either give each consumer a dedicated queue, or move to a log-based broker and key related messages to the same partition so one consumer processes them in sequence.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why can several independent consumer groups read the same Kafka topic without interfering with each other, and why is this hard to arrange with a traditional message broker?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>On a log, reading is a read-only operation. Each consumer group tracks its own offsets into the shared, append-only log, so one group's progress — or its decision to rewind and replay a day of events — is invisible to every other group. Fan-out costs nothing because no data is copied and no delivery state is shared.</p>
+    <p>A traditional broker deletes a message once acknowledged, so a message can be consumed by exactly one consumer (or one group with a shared subscription). Fan-out requires the operator to duplicate the queue — one per consumer — with the broker storing and forwarding a copy each time. That is why durable multi-subscriber replay is the log-based design's signature advantage.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "A stream is unbounded data made available incrementally; the event — a small, immutable, timestamped record — is its unit, and a topic groups related events the way a filename groups records in a file.",
+    "Every messaging system is defined by two questions: what happens when producers outrun consumers (drop, buffer, or backpressure) and what happens when nodes crash (what durability costs).",
+    "Load balancing delivers each message to one consumer in a group; fan-out delivers it to every group. Kafka's consumer groups combine both: balancing within a group, fan-out across groups.",
+    "Acknowledgments plus redelivery guarantee at-least-once delivery but inevitably reorder messages under load balancing; poison messages are diverted to dead letter queues instead of retrying forever.",
+    "Log-based brokers use partitioned append-only logs with per-partition total order and consumer-managed offsets, exactly like replication log sequence numbers: the broker is a leader, consumers are followers, and rebalancing resumes from the last checkpoint — replaying the un-checkpointed tail.",
+    "Durable retention turns consuming into a read-only, replayable operation: independent consumers can rewind, reprocess, or start from offset zero without affecting anyone — the property that makes logs the substrate for derived data systems."
+  ]}
+/>

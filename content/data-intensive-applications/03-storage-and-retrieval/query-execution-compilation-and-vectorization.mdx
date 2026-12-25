@@ -1,0 +1,330 @@
+---
+title: "Query Execution: Compilation and Vectorization"
+description: "How a query plan actually runs: the row-at-a-time iterator model, vectorized execution over column batches, JIT code generation, SIMD instructions, and how real OLAP engines choose between them."
+module: "03-storage-and-retrieval"
+order: 6
+difficulty: "advanced"
+readingTime: 16
+prerequisites: ["column-oriented-storage", "secondary-and-multicolumn-indexes", "describing-performance-and-percentiles"]
+tags: ["query-execution", "vectorization", "code-generation", "simd", "volcano-model", "olap"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Describe how a SQL statement becomes a **query plan** of operators, and how the classic **iterator (Volcano) model** executes that plan one row at a time.
+- Explain why per-row interpretation becomes the bottleneck once columnar storage (from the previous lesson) has removed the I/O bottleneck.
+- Compare **vectorized execution** and **query compilation (code generation)** as the two dominant fast alternatives, and explain what each does to CPU caches, branch prediction, and instruction pipelines.
+- Give a working account of **SIMD**: what a 256-bit register does for eight 32-bit integers, and how a bitmap AND over ten billion rows costs only tens of milliseconds.
+- Decide **when compilation pays off** using amortization arithmetic, and match engine choices (HyPer, Snowflake, ClickHouse, DuckDB, Photon) to their execution strategies.
+
+## Introduction
+
+The previous lesson ended with columnar storage cutting a 9.6 TB row scan down to a few gigabytes of compressed column data. Once the bytes reaching memory shrink by two orders of magnitude, a new suspect becomes the bottleneck: the CPU. It turns out that *how an engine iterates over data* can matter as much as how the data is laid out. A warehouse query that scans a billion rows executes its operators a billion times per operator; any per-row overhead — a function call, a branch, an interpreted comparison — is multiplied a billionfold.
+
+This lesson is about the three ways engines execute a plan: the classic iterator model that treats each row as an individual event, vectorized execution that processes columns in batches, and compiled execution that generates machine code specialized to one query. All three power recognizable systems: PostgreSQL uses iterators, Snowflake and ClickHouse and DuckDB are vectorized, and the HyPer line of research engines compiles. Understanding the trade — and when compilation genuinely pays — is essential for reasoning about analytical engine performance beyond I/O.
+
+## The Problem Before the Solution
+
+You are the platform engineer from the previous lesson. Columnar storage plus compression brought the grocery chain's fruit-versus-candy query down from sixteen minutes to a couple of seconds of I/O. But the nightly dashboard keeps growing, and profiling shows something uncomfortable: the query now spends the majority of its wall-clock time in the CPU, not waiting on storage. The query is:
+
+```sql
+SELECT dim_date.weekday, dim_product.category,
+       SUM(fact_sales.quantity) AS quantity_sold
+FROM fact_sales
+  JOIN dim_date    ON fact_sales.date_key   = dim_date.date_key
+  JOIN dim_product ON fact_sales.product_sk = dim_product.product_sk
+WHERE dim_date.year = 2024
+  AND dim_product.category IN ('Fresh fruit', 'Candy')
+GROUP BY dim_date.weekday, dim_product.category;
+```
+
+A trillion-row fact table, a filter that keeps a few percent of rows, two dimension joins, and a grouped sum. The engine's execution strategy is the oldest one: each operator is an *iterator* that hands single rows to the operator above it. With a billion rows flowing through five operators, that is roughly five billion handoffs, each a function call that checks "which comparison should I perform on this row?" against a data structure describing the query — work re-decided for every row despite the query never changing. The hardware is not the problem; the execution model is paying a per-row interpretation tax a billion times.
+
+## First-Principles Explanation
+
+### Query Plans and Operators
+
+Every SQL engine first turns your statement into a **query plan**: a tree (often distributed across many machines in a warehouse) of **operators** — scan, filter, join, aggregate, sort. The **planner** chooses which operators to use, in what order, and where each runs, and it is where most classical optimization happens. The remaining question — the subject of this lesson — is what happens *inside* each operator as values flow through the tree. For scans over millions or billions of rows, per-row CPU cost is a first-class design axis, not an afterthought.
+
+### The Iterator (Volcano) Model
+
+The textbook execution model goes back to Goetz Graefe's Volcano research project. Every operator implements the same tiny interface, conceptually:
+
+```text
+open(), next(), close()
+```
+
+An aggregate operator calls `next()` on the join operator, which calls `next()` on the filter, which calls `next()` on the scan, and one row bubbles up the tree per call. This design is beautifully composable — any operator fits with any other, and it powers most OLTP engines, including PostgreSQL, where queries touch a handful of rows and the model's overhead is irrelevant.
+
+The costs become visible at analytical scale. For each of the billion rows, the engine performs several virtual function calls; re-examines the query description to decide what to compute; branches on conditions the hardware cannot predict; and drags single values through CPU caches that are designed to move *contiguous* data. The CPU stalls waiting on instructions and memory instead of doing useful work. Interpretation per row is simply too slow for many analytical purposes.
+
+### Vectorized Execution
+
+The vectorized model keeps the operator structure but changes the unit of work from *one row* to a **batch** (often called a chunk or vector) of hundreds to tens of thousands of values from one column. The query is still interpreted — there is no code generation — but the interpretation cost is paid once per batch instead of once per row. Predefined operators (with parameters) do the heavy lifting: pass the `product_sk` column and the ID of "bananas" to an equality operator and it returns a bitmap, one bit per row, 1 where the value matches; do the same for `store_sk`; pass both bitmaps to a bitwise AND operator and the result marks exactly the rows of banana sales at that store — the example from the previous lesson, now understood as an execution strategy, not just an encoding.
+
+Inside an operator, a batch is processed in a **tight loop** with no function calls per element, which is precisely what modern CPUs reward:
+
+- **Sequential memory access:** a batch of consecutive column values streams through the CPU cache without random jumps.
+- **Cache-resident work:** compression lets more rows fit in L1 cache, so a whole batch can be processed without ever leaving the fastest memory tier.
+- **Branch prediction:** a loop with a fixed body has no per-row surprises, so the instruction pipeline stays full.
+- **SIMD:** element-wise operations on a batch map directly onto single-instruction, multiple-data instructions, processing several values per CPU instruction.
+- **Compressed-data operation:** operators can work directly on run-length-encoded or bitmap representations, avoiding decode steps entirely.
+
+Vectorized processing traces to the MonetDB/X100 project at CWI (2005), whose "hyper-pipelining" measurements showed order-of-magnitude gains over both row-at-a-time execution and aggressively materializing intermediate results. Its lineage runs through VectorWise and into most modern analytical engines.
+
+### Query Compilation
+
+The compiled model attacks the same per-row overhead differently: instead of interpreting a query description at run time, the engine **generates source code specialized to this exact query** and compiles it to machine code — typically through LLVM, the same JIT-style approach the Java Virtual Machine uses for hot code paths. The generated program iterates over rows one by one, but the constants, comparison targets, and column offsets are *hardcoded*: there is no "what should I do with this row?" dispatch, because the program *is* the answer. Values stay in CPU registers; pipelines of operators are fused into single loops (the "data-centric" execution popularized by Thomas Neumann's HyPer engine, 2011); the result is per-row work measured in a nanosecond or so.
+
+Compilation's costs are different: generating and compiling code takes milliseconds to seconds of CPU before the first row is processed, and the plan must be known before compiling. Adaptive engines soften this: Umbra (the successor to HyPer) starts executing small chunks of work in an interpreter while LLVM compiles an optimized version in the background, switching over mid-flight when the data volume justifies it.
+
+### SIMD in One Picture
+
+**Single-instruction, multiple-data (SIMD)** is a CPU feature that applies one instruction to several values at once. A 256-bit AVX2 register holds eight 32-bit integers; comparing that register against another holding the constant `15` — "is this value greater than 15?" — resolves eight rows in one instruction. AVX-512 widens this to sixteen 32-bit lanes. The packing is why the bitmap AND from the previous lesson is so devastating: bitmap words are 64 bits wide, so a single AND instruction combines 64 rows; ten billion rows become 156 million instructions, and a 3 GHz CPU retires those in roughly 50 milliseconds.
+
+You rarely hand-write SIMD. Compilers auto-vectorize tight loops — and this is the practical link between the two models above: *both* vectorized batch loops and compiled tight loops are shapes a compiler can turn into SIMD instructions; a per-row iterator call chain is not. The engine's job is to arrange the work so the compiler (or hand-tuned intrinsics) can see eight-to-64-wide parallelism inside a single core, on top of any across-core parallelism from threads.
+
+### When Compilation Pays Off
+
+Compilation is a classic amortization decision. The compile step is a fixed cost; the per-row savings scale with the number of rows processed. Three regimes fall out:
+
+- **Long scans, few distinct queries:** compilation shines. Fifty milliseconds of compile time disappears next to tens of seconds saved scanning billions of rows.
+- **Many small, unpredictable queries:** compilation loses its edge. If a dashboard fires thousands of slightly different filter combinations — each scanning a few million rows — compile time can dominate run time, and plan-cache misses cause repeated compilation ("compile storms").
+- **Mixed workloads:** modern engines hedge — vectorized execution gives most of the benefit with near-zero setup cost, and adaptive engines compile only when a query proves expensive. This is why several major engines chose vectorization over compilation even though compiled code is faster per row.
+
+## Practical Worked Examples
+
+<Calculation title="Per-Row Cost Times a Billion Rows" summary="Interpretation overhead invisible at OLTP scale dominates analytical scans">
+Illustrative per-row costs for a simple filter-and-sum pipeline (your engine's constants will differ, but the magnitudes are the point):
+
+1) Iterator model, roughly 100 nanoseconds per row of dispatch,
+   virtual calls, and branching:
+   1,000,000,000 rows x 100 ns = 100 seconds of CPU.
+
+2) Vectorized batches, interpretation amortized over 4,096-value
+   batches plus tight SIMD loops, roughly 2.5 ns per row:
+   1,000,000,000 rows x 2.5 ns = 2.5 seconds.
+
+3) Compiled machine code, register-resident and branch-free,
+   roughly 1 ns per row:
+   1,000,000,000 rows x 1 ns = 1 second.
+
+The iterator model spends 99 seconds more than compiled execution
+on the same data. Columnar storage decided how many bytes were read;
+the execution model decided how many CPU cycles each byte cost.
+</Calculation>
+
+<WorkedExample title="Bitmap AND Over Ten Billion Rows, With and Without SIMD">
+Take the fruit-versus-candy query pattern: two bitmap predicates AND-ed over 10 billion rows, stored as 64-bit words.
+
+- Without SIMD, one word at a time: 10 billion rows means 10,000,000,000 / 64 = 156,250,000 words. At one AND per cycle on a 3 GHz core, that is 156,250,000 / 3,000,000,000 ≈ 52 ms per bitmap pass — and this is already fast because each instruction handles 64 rows.
+- The serial cost of the *iterator* model for the same comparison would be per-row: even at 5 ns per row (optimistic for interpreted code), filtering one column costs 50 seconds — nearly a thousand times more than the 52 ms word-wise AND.
+
+The gap between 50 seconds and 52 milliseconds is the entire argument for arranging data so that one instruction processes many rows.
+</WorkedExample>
+
+<Calculation title="When Does Compilation Amortize?" summary="Compile time is fixed cost; break-even depends on rows scanned">
+Assume compiling a query costs 50 ms, compiled execution runs at 1 ns per row, and the vectorized alternative runs at 2.5 ns per row with zero setup.
+
+1) Heavy nightly scan over 10 billion rows:
+   Compiled total = 50 ms + 1e10 x 1 ns = 50 ms + 10 s = 10.05 s
+   Vectorized total = 0 ms + 1e10 x 2.5 ns = 25 s
+   Compilation wins by about 15 seconds.
+
+2) Ad-hoc interactive query over 10 million rows:
+   Compiled total = 50 ms + 1e7 x 1 ns = 50 ms + 10 ms = 60 ms
+   Vectorized total = 1e7 x 2.5 ns = 25 ms
+   Vectorization wins: compile time already exceeds the entire
+   vectorized run.
+
+3) Break-even point:
+   50 ms of compile cost is recovered when the per-row saving
+   (1.5 ns) times the row count exceeds 50 ms:
+   rows = 50e6 ns / 1.5 ns = about 33 million rows.
+
+Below tens of millions of rows per query, compilation is a latency
+tax; above it, it is a bargain. Dashboards issuing thousands of
+small queries sit on the wrong side of the break-even.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Let's trace the fruit-versus-candy query through a modern vectorized warehouse, contrasting each step with what the iterator model would do:
+
+1. **Parse and plan.** The planner picks a hash join on `product_sk`, a filter pushed into the scan (predicate pushdown), and grouped aggregation. This stage is identical in all three execution models — the differences begin below it.
+2. **Scan with pushed-down predicates.** The iterator model reads row by row and consults the filter predicate per row. The vectorized scan reads a 4,096-value batch of `product_sk`, and one batched equality operation produces a bitmap of matching rows; blocks whose min/max metadata excludes 2024 or non-food categories are skipped entirely, as in the previous lesson.
+3. **Combine predicates as bitmap algebra.** `category IN ('Fresh fruit', 'Candy')` becomes a bitwise OR of two bitmaps; joining on the date dimension adds a bitwise AND. Each instruction covers 64 rows; the interpreter's billion dispatches collapse into millions of word operations.
+4. **Aggregate in batches.** A partial sum is computed per batch for each `(weekday, category)` group, held in a small hash table that fits in cache; partial results merge across batches and across worker threads at the end. The iterator model would instead emit and re-read one row at a time through the grouping operator.
+5. **Fuse where it matters.** Compiled engines perform steps 2 through 4 in one generated loop per pipeline, keeping quantities in registers and writing only final group sums — no intermediate batches materialized at all.
+
+<ArchitectureDiagram
+  title="One Query Plan, Three Execution Models"
+  caption="The plan is the same; the unit of work flowing between operators is not: one row for iterators, one column batch for vectorized engines, and no dataflow at all between fused operators in compiled code."
+  chart={`flowchart TB
+  Q["SQL query"] --> PL["Planner: choose operators and order"]
+  PL --> I1["Iterator model"]
+  PL --> V1["Vectorized model"]
+  PL --> C1["Compiled model"]
+  I1 --> I2["Scan: next() one row"]
+  I2 --> I3["Filter: next() one row"]
+  I3 --> I4["Aggregate: next() one row"]
+  V1 --> V2["Scan: batch of 4096 column values, often compressed"]
+  V2 --> V3["Filter: bitmap or positions over the batch, SIMD loop"]
+  V3 --> V4["Aggregate: partial sums per batch, merged at the end"]
+  C1 --> C2["Generated machine code: one fused loop per pipeline, values in registers"]
+  C2 --> C3["Write final group results"]
+`}
+/>
+
+### Why Hardware Rewards the Batch
+
+Three properties of modern CPUs explain everything above. First, memory hierarchy: an L1 cache hit costs a few cycles while a main-memory miss costs two hundred; batches stream contiguous addresses so the prefetcher stays ahead. Second, instruction pipelines: mispredicted branches flush the pipeline (~15 lost cycles on typical cores); a tight loop over a batch has a perfectly predicted branch pattern. Third, data-level parallelism: SIMD lanes process 8 to 64 rows per instruction, but only when the loop body is simple and the data is contiguous — the exact shape of a vectorized or compiled inner loop, and the exact opposite of an iterator call chain.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Three execution models for the same plan, trading per-row speed against setup cost and flexibility."
+  headers={["Dimension", "Iterator (Volcano)", "Vectorized", "Compiled (codegen)"]}
+  rows={[
+    ["Unit of work", "One row per next() call", "Batch of hundreds to tens of thousands of column values", "Whole pipeline fused into one generated loop"],
+    ["Per-row CPU cost", "High: dispatch and branching per row", "Low: interpretation amortized over the batch", "Lowest: specialized machine code, registers"],
+    ["Setup latency", "None", "None", "Milliseconds to seconds of compile time"],
+    ["Flexibility and debuggability", "Excellent: operators plug together freely", "Good: fixed operator set, easy to add new ones", "Harder: every operator needs codegen support"],
+    ["SIMD friendliness", "Poor: call chain defeats auto-vectorization", "Excellent: tight loops over contiguous data", "Excellent: compiler vectorizes the fused loop"],
+    ["Work on compressed data", "No: rows are decoded first", "Often: bitmaps and RLE handled directly", "Sometimes: depends on generated code"],
+    ["Best fit", "OLTP point queries, extensibility", "Mixed and ad-hoc analytics, many query shapes", "Heavy predictable scans, few distinct queries"],
+    ["Representative engines", "PostgreSQL and most OLTP engines", "Snowflake, ClickHouse, DuckDB, Databricks Photon", "HyPer, Umbra (adaptive compile)"],
+  ]}
+/>
+
+The prose summary: vectorization buys most of the per-row win with none of the setup cost, which is why it is the mainstream choice for engines serving unpredictable workloads. Compilation buys the last factor of two to four, but only when queries are long and repetitive enough to amortize generation. The iterator model is not a mistake — it is the right model for workloads where queries touch a few rows and operators must compose freely. Note also that the three models exploit the *same* hardware facts (sequential access, tight loops, SIMD, compressed-data operation); they are different routes to the same destination.
+
+## Real-World Engineering Context
+
+- **HyPer** (Neumann, 2011) demonstrated that compiling whole pipelines through LLVM could outperform row-at-a-time execution by an order of magnitude; its successor **Umbra** adds adaptive compilation, interpreting small work packages while compiling in the background. Both are research systems from TU Munich; the compiled approach influenced commercial engines.
+- **Snowflake's** SIGMOD 2016 paper explicitly discusses choosing vectorized execution over code generation: vectorization delivered the needed speed while keeping the code base simpler and avoiding compile latency for the wide variety of queries its customers run. **ClickHouse** and **DuckDB** likewise built vectorized executors, with limited code generation where profiling justifies it.
+- **Databricks Photon** is a from-scratch vectorized C++ engine replacing the JVM-based execution for Spark SQL — a bet that vectorized native code on the same columnar data beats interpreted JVM row processing.
+- **MonetDB/X100** (CWI, 2005) and its commercial descendant **VectorWise** are the origin of the batch-at-a-time model in modern analytics; the X100 paper's measurements of CPU pipeline behavior remain the standard reference.
+- **PostgreSQL** remains the canonical iterator-model engine; it is superb at transactional point queries, and analysts who push billion-row scans through it feel exactly the per-row tax this lesson describes.
+
+For the systems angle of choosing an engine by workload shape, see the system design course's [Database Selection](/courses/system-design/03-databases/database-selection) lesson; for how skewed latency distributions affect what "the engine is slow" means, revisit [Describing Performance and Percentiles](/courses/data-intensive-applications/01-foundations-of-data-systems/describing-performance-and-percentiles).
+
+## Code: The Same Filter in Three Execution Shapes
+
+The TypeScript sketches below implement `quantity` filtering plus a sum, three ways. Inputs: a column array and a threshold; output: the sum of matching values. The point is the *shape* of the loops, not production quality — real engines use compiled inner loops and packed bitmaps, not JavaScript arrays.
+
+```ts
+// 1) Iterator model: one row at a time, per-row dispatch.
+function sumIterator(quantities: number[], threshold: number): number {
+  let sum = 0;
+  for (let i = 0; i < quantities.length; i++) {
+    // "What comparison do I run on this row?" decided per row.
+    if (quantities[i] > threshold) sum += quantities[i];
+  }
+  return sum;
+}
+
+// 2) Vectorized model: whole batches through fixed operators.
+function sumVectorized(quantities: number[], threshold: number, batch = 4096): number {
+  let sum = 0;
+  for (let start = 0; start < quantities.length; start += batch) {
+    const slice = quantities.slice(start, start + batch); // one contiguous batch
+    const mask = slice.map((q) => (q > threshold ? 1 : 0)); // batched predicate -> bitmap
+    sum += slice.reduce((acc, q, i) => acc + (mask[i] ? q : 0), 0); // batched sum
+  }
+  return sum;
+}
+
+// 3) Compiled model (simulated): the plan is fixed at code-generation
+//    time; constants are inlined, the loop is branch-light.
+function makeCompiledFilter(threshold: number) {
+  // "Generated" once per query shape; the threshold is hardcoded.
+  return (quantities: number[]): number => {
+    let sum = 0;
+    for (let i = 0; i < quantities.length; i++) {
+      const q = quantities[i];
+      if (q > threshold) sum += q; // no dispatch: the code IS the query
+    }
+    return sum;
+  };
+}
+```
+
+All three return the same number; they differ in how much per-row interpretation remains. In JavaScript the difference is muted (JIT-compilation muddies the comparison), but the shapes map exactly onto the production strategies: per-row dispatch, batched operators, and specialized generated code.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming compiled engines always win">
+Compilation wins when its fixed cost amortizes over many rows. An interactive dashboard issuing thousands of short, slightly different queries can spend more time generating code than executing it — and cache-miss-driven recompilation ("compile storms") is a real operational failure mode. Vectorized engines avoid the entire problem with zero setup cost, which is why several major engines deliberately chose them.
+</Warning>
+
+<Warning title="Confusing SIMD with parallelism">
+SIMD is data-level parallelism *inside one core*: one instruction, multiple values in wide registers. It is orthogonal to multi-threading, multi-core, and multi-machine parallelism, and it stacks with all of them. A vectorized engine exploits SIMD on a laptop; a distributed query planner exploits cluster parallelism; a good warehouse does both simultaneously. Claiming "we use SIMD, so we scale" conflates the two.
+</Warning>
+
+<Warning title="Optimizing the CPU before checking the I/O">
+The execution model only matters once the data reaches memory. If your query scans 9.6 TB row-oriented, no execution strategy rescues it; the iterator tax is noise next to the disk. Establish the byte-scanned baseline first (the previous lesson), then profile CPU. The fastest executed wrong plan is still wrong.
+</Warning>
+
+## Failure Scenarios
+
+1. **Compile storm on a BI dashboard.** A dashboard generates many distinct filter combinations; a compiled engine misses its plan cache repeatedly and burns CPU generating and compiling code for near-identical queries, and the query latency percentiles explode even though each plan is "optimal." *Detection:* dashboard p99 latency far above scan-time estimates; high compiler CPU usage. *Recovery:* adaptive engines fall back to interpretation for small data volumes; operationally, reduce distinct query shapes (shared filter templates) or cap plan-cache churn.
+2. **Vectorized engine, ultra-selective query.** A vectorized scan still processes batches of 4,096 values per column block, so a query matching 10 rows out of a billion pays batch-granularity costs across the whole scan when a row-store index would fetch 10 rows directly. *Detection:* high CPU time with tiny result sets. *Recovery:* add a secondary index over the selective column (as in [Secondary and Multicolumn Indexes](/courses/data-intensive-applications/03-storage-and-retrieval/secondary-and-multicolumn-indexes)), or route such queries to a different engine — analytics engines are for scanning, not point lookup.
+3. **Memory allocation churn in the batch layer.** A badly implemented vectorized operator allocates a fresh bitmap per batch; the allocator and cache traffic become the bottleneck, and profiles misleadingly "blame" SIMD. *Detection:* allocation-heavy flame graphs inside operators. *Recovery:* preallocated, reused buffers — production engines pool batch structures precisely for this reason.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A compiled engine spends 50 ms generating and compiling a query, then runs at 1 ns per row; a vectorized engine has zero setup and runs at 2.5 ns per row. Roughly how many rows must a query scan before compilation is faster overall?"
+  options={[
+    "About 33 million rows",
+    "About 2 million rows",
+    "Any query benefits, because compiled code is always faster per row",
+    "Compilation never pays off at these per-row rates"
+  ]}
+  correctIndex={0}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: A.</strong> Compilation recovers its 50 ms of fixed cost from the per-row saving of <code>2.5 - 1 = 1.5 ns</code>. Break-even: <code>50,000,000 ns / 1.5 ns = about 33 million rows</code>. Below that, the 50 ms setup exceeds the run-time saving, so the vectorized engine finishes first despite being slower per row.</p>
+    <p>This is exactly why engines serving ad-hoc interactive workloads (thousands of small, distinct queries) choose vectorization, while long predictable scans benefit from compilation — and why adaptive engines compile only when a query proves expensive.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain why a tight loop over a contiguous array of column values turns into SIMD instructions, while an operator chain that hands one row at a time through virtual next() calls generally does not."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Compilers auto-vectorize loops whose bodies are simple, whose memory accesses are contiguous and predictable, and whose control flow is stable across iterations. A batch loop over one column's values — "compare each of these 4,096 integers to a constant, write one bit each" — satisfies all three: the CPU can load eight 32-bit values into one 256-bit register and issue one instruction for all eight.</p>
+    <p>An iterator chain fails each condition: each <code>next()</code> is an indirect call whose target the compiler cannot prove constant, the row's data layout mixes types so accesses are not uniformly strided, and per-row branching (is this row filtered out? does this operator need more input?) defeats both the pipeline and vectorization. The work is still done — just scalar instruction by scalar instruction, with dispatch overhead added on top.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your team runs a vectorized warehouse (zero setup cost, 2.5 ns per row) serving two workloads: a nightly set of 40 heavy reports each scanning 5 billion rows, and a product analytics feature issuing roughly 50,000 short, distinct queries per day, each scanning about 20 million rows. A compiled engine (50 ms compile, 1 ns per row) becomes available. Which workload, if any, should move to the compiled engine, and why?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Nightly reports: move them.</strong> Each scans 5 billion rows, far above the ~33-million-row break-even. Compiled: <code>50 ms + 5e9 x 1 ns = about 5.05 s</code> per report. Vectorized: <code>5e9 x 2.5 ns = 12.5 s</code>. Compilation saves about 7.45 s per report, roughly 300 s across 40 reports, for a compile cost of only 2 s total.</p>
+    <p><strong>Interactive analytics: keep vectorized.</strong> Each 20-million-row query sits <em>below</em> break-even: compiled total <code>50 ms + 20 ms = 70 ms</code> versus vectorized <code>50 ms</code>. Worse, 50,000 distinct query shapes per day is a plan-cache and compile-storm hazard: much of the CPU would go to generating code rather than running queries. Vectorization gives nearly all the per-row benefit with none of the setup risk — the same reasoning Snowflake documented for its engine choice.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Once columnar storage removes the I/O bottleneck, per-row interpretation becomes the dominant cost; the execution model decides how many CPU cycles each scanned byte costs.
+- The iterator (Volcano) model — one row per `next()` call — composes beautifully and suits OLTP, but pays a dispatch-and-branch tax a billion times on analytical scans.
+- Vectorized engines process batches of column values in tight, cache-friendly, SIMD-friendly loops, amortizing interpretation over thousands of rows with zero setup cost; compiled engines generate specialized machine code whose constants are baked in, at the price of milliseconds-to-seconds of generation time.
+- Both fast models exploit the same hardware facts — sequential access, full pipelines, SIMD lanes, and operation directly on compressed data; they differ in route, not destination.
+- Compilation amortizes: with 50 ms compile cost and a 1.5 ns per-row saving, break-even is roughly 33 million rows — long predictable scans win, short ad-hoc queries lose, and adaptive engines hedge by compiling mid-flight.
+</KeyTakeaways>

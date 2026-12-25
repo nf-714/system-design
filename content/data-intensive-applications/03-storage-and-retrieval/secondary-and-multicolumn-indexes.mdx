@@ -1,0 +1,276 @@
+---
+title: "Secondary and Multicolumn Indexes: Clustered, Covering, and Concatenated"
+description: "See how databases index columns other than the primary key: non-unique secondary indexes, heap files versus clustered indexes, covering and index-only scans, concatenated index ordering rules, and what changes when the whole database fits in memory."
+module: "03-storage-and-retrieval"
+order: 4
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["b-trees", "log-structured-storage-engines", "many-to-many-relationships-and-joins"]
+tags: ["indexing", "secondary-indexes", "multicolumn-indexes", "covering-index", "clustered-index", "in-memory-databases", "oltp"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish primary from secondary indexes and explain the two ways engines handle non-unique keys (postings lists versus appended row identifiers).
+- Explain where the indexed row's data actually lives—heap file, clustered index, or inside the index itself—and how that changes query cost.
+- Predict, for any given query, whether a concatenated multicolumn index helps, partially helps, or is useless, based on column ordering rules.
+- Design covering indexes for index-only scans, and describe what in-memory databases do and do not change about indexing.
+
+## Introduction
+
+The storage engines of the previous three lessons—[LSM-trees](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines) and [B-trees](/courses/data-intensive-applications/03-storage-and-retrieval/b-trees)—were presented as key-value structures, which map naturally to a **primary key**: the unique identifier of a row, document, or vertex that other records reference. But real applications constantly need to find records by something *other* than the primary key: all orders belonging to a customer, all tickets in a certain status, all users with a given email. And as we saw when modeling [many-to-many relationships and joins](/courses/data-intensive-applications/02-data-models/many-to-many-relationships-and-joins), joins are only fast when the joined foreign-key column is indexed.
+
+That is the job of the **secondary index**. This lesson covers how secondary indexes handle non-unique keys, where the row data lives relative to the index, the ordering rules of multicolumn (concatenated) indexes, and what changes when the whole database lives in memory. If you want the query-writing practitioner's view—choosing indexes from query plans—the companion lesson on [database indexes](/courses/system-design/03-databases/database-indexes) in the system design course covers that side; here we go into the engine mechanics underneath.
+
+## The Problem Before the Solution
+
+You are building a support-ticket system. The `tickets` table has a primary key `ticket_id`, and it grows to 200 million rows—each a 400-byte row in an 80 GB table. Product wants three screens:
+
+1. All open tickets assigned to a given agent, newest first.
+2. A customer's ticket history, newest first.
+3. A dashboard counting tickets by status for the last 24 hours.
+
+Not one of these queries mentions `ticket_id`, so the primary key index is useless for all three. Without secondary indexes, every screen is an 80 GB full-table scan. Adding the right indexes is not enough by itself, though: each index changes the write path (recall the index-tax trade-off from the first lesson in this module), the wrong column order silently degrades to a scan, and whether the query must then visit the table at all depends on design decisions this lesson makes explicit.
+
+## First-Principles Explanation
+
+### Secondary indexes: the non-uniqueness problem
+
+A secondary index is structurally the same key-value index we have already built—either a B-tree or an LSM-tree—but with one crucial difference: the indexed values are not unique. Many rows share the same status, the same assignee, the same customer. Engines solve this in one of two ways:
+
+- **Postings list:** the index entry's value is a list of all matching row identifiers—like the postings lists of full-text search engines.
+- **Made-unique key:** append the row's primary key (or an internal row identifier) to the indexed value, so every index entry is unique: `(status, ticket_id)` as a single concatenated key.
+
+Both approaches let the same underlying engines (B-tree or log-structured) serve secondary indexes, which is why the engine families from earlier lessons power *all* the indexes in this lesson.
+
+### Where does the row live? Heap, clustered, and covering
+
+The key in an index is what you search by; what the index *stores* as its value is a separate design axis with three points:
+
+- **Heap file (nonclustered):** rows live in a separate heap—a store with no particular order (often append-only, reusing space from deleted rows). Every index entry points into the heap. PostgreSQL works this way. The heap avoids duplicating row data when you have many secondary indexes: the data exists once, and each index carries only a small reference. Updating a row in place works if the new value fits; if it grows and must move, every index must be updated to the new location, or a forwarding pointer must be left in the old spot.
+- **Clustered index:** the index *is* the table—an index whose leaves contain the full rows. MySQL's InnoDB always organizes a table as a clustered B-tree on its primary key, and SQL Server allows one clustered index per table. There is no separate heap and no "extra hop" for primary-key lookups; the trade-off is that secondary indexes cannot point at a stable disk location (rows move as pages split), so InnoDB's secondary indexes store the *primary key* as their value, and lookups resolve in two hops: secondary index to primary key, then clustered tree to row.
+- **Covering index (index with included columns):** a middle ground—store *some* columns beyond the search key inside the index, while the full row still lives in the heap or clustered index. If a query's needed columns all exist in the index, the engine answers entirely from the index—an **index-only scan**—never touching the heap or clustered tree at all. As with any duplication, it costs disk space and write time, and the database must keep the copies transactionally consistent.
+
+### Multicolumn indexes: concatenation and its ordering rules
+
+Frequently a query filters on several columns at once, and the most common multicolumn index is the **concatenated index**: one key built by appending columns in a specified order, like a paper phone book sorted by (last name, first name). The phone book also teaches the central rule: because last name dominates the sort, you can find everyone named "Klein," and you can find everyone named "Klein, Anna"—but you cannot find everyone with the first name "Anna," because Annas are scattered through the entire book, one per last name.
+
+Generalized: a concatenated index on `(a, b, c)` is usable for a query only through its **leftmost prefix**:
+
+- `a = ?` uses the index; the entries are grouped by `a`.
+- `a = ? AND b = ?` uses it and narrows further.
+- `a = ? AND b = ? AND c = ?` uses it fully.
+- `b = ?` alone (or `b = ? AND c = ?`) cannot use it for seeking—without a constraint on `a`, every distinct value of `a` interleaves the `b` values.
+- `a = ? AND c = ?` uses the index on `a`, but `c` is only a *filter* applied to the scanned entries, because `c` interleaves across all `b` values within each `a`.
+- Range predicates degrade the rest of the key: `a &gt; 100 AND b = ?` can seek on the `a` range but cannot seek on `b`, because within the range of `a` values, entries are sorted by `a` first.
+
+There is also a sort-order bonus: because entries within a fixed `a` are sorted by `b`, a query like `WHERE a = ? ORDER BY b` gets its ordering for free—no sort step at all.
+
+### When concatenation is not enough: multidimensional indexes
+
+A concatenated index cannot efficiently serve a query that ranges over *two* columns simultaneously—finding restaurants in a map viewport requires a two-dimensional range over (latitude, longitude), and a concatenated index can bound only one dimension at a time. Real systems answer such queries with specialized multidimensional structures: spatial indexes such as R-trees (PostGIS implements them on PostgreSQL's extensible indexing facility), or a space-filling curve that translates a 2D location into a single sortable number for a regular B-tree. The same idea extends to non-geographic dimensions—an index on (date, temperature) finds all observations in a year within a temperature band in one shot, where separate one-dimensional indexes would force a scan of everything in the year followed by filtering.
+
+### Keeping everything in memory
+
+Every structure so far exists to cope with disks. But RAM keeps getting cheaper, and many datasets are simply not that big—so why not keep the whole database in memory? **In-memory databases** pursue exactly that, with a spectrum of durability:
+
+- **Caching-only stores** such as Memcached accept that data vanishes on restart.
+- **Durable in-memory databases** achieve persistence by writing a log of changes to disk, taking periodic snapshots, or replicating in-memory state to other machines—and reload state from disk or a replica on restart. Redis and Couchbase provide weaker durability by writing to disk asynchronously; VoltDB, SingleStore, and Oracle TimesTen are relational in-memory engines.
+- The disk writes are still worthwhile operationally: files can be backed up, inspected, and analyzed by external tools.
+
+A counterintuitive fact about in-memory databases: their speed advantage does **not** come from avoiding disk reads. Given enough memory, a disk-based engine also serves almost every read from the operating system's block cache. The real win is avoiding the overhead of maintaining on-disk formats—the encoding, page layouts, and index structures designed for disk access—so in-memory engines can use simpler, faster structures. Research systems have even explored "anti-caching," letting in-memory datasets exceed RAM by evicting cold records to disk at record granularity, finer than the operating system's page-based swapping. In-memory stores also enable data models that are awkward on disk: Redis exposes queues, sets, and sorted sets directly, because with everything resident, those structures are simple to implement.
+
+## Practical Worked Examples
+
+Back to the ticket system. The team proposes `CREATE INDEX idx ON tickets (customer_id, created_at)`. Let us cost three query shapes against 200 million rows.
+
+<Calculation title="Costing a customer-history query three ways" summary="Index seek beats heap scan by three orders of magnitude; a covering index removes the remaining heap hops">
+Query: a customer's 1,200 tickets, newest first.
+Index entry size: customer_id (8 B) + created_at (8 B) + primary key (16 B)
+  = 32 bytes; index total = 200,000,000 x 32 B = 6.4 GB.
+
+1) No index, full heap scan: read all 80 GB.
+2) Index (customer_id, created_at), heap table:
+   Index side: seek to the customer's first entry, then read about
+     1,200 entries x 32 B = about 38 KB, already in created_at order.
+   Row side: 1,200 heap lookups. Each scattered row sits in a 4 KB page,
+     so worst case 1,200 random page reads = about 4.8 MB of random I/O.
+   Total: tiny index read plus 1,200 random heap hits.
+3) Covering index (customer_id, created_at, status) when the query only
+   needs status and created_at:
+   Index entries: 1,200 x about 40 B = 48 KB, sequential within the range.
+   Heap/clustered-tree lookups: 0. This is an index-only scan.
+</Calculation>
+
+The covering index turns 1,200 random I/O operations into one small sequential read—but note the price: the index now duplicates the `status` column for all 200 million rows, growing the index by about 400 MB and adding a write to be maintained on every status change.
+
+<WorkedExample title="Where the two-column index helps and where it fails">
+Helps:
+- 'WHERE customer_id = 42 ORDER BY created_at DESC' — equality on the first column, sort matched by the second: seek plus sequential read, no sort step.
+- 'WHERE customer_id = 42 AND created_at &gt; now - 30 days' — equality on the first column, range on the second: seek directly into the recent slice.
+
+Partially helps:
+- 'WHERE customer_id &gt; 1000 AND created_at &gt; yesterday' — the range on customer_id lets the index seek a slice, but within that slice entries are ordered by customer_id first, so created_at is only a filter.
+
+Fails:
+- 'WHERE created_at &gt; yesterday' — no constraint on customer_id, so recent tickets are scattered across the entire index: the engine must scan all 6.4 GB of index. This query needs its own index with created_at first (or a different design).
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Designing the ticket system's indexes, in order:
+
+1. **Enumerate real queries and their predicates.** The three product screens give: (agent, status) equality plus recency sort; (customer_id) equality plus recency sort; (status, created_at) range count.
+2. **Order each concatenated index for leftmost-prefix coverage.** `tickets(assignee_id, status, created_at)` serves screen 1 (and any assignee-only query); `tickets(customer_id, created_at)` serves screen 2; `tickets(status, created_at)` serves the dashboard's range count.
+3. **Decide row location per index.** With a heap table, each index ends at a heap reference; consider covering by appending the few columns the hottest queries return (for screen 3, `(status, created_at)` already *is* covering if the query only counts rows—no heap visit needed, since counting needs nothing but index entries).
+4. **Budget the write path.** Three secondary indexes means every INSERT writes three extra index entries, and every status update dirties two of them (the assignee index and the status index, since status is part of both keys). If status updates are extremely hot, consider indexing less volatile columns or accepting a scan for the rare dashboard query.
+5. **Verify with query plans.** Confirm each screen's plan shows an index seek or index-only scan, not a scan-and-filter.
+
+<ArchitectureDiagram
+  title="Query paths through secondary, clustered, and covering indexes"
+  caption="A secondary index narrows the search, but what happens next depends on where the row lives: a heap hop, a clustered-tree hop, or nothing at all if the index covers the query."
+  chart={`flowchart LR
+  Q["Query: customer's recent ticket statuses"] --> SEC["Secondary index on (customer_id, created_at)"]
+  SEC -->|"value is heap reference"| HEAP["Heap file: 1,200 scattered row fetches"]
+  SEC -->|"value is primary key (InnoDB style)"| PK["Clustered primary-key tree: 1,200 tree lookups"]
+  SEC -->|"status stored inside the index: covering"| DONE["Index-only scan: 48 KB sequential read, done"]
+`}
+/>
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Row-location designs and multicolumn ordering choices, judged by what they optimize."
+  headers={["Design", "Pros", "Cons"]}
+  rows={[
+    ["Heap file + nonclustered indexes", "Row data stored once; many cheap indexes; in-place updates avoid index churn when the new value fits", "Every indexed lookup pays a heap hop; growing rows move and need forwarding pointers or index updates"],
+    ["Clustered index (InnoDB-style)", "Primary-key lookups read one tree, no hop; range scans over the clustering key are sequential", "Secondary indexes must store primary keys (two-hop lookups); one clustering key per table; random primary keys cause page-split churn"],
+    ["Covering index / included columns", "Index-only scans eliminate heap or clustered hops entirely; the fastest possible read shape", "Duplicates columns: more disk, more write amplification, consistency work on every update"],
+    ["Concatenated (a, b) index", "Serves a-prefix queries with b ordering for free; one structure covers several query shapes", "Useless for b-only queries; range on a degrades b to a filter; wrong order silently degrades to scans"]
+  ]}
+/>
+
+Two cross-cutting trade-offs deserve prose. First, **every secondary index multiplies write work**: insert and update statements maintain all indexes whose keys are touched, which is why OLTP tables rarely carry more than a handful of carefully chosen indexes, and why indexing is a workload-design activity, not a schema-decoration activity. Second, **the clustered-versus-heap decision reshapes every other index**: InnoDB's secondary indexes store primary keys precisely because clustered rows move, so a fat primary key (say, a UUID plus several columns) silently fattens every secondary index in the table.
+
+## Real-World Engineering Context
+
+- **MySQL InnoDB** (verified): tables are clustered B-trees on the primary key; secondary indexes store the primary key value as their row locator, so a secondary-index lookup that needs full columns traverses two trees.
+- **PostgreSQL** (verified): heap tables with nonclustered B-tree indexes by default, plus specialized index types—GIN with postings lists for full-text and JSON indexing, and GiST/SP-GiST used by PostGIS for R-tree-style spatial indexes.
+- **SQL Server** (verified): supports one clustered index per table plus nonclustered indexes, and popularized included columns for covering designs.
+- **Redis, Memcached, VoltDB, SingleStore, Oracle TimesTen** (verified): the in-memory spectrum described above—caching-only through durable relational engines.
+- The ticket system in this lesson is a hypothetical teaching architecture, but its index designs mirror the standard patterns documented for the engines above.
+
+## Code Walkthrough
+
+The ticket-system schema and the queries that expose the ordering rules:
+
+```sql
+-- Heap table: rows live in the heap; indexes reference them.
+CREATE TABLE tickets (
+  ticket_id   BIGINT PRIMARY KEY,
+  customer_id BIGINT NOT NULL,
+  assignee_id BIGINT NOT NULL,
+  status      TEXT NOT NULL,          -- 'open' | 'pending' | 'closed'
+  created_at  TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX idx_customer_time ON tickets (customer_id, created_at);
+-- Covering variant: history screen needs no heap visit at all
+CREATE INDEX idx_customer_time_status ON tickets (customer_id, created_at, status);
+
+-- Uses the index: equality on column 1, range + sort on column 2
+SELECT status, created_at FROM tickets
+WHERE customer_id = 42 AND created_at > now() - interval '30 days'
+ORDER BY created_at DESC;
+
+-- Cannot seek the index: no constraint on customer_id (leftmost column)
+SELECT ticket_id FROM tickets
+WHERE created_at > now() - interval '1 day';   -- scans the whole index
+```
+
+The plans differ accordingly: the first query on the covering index is an index-only scan of a few dozen kilobytes; the second is a multi-gigabyte index scan despite the index existing—correct orderings matter more than index existence. Limitations: exact plan shapes (bitmap heap scans, for example) are engine-specific.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Indexing every column 'just in case'">
+Each secondary index is a real write amplifier and disk consumer, and—as the amplification math in the previous lesson showed—write cost is the scarce budget in write-heavy services. Indexes should be traceable to actual queries; anything else should be dropped and re-added when a query appears.
+</Warning>
+
+<Warning title="Getting the concatenated column order wrong">
+An index on (created_at, customer_id) does not serve 'customer_id = ? ORDER BY created_at', and an index on (customer_id, created_at) does not serve recent-ticket searches. The rule is mechanical—equality columns first, the range or sort column last within the prefix—and the failure mode is silent: the query runs, just slowly, via a scan or partial scan.
+</Warning>
+
+<Warning title="Assuming a clustered index is always better">
+Clustering removes one hop for primary-key lookups, but every secondary index now stores the primary key and pays a second tree traversal to resolve rows, and a wide or random primary key inflates and fragments all of them. Heap engines duplicate nothing and keep index entries skinny. Neither design dominates; they trade different read and write costs.
+</Warning>
+
+<Warning title="Assuming in-memory means the disk is irrelevant">
+Durable in-memory databases still write logs or snapshots to disk, and restarts reload state from those files or from replicas. The disk has simply moved from the read path to the durability path—and for compliance, backup, and inspection purposes, it still matters operationally.
+</Warning>
+
+## Failure Scenarios
+
+1. **Monotonic-key hot spot.** Indexing on `created_at` (or an auto-incrementing ticket_id) means every insert targets the same rightmost leaf page of that index: one page's latches serialize all inserts, and on a sharded future this becomes a hotspot. Detection: per-page contention metrics. Mitigation: avoid indexing pure append-only columns when possible, or use strategies that spread sequential keys.
+2. **Heap moves invalidating indexes.** An update that grows a row beyond its heap slot forces a move; indexes must be updated to the new location, multiplying the update's cost. Detection: update latencies correlated with row-size changes. Mitigation: PostgreSQL's HOT (heap-only tuple) updates avoid index churn when the updated columns are un-indexed and the new tuple fits in the same page—design index column sets accordingly.
+3. **Restart amnesia in a caching-only in-memory store.** A team treats Memcached-like stores as databases; a restart loses everything. Mitigation: treat them strictly as caches with downstream reconstruction, or move to a durable in-memory database with logging and replication.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A table has an index on (region, country, city). Which query CANNOT use the index to seek (narrow the search) at all?"
+  options={[
+    "WHERE region = 'EU' AND country = 'FR'",
+    "WHERE country = 'FR' AND city = 'Paris'",
+    "WHERE region = 'EU' AND city = 'Paris'",
+    "WHERE region = 'EU' ORDER BY country, city",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> The index is sorted region-first, then country, then city. Without a constraint on region (the leftmost column), entries for France are interleaved across every region—so seeking is impossible, exactly like searching a phone book by first name only.</p>
+    <p>Answer A uses a clean leftmost prefix. Answer C uses the index on region, with city acting as a filter over the scanned entries (country is unconstrained between them). Answer D is the bonus case: fixing region leaves entries ordered by country and city, so the sort comes free.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="In MySQL's InnoDB, why do secondary indexes store the primary key value instead of a direct reference to the row's location on disk?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>InnoDB clusters the table itself in a B-tree keyed by the primary key, with full rows in the leaves. Unlike a heap, where a row's position is stable, clustered rows move whenever pages split and rebalance—so a physical location stored in a secondary index would go stale constantly, and fixing it would mean updating every secondary index on every split.</p>
+    <p>The primary key, by contrast, is immutable for the life of the row. Storing it makes secondary index entries stable forever, at the price of a second traversal: the secondary index yields the primary key, and the clustered tree resolves it to the row. It also means the primary key's width is paid by every secondary index in the table—one more reason to keep primary keys small.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="An orders table (500 million rows, heap-based) has an index on (customer_id, created_at). The team's hottest API returns the last 20 orders per customer with three columns: order_id, total, status. Latency is dominated by random heap fetches. Propose a covering index, estimate its size versus the table, and name the two costs the team accepts by adding it."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Covering index:</strong> (customer_id, created_at, total, status)—with order_id typically being the index's row locator or appended primary key, all five needed values are available in the index, so the query becomes an index-only scan: seek to the customer's newest entries, read 20 entries, done. No heap visit per row.</p>
+    <p><strong>Size:</strong> at roughly 48 bytes per entry (8 + 8 + 8 + text + locator) across 500 million rows, the index is about 24 GB—real, but small next to a 200+ GB heap, and the scanned sliver per query is about 1 KB instead of 20 random page reads.</p>
+    <p><strong>Costs accepted:</strong> (1) write amplification—every order insert and every total/status update must now maintain this wider index; (2) storage and consistency overhead—the duplicated columns consume disk and must be kept transactionally in sync with the heap, which is also why the engine must do extra work to keep the copies consistent under concurrent updates.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Secondary indexes are ordinary B-tree or LSM structures over non-unique keys, handled either by postings lists or by appending the row's primary key to make every entry unique.",
+    "Where the row lives is a separate design axis: heap files keep one copy of the data with index hops on lookup; clustered indexes put rows in the leaves; covering indexes duplicate selected columns to enable index-only scans with zero hops.",
+    "A concatenated index on (a, b, c) is usable only through its leftmost prefix: equality on a enables seeking on b, a range on a demotes everything after it to filters, and b-only queries cannot seek at all.",
+    "The second column's sort order is a free ORDER BY for first-column equality queries—one of the cheapest wins in index design.",
+    "Multidimensional queries (map viewports, date-plus-temperature bands) need more than concatenation: R-trees, space-filling curves, or specialized indexes bound multiple dimensions at once.",
+    "In-memory databases are fast not because they skip disk reads (block caches already did that) but because they skip on-disk encoding overheads; durability comes from logs, snapshots, or replicas, and caching-only stores are not databases."
+  ]}
+/>

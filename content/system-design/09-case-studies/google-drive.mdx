@@ -1,0 +1,508 @@
+---
+title: "Design Google Drive"
+description: "Architect a cloud file storage and sync platform: content-defined chunking with dedup in object storage, a sharded metadata tree, a delta sync protocol with version vectors and conflict copies, permission inheritance, and versioning with trash semantics."
+module: "09-case-studies"
+order: 15
+difficulty: "advanced"
+readingTime: 24
+prerequisites: ["object-storage", "consistent-hashing", "idempotency", "authentication-and-authorization"]
+tags: ["case-study", "google-drive", "file-storage", "sync", "chunking", "dedup", "conflicts", "permissions", "versioning"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Design a cloud storage and file-sync platform comparable to **Google Drive**: hundreds of millions of users keep a folder on their laptop mirrored to the cloud, share files and folders with arbitrary permission grants, collaborate so that two people editing simultaneously produce two preserved copies instead of one lost file, and recover anything they delete or overwrite by mistake.
+
+The defining property of a Drive-style system is that **most bytes never change, and most changes are tiny**. Users store photos, PDFs, and videos that are written once, then rename or edit 2 KB of a 40 MB presentation. That asymmetry drives the whole architecture: files are split into **content-addressed chunks** so a one-paragraph edit uploads one chunk instead of the whole file; identical chunks across users are stored exactly once (**deduplication**); and the metadata database — the file tree, ownership, permissions, revisions — becomes the real heart of the system while object storage becomes a dumb, durable byte warehouse.
+
+The sync engine must be **stateless with respect to client connectivity**: laptops sleep, roam, and go offline for days. When they return, the client asks "what changed since my cursor?" and the server answers with a delta — exactly the inbox-cursor pattern from the [WhatsApp case study](/courses/system-design/09-case-studies/whatsapp), applied to files.
+
+## 2. Clarifying Assumptions
+
+- **Scale:** `1 billion` registered users, `100 million` daily active, `2 billion` files uploaded per day (averaging `1 MB` after compression, with a heavy long tail of documents and a small number of multi-GB videos).
+- **Change pattern:** `150 million` file *modifications* per day, where the median modified file is `4 MB` but the median *change* affects under `5%` of its bytes — the delta-sync goldmine.
+- **Dedup:** cross-user dedup saves `30%` of unique bytes (common documents, installers, media templates); per-user dedup saves another `20%` (users store copies of their own files).
+- **Collaboration:** `15%` of files are shared; folder trees up to millions of entries must list and search in under a second.
+- **Retention:** version history for `30 days` (or last `100` revisions), trash for `30 days`, then asynchronous permanent deletion.
+- **Out of scope:** real-time collaborative text editing (that is a CRDT/OT problem like Google Docs), e-discovery/legal hold products, and consumer backup of entire system drives.
+
+## 3. Functional Requirements
+
+1. **Reliable upload and download:** resumable, checksummed transfers of files up to `5 TB`; a dropped connection never restarts a nearly finished upload.
+2. **Delta sync:** a small edit to a large file uploads only the changed chunks; identical chunks anywhere in the system upload nothing.
+3. **Multi-device sync:** every device converges to the same file tree; changes propagate to other devices in seconds when online, and by delta-fetch on reconnect.
+4. **Conflict handling:** concurrent edits to the same file by two users (or two devices) preserve *both* versions — one keeps the canonical name, the other becomes a labeled conflict copy; nothing is silently overwritten.
+5. **Sharing and permissions:** grant read, comment, or write on files or folders to users, groups, or "anyone with the link"; grants inherit down the folder tree unless overridden per file.
+6. **Versioning and trash:** every change creates a revision; delete moves files to trash; both are recoverable within the retention window.
+
+## 4. Non-Functional Requirements
+
+- **Durability (`11 nines`) and availability (`99.99%`):** committed files survive datacenter loss; reads never depend on a single metadata shard's primary.
+- **Low sync latency:** a change on device A appears on device B within `5 s` (p95) when both are online; reconnect catch-up is proportional to *what changed*, not to the drive's size.
+- **Metadata latency:** file list and file detail reads under `100 ms` (p95); permission checks are on the critical path of every read, so they must be cached aggressively.
+- **Storage efficiency:** chunk-level dedup plus erasure coding keeps byte cost per logical GB low enough to give away `15 GB` per free account.
+- **Correctness under concurrency:** the tree is never corrupted by simultaneous renames, moves, and edits — operations are atomic per file and per folder-entry, and conflicts degrade into visible copies, never lost data.
+
+## 5. Capacity Estimation
+
+<Calculation title="Upload Bytes, Chunk Counts, Metadata Rows, and Dedup Savings" summary="2 PB/day uploaded · 65% stored after dedup (1.3 PB/day) · ~520M new chunk rows/day · 730B metadata objects at steady state">
+1. Upload ingest:
+   - 2 billion files/day × 1 MB avg = 2,000 PB/1,000 = 2 PB/day of logical upload (2e15 bytes).
+   - Ingress bandwidth = 2e15 × 8 ÷ 86,400 ≈ 185 Gbps average; evening peak 3x ≈ 0.5 Tbps.
+2. Chunking and dedup:
+   - Content-defined chunking at an average chunk size of 1 MB gives ~2 billion new chunks/day before dedup.
+   - Cross-user (30%) + per-user (20%) dedup means ~50% of chunk uploads are cache hits... combined saving 35% of unique bytes (dedup savings compound, not add: storing 1 − (0.70 × 0.80) = 44% saved). Let us assume 35% effective byte-level savings → 1.3 PB/day of new unique chunks.
+   - With erasure coding at 1.5x, disk consumption ≈ 1.95 PB/day ≈ 712 PB/year of raw capacity.
+3. Delta sync saving (the big win):
+   - 150 million modifications/day × 4 MB median file = 600 PB/day IF full files re-uploaded — 300x our upload budget!
+   - With chunk-level delta sync at a 5% median change footprint: 150e6 × 4 MB × 0.05 = 30 PB/day, a 20x reduction. Chunking is not an optimization here; it is the difference between a feasible and an absurd system.
+4. Metadata scale:
+   - File rows: assume 2 billion uploads/day is inflated by churn; steady-state growth of 1 billion files/day (many replaced/deleted) → after 2 years, ~500 billion file rows + ~200 billion folder rows.
+   - At ~1 KB per row, the tree is ~500-700 TB of metadata — relational-cluster scale, sharded by owner_id, plus per-row revisions in cold storage.
+   - Chunk index (chunk_hash → refcount) is the largest table: ~2 billion inserts/day at 100 bytes = 200 GB/day of index growth, kept in a distributed KV store.
+5. Notification plane:
+   - 100 million online devices × change-notification rate of ~1/sec for active users → 10s of millions of push notifications/sec at peak, routed by device.
+</Calculation>
+
+## 6. Core Entities
+
+- **User:** account identity; quota accounting (`used_bytes` tracked against plan limits).
+- **File / Folder (Node):** a logical tree node — `node_id`, parent, name, owner, mime type, size, `head_revision`, `synced_version_vector`. Folders are nodes too: one recursive permission tree.
+- **Chunk:** an immutable, content-addressed byte block (`chunk_hash` → blob in object storage; refcounted across files and revisions).
+- **Revision:** an immutable snapshot of a file's chunk list at a point in time (`revision_id`, ordered chunk hashes, size, author, timestamp).
+- **PermissionGrant:** one grant — (resource node, grantee user/group/link-scope, role: reader/commenter/writer, inherited flag).
+- **ChangeLog entry:** the ordered stream of tree mutations (upload, modify, rename, move, trash, restore, permission change) that drives delta sync — an event log per user, close in spirit to [event sourcing](/courses/system-design/06-event-driven-architecture/event-sourcing).
+- **Device:** a linked client with its own sync cursor into the ChangeLog.
+
+## 7. Database Schema Design
+
+```sql
+-- File tree, sharded by owner_id (one user's tree is co-located)
+CREATE TABLE nodes (
+  node_id        VARCHAR(24) PRIMARY KEY,
+  owner_id       VARCHAR(24) NOT NULL,
+  parent_id      VARCHAR(24) NOT NULL,        -- root sentinel for My Drive
+  name           VARCHAR(1024) NOT NULL,
+  is_folder      BOOLEAN NOT NULL,
+  mime_type      VARCHAR(128) NULL,
+  size_bytes     BIGINT NULL,
+  head_revision  VARCHAR(24) NULL,            -- files only
+  trashed        BOOLEAN NOT NULL DEFAULT FALSE,
+  modified_at    TIMESTAMPTZ NOT NULL,
+  version        BIGINT NOT NULL,              -- optimistic concurrency counter
+);
+CREATE INDEX idx_nodes_parent ON nodes (owner_id, parent_id, name);
+
+-- Immutable revisions: an ordered list of content-addressed chunks
+CREATE TABLE revisions (
+  revision_id    VARCHAR(24) PRIMARY KEY,
+  node_id        VARCHAR(24) NOT NULL,
+  chunk_hashes  TEXT NOT NULL,               -- ordered list
+  size_bytes    BIGINT NOT NULL,
+  author_id     VARCHAR(24) NOT NULL,
+  created_at    TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX idx_revisions_node ON revisions (node_id, created_at DESC);
+
+-- Permission grants, resolved by inheritance from nearest ancestor
+CREATE TABLE permission_grants (
+  grant_id      VARCHAR(24) PRIMARY KEY,
+  node_id       VARCHAR(24) NOT NULL,        -- the node the grant is attached to
+  grantee_type  SMALLINT NOT NULL,            -- user, group, link, domain
+  grantee_id    VARCHAR(64) NOT NULL,
+  role          SMALLINT NOT NULL,           -- reader, commenter, writer
+  inherited     BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at    TIMESTAMPTZ NOT NULL,
+  UNIQUE (node_id, grantee_type, grantee_id, role)
+);
+
+-- Per-user ordered change log: the sync backbone
+CREATE TABLE changelog (
+  owner_id     VARCHAR(24) NOT NULL,
+  seq          BIGINT NOT NULL,              -- monotonic per user
+  change_type  SMALLINT NOT NULL,            -- upload, modify, rename, move, trash, restore, perms
+  node_id      VARCHAR(24) NOT NULL,
+  payload      TEXT NOT NULL,                -- compact mutation description
+  device_id    VARCHAR(24) NOT NULL,
+  server_ts    TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (owner_id, seq)
+);
+```
+
+Two derived stores sit beside the relational core: the **chunk index** (`chunk_hash → {blob key, refcount}` in a distributed KV store — the dedup oracle) and **device cursors** (each device's last-applied `(owner_id, seq)` per relevant tree).
+
+## 8. API Design
+
+### Begin a resumable upload with dedup probe (`POST /v1/uploads`)
+
+```json
+// Request: the client has already split the file and hashed its chunks
+{
+  "filename": "q4-board-deck.pptx",
+  "parent_node_id": "fld_22ab",
+  "total_bytes": 41943040,
+  "chunk_hashes": ["sha256-a1f9", "sha256-77c0", "sha256-e2d4"]
+}
+
+// Response (201 Created)
+{
+  "upload_id": "upl_5cc2",
+  "missing_chunks": [
+    { "chunk_hash": "sha256-77c0", "upload_url": "/v1/uploads/upl_5cc2/chunks/sha256-77c0" }
+  ],
+  "deduped_chunk_count": 2
+}
+```
+
+The client uploads *only* the missing chunk: the first and third were already in the system (an earlier revision of this deck). This single endpoint is where dedup pays rent.
+
+### Commit the file revision (`POST /v1/files/f_9911/revisions`)
+
+```json
+// Request
+{
+  "upload_id": "upl_5cc2",
+  "parent_version": 42,
+  "chunk_hashes": ["sha256-a1f9", "sha256-77c0", "sha256-e2d4"]
+}
+
+// Response (201) - the version vector advanced, both devices stay consistent
+{
+  "revision_id": "rev_33d1",
+  "node_version": 43,
+  "conflict": false
+}
+```
+
+If the server's current `version` for the node has moved past `parent_version`, the response instead carries `"conflict": true` and a new conflict-copy node id (see section 12, Stage 2).
+
+### Delta sync (`GET /v1/sync/delta?cursor=884129&device_id=dev_771c`)
+
+```json
+// Response (200)
+{
+  "changes": [
+    { "change_type": "MODIFY", "node_id": "f_9911", "revision_id": "rev_33d1", "version": 43 },
+    { "change_type": "RENAME", "node_id": "f_8812", "name": "renamed-budget.xlsx", "version": 9 },
+    { "change_type": "TRASH", "node_id": "f_7700", "version": 12 }
+  ],
+  "next_cursor": 884135,
+  "has_more": false
+}
+```
+
+A device that was offline for a week replays this log page by page — O(changes), never O(files).
+
+## 9. Initial Naive Architecture
+
+A prototype treats Drive as "a database of files": one upload service writes whole files into object storage keyed by `file_id`, one relational DB stores rows, and clients poll a `/list` endpoint every 30 seconds to discover changes.
+
+<ArchitectureDiagram
+  title="Initial Naive Drive Prototype"
+  caption="Whole-file uploads and polling list endpoints make a 40 MB, one-paragraph edit cost 40 MB of transfer and up to 30 s of discovery latency."
+>
+```mermaid
+flowchart LR
+  Laptop["Laptop Client"] -->|"POST whole 40 MB file"| Upload["Upload Service"]
+  Upload -->|"PUT file_id - one blob per revision"| Blob[("Object storage: full copies")]
+  Phone["Phone Client"] -->|"GET /list every 30 s"| API["Metadata API"]
+  API --> DB[("Single Postgres: files + permissions")]
+  API -->|"GET whole file on change"| Blob
+```
+</ArchitectureDiagram>
+
+## 10. End-to-End Request Flow (Naive Design)
+
+1. The user saves a one-paragraph edit to a 40 MB deck; the client re-uploads all 40 MB, and the server stores a second complete 40 MB object — bytes and storage both double for a 5% change.
+2. The user's phone, polling every 30 seconds, sees the new revision a half-minute later and downloads the entire file again to show a preview.
+3. Two collaborators open the same sheet; both save; the second `PUT` overwrites the first's revision — a silent loss of one person's work.
+4. A folder shared with 50 people is permission-checked by walking the tree from the root on every read — 12 SQL joins per file open.
+
+## 11. Bottlenecks in the Initial Design
+
+1. **Whole-file transfer and storage:** 600 PB/day of re-uploaded bytes for what is really 30 PB of change (section 5, item 3) — a 20x bandwidth and storage waste.
+2. **No dedup:** the same 2 MB resume template stored by one million users consumes 2 TB instead of 2 MB.
+3. **Polling discovery:** 100M devices × poll every 30 s = 3.3M list requests/sec, nearly all returning "no changes."
+4. **Last-writer-wins data loss:** naive overwrite on concurrent saves violates the core promise of a collaboration tool.
+5. **Permission resolution on the hot path:** recursive per-read grant computation makes every file open O(tree depth) queries against the metadata primary.
+
+## 12. Incremental Architectural Evolution
+
+### Stage 1 — Content-defined chunking, content addressing, and the dedup oracle
+
+Files are split with **content-defined chunking** (a rolling-hash cut-point over the byte stream, average chunk size ~1 MB, bounded between 64 KB and 8 MB). Content-defined matters: with fixed-size blocks, inserting one byte at the front shifts *every* block boundary and changes every hash; with content-defined boundaries, an insertion creates one new chunk and leaves the rest byte-identical — dedup survives edits, which is the whole point.
+
+Each chunk is stored **once**, keyed by `sha256(content)`, in object storage; the **chunk index** maps hash → refcount. An upload becomes: client hashes chunks locally, the server probes the index, and only missing chunks transfer (the `missing_chunks` response in section 8). A revision is just an *ordered list of chunk hashes* — a 40 MB file is a ~40-entry manifest. Revision storage drops to a few KB, and identical chunks across files, revisions, and users cost one copy each.
+
+<WorkedExample title="Delta edit arithmetic on a 40 MB deck">
+A 40 MB presentation is edited: a paragraph replaced near the front (5 KB region) and a slide deleted at 70% through. With content-defined chunking (avg 1 MB chunks), the leading insert touches ~1-2 chunks and the deletion re-cuts ~2-3 chunks around the cut — about 5 of 40 chunks have new hashes. Upload = ~5 MB instead of 40 MB (8x less), and the new revision references 35 unchanged chunks plus 5 new ones. Two months later, restoring the old revision costs zero new storage: its chunk hashes still exist (refcounted by other revisions and other users' deduped copies) until every referencing revision falls out of the retention window.
+</WorkedExample>
+
+### Stage 2 — Optimistic concurrency and conflict copies
+
+Every node carries a `version` counter. A modification commits with **optimistic concurrency control** (the `parent_version` field): the commit's conditional update is `UPDATE nodes SET version = version + 1 WHERE node_id = $1 AND version = $2` — if zero rows match, someone else committed first. What happens next is the product decision: the server **creates a conflict copy** — the loser's upload becomes a new node named `deck (conflicted copy from alice@x.com 2026-01-04)` alongside the winner's canonical file. Nothing merges silently, nothing is lost, and humans resolve the fork exactly like they resolve it in real life: by looking at both copies. (This differs from a document editor with real-time merge, which needs CRDT/OT machinery — out of scope here.)
+
+For **multi-device single-user** edits, the same mechanism applies across devices, and the client additionally uses the change log to detect that its own stale edit lost a race, showing the conflict copy locally.
+
+<ArchitectureDiagram
+  title="Stage 2: Delta Sync via a Per-User Change Log and Push Cursors"
+  caption="Devices subscribe to their trees' change log; a long-poll notification tells them a cursor advanced, and a paginated delta fetch replays only the changes - the same cursor pattern as a messenger inbox."
+>
+```mermaid
+flowchart LR
+  Laptop["Laptop (online)"] -->|"modify + parent_version"| SyncAPI["Sync API"]
+  Phone["Phone (offline 7 days)"] -->|"GET delta from saved cursor"| SyncAPI
+  SyncAPI --> Meta[("Sharded metadata: nodes, revisions, permissions")]
+  SyncAPI --> Log[("Per-user change log: (owner, seq)")]
+  SyncAPI -->|"conditional version CAS: conflict copy on mismatch"| Meta
+  Log --> Notify["Change notifier (long-poll / push)"]
+  Notify -->|"wake device"| Laptop
+  Laptop -->|"GET delta pages O(changes)"| Log
+```
+</ArchitectureDiagram>
+
+### Stage 3 — Permission inheritance, versioning, and trash as log replays
+
+- **Effective permissions with inherited grants:** a grant attaches to a node and flows down. The *effective* permission set for a file is computed by walking up to the root and merging — but this is cached: a `resolved-perms` cache keyed by `(node_id, grantee)` computed lazily and invalidated by change-log entries on any ancestor. Reads hit the cache (`~1 µs`), writes pay the walk once.
+- **Versioning is free by construction:** revisions are immutable chunk lists; a "new version" is one more manifest row. Retention policy (100 revisions / 30 days) is enforced by a background reaper that decrements chunk refcounts — a chunk's blob is deleted only when its refcount reaches zero (garbage collection, not deletion).
+- **Trash is a flag, not a copy:** trashing sets `trashed = true` and logs a `TRASH` change; devices show the item in their local trash; a reaper hard-deletes (and drops revision refs) after 30 days. "Empty trash" is the same path with a shorter fuse. The change-log pattern means permission changes, renames, and trash all flow through one mechanism — [event-driven architecture](/courses/system-design/06-event-driven-architecture/event-driven-architecture) applied to a file tree.
+
+### Chunk refcount bookkeeping (TypeScript sketch)
+
+```ts
+interface ChunkIndex {
+  probe(hashes: string[]): Promise<Map<string, boolean>>;       // exists?
+  acquire(hashes: string[]): Promise<void>;                     // refcount += 1
+  release(hashes: string[]): Promise<void>;                     // refcount -= 1; GC at 0
+}
+
+export class RevisionStore {
+  constructor(
+    private readonly chunks: ChunkIndex,
+    private readonly nodes: { casBumpVersion(nodeId: string, parentVersion: number): Promise<boolean> },
+    private readonly revisions: { insert(rev: Revision): Promise<void> },
+    private readonly changelog: { append(ownerId: string, entry: Change): Promise<number> },
+  ) {}
+
+  async commitRevision(
+    nodeId: string,
+    parentVersion: number,
+    newChunkHashes: string[],
+    author: string,
+  ): Promise<{ ok: boolean; conflictCopyId?: string }> {
+    // 1. Optimistic concurrency: exactly one writer advances the version.
+    const won = await this.nodes.casBumpVersion(nodeId, parentVersion);
+    if (!won) {
+      // 2. Loser becomes a visible conflict copy - never a silent overwrite.
+      const conflictCopyId = await this.createConflictCopy(nodeId, newChunkHashes, author);
+      return { ok: false, conflictCopyId };
+    }
+    // 3. Winner stores an immutable manifest and owns refcounts on its chunks.
+    await this.revisions.insert({
+      revisionId: crypto.randomUUID(),
+      nodeId,
+      chunkHashes: newChunkHashes,
+      sizeBytes: -1, // computed by the caller from chunk sizes
+      authorId: author,
+      createdAt: new Date(),
+    });
+    await this.chunks.acquire(newChunkHashes);
+    await this.changelog.append(ownerOf(nodeId), { type: "MODIFY", nodeId, chunkHashes: newChunkHashes });
+    return { ok: true };
+  }
+
+  private async createConflictCopy(nodeId: string, hashes: string[], author: string): Promise<string> {
+    // Same parent folder, suffix name with author + date; acquire refcounts on its chunks.
+    const copyId = "f_conf_" + crypto.randomUUID().slice(0, 12);
+    await this.chunks.acquire(hashes);
+    await this.changelog.append(ownerOf(nodeId), { type: "CONFLICT_COPY", nodeId: copyId, fromNode: nodeId });
+    return copyId;
+  }
+}
+
+function ownerOf(_nodeId: string): string {
+  throw new Error("wired to metadata shard in production");
+}
+```
+
+**Rationale and limits:** refcounting is what makes dedup safe — delete a blob too early and other files' revisions silently rot; delete too late and storage leaks. Production systems keep the refcount index in a strongly consistent KV store and treat refcount-zero GC as an audited, rate-limited background job (the same [idempotency](/courses/system-design/05-distributed-systems/idempotency) discipline as any at-least-once consumer). The sketch omits quota accounting, which rides the same commit path (`used_bytes` debited against unique bytes owned).
+
+## 13. Caching Strategy
+
+- **Resolved-permission cache:** `(node_id, grantee) → role` computed from the inherited grant chain; invalidated by change-log entries on the node or any ancestor. This is the single most important cache in the system — it sits on every read.
+- **Tree/list cache:** folder listings cached with version-keyed keys (`folder:{id}:{version}`) so any mutation naturally invalidates; renames and moves change versions, not cache keys.
+- **Chunk existence probe results:** short-lived negative cache for "hash not present" (minutes) — long enough to absorb retry storms, short enough to not fight fresh uploads.
+- **Change-log tail cache:** the newest pages of each user's log stay hot for the reconnect-catch-up path — the common case is "a few changes since yesterday."
+- **What not to cache:** download authorization for sensitive scopes is re-checked per session; quota counters are always read from the authoritative ledger.
+
+## 14. Asynchronous Processing & Queues
+
+- **Chunk GC pipeline:** revision retention reapers and trash purgers emit refcount-decrement jobs into a durable queue; GC workers delete blobs only after the decrement commits — at-least-once with idempotent deletes (deleting a missing blob is success).
+- **Search indexing queue:** file names, extracted text, and thumbnails flow asynchronously into the search index; a new file is searchable seconds after upload but upload latency never includes indexing.
+- **Thumbnail and preview generation:** worker fleet renders previews per device class on first request and caches them in object storage.
+- **Notification fan-out:** change-log commits publish to a notifier that wakes subscribed devices (long-poll or platform push); fan-out for a file shared with 50 people is 50 pushes through a queue, not 50 synchronous sends.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Metadata sharding by `owner_id`:** one user's tree (nodes, grants, revisions, change log) lives on one shard — every sync transaction touches a single shard, eliminating cross-shard 2PC. A folder shared *into* another user's drive references nodes cross-shard by id, with permissions resolved through the owner's shard plus the viewer's grant cache.
+- **Chunk index partitioning by `chunk_hash`:** probes are point lookups; refcount updates are single-partition transactions per chunk.
+- **Object storage:** erasure-coded (`1.5x`), content-addressed, region-replicated for durability; chunks are immutable so replication never has a conflict path.
+- **Change log as an LSM/append-only structure:** per-user ordered logs with sequence numbers, retained ~90 days for cursors; older syncs fall back to a manifest snapshot ("your tree is this; continue from seq N").
+- **Replication:** metadata shards run one primary plus replicas across availability zones; the change log is replicated first because cursors drive correctness of sync, while display metadata can lag by milliseconds.
+
+## 16. Consistency Model
+
+- **Tree mutations (rename, move, commit):** strongly consistent, serialized per node (and per parent folder for entry operations) via the version CAS — the tree is never in two states at once for a given reader.
+- **Chunk existence:** strongly consistent probes; an upload either sees the chunk (and skips it) or stores it — a race that stores the same chunk twice converges to one object (content addressing makes double-writes idempotent).
+- **Delta sync:** monotonic per user — a cursor is never handed an earlier sequence after seeing a later one; this read-your-progress guarantee is what makes replay-safe sync possible.
+- **Conflict resolution:** AP by design — concurrent writers both succeed, one canonically, one as a copy. Availability is chosen over automatic (and data-destroying) resolution; the merge decision is delegated to humans.
+- **Permissions:** strong at grant evaluation for *new* accesses; cached results may be a few seconds stale on revocation bursts — the acceptable window for most sharing, with an instant-invalidation path for security-critical revocations (a "kill switch" that flushes the resolved-perms cache for the subtree).
+
+<Warning title="Never delete chunks with the revision that created them">
+The most catastrophic class of bug in a deduplicated store is premature chunk deletion: revision 42 is deleted, its unique-looking chunk blob is deleted with it — and it turns out revision 41 of another user's file referenced the same content-addressed blob (cross-user dedup), silently corrupting *their* file. Refcount decrements must flow through the same durable, idempotent pipeline as the deletes, and GC workers must treat "refcount == 0 in the authoritative index" — not "no revision I can see" — as the only delete trigger.
+
+</Warning>
+
+## 17. Failure Handling and Recovery
+
+- **Upload interrupted at 39 of 40 MB:** resumable sessions track committed chunks (each chunk is its own object PUT); reconnect probes and uploads only the missing chunk — the resumability unit is the chunk, not the file.
+- **Metadata shard primary failure:** sync for affected users stalls a few seconds during promotion (consistency over availability for tree mutations, the same CP-per-operation budgeting as the [CAP lesson](/courses/system-design/05-distributed-systems/cap-theorem)); cursors and an append-only log make post-failover recovery deterministic — clients replay from cursor, not from scratch.
+- **Change-log notification loss:** a missed push just delays discovery to the client's periodic cursor check; correctness never depends on notifications arriving.
+- **GC worker crash between decrement and blob delete:** the decrement is durable and idempotent; a restarted worker re-reads the index and deletes blobs with zero refcount. Deleting a nonexistent blob is success, so retries converge.
+- **Client clock skew / duplicate commits:** the CAS on `parent_version` plus client-generated request ids make double-commits after a retry visible and idempotent — the server returns the already-committed revision instead of creating a duplicate node.
+
+## 18. Security Considerations
+
+- **Authorization is the product surface:** every byte read passes a permission check against the resolved cache; link-sharing scopes are grants too ("anyone with the link" is a grantee type, revocable like any other).
+- **Object storage access:** download URLs are short-lived, signed, and scoped to `(chunk, requester session)` — blobs are never public; content addressing must not become content *discoverability*.
+- **Encryption:** TLS in transit; at rest, chunk blobs are encrypted with envelope encryption (per-object data keys under a KMS-held master); key rotation re-wraps keys, never re-encrypts exabytes (note this is *server-side* encryption — Drive is not end-to-end encrypted, and that is a product decision with real trade-offs the design should state honestly).
+- **Quota abuse and ransomware patterns:** mass-modification anomaly detection (a client rewriting an entire tree is either ransomware or a mistaken `mv`); version history *is* the disaster recovery for both.
+- **Audit:** every permission change is a change-log entry — sharing history is queryable, which is both a security feature and a compliance requirement.
+
+## 19. Observability
+
+- **Sync SLOs:** change-to-propagate p95 (`< 5 s` online), delta fetch duration by tree size (must be O(changes)), reconnect catch-up p95 by offline duration.
+- **Storage efficiency dashboards:** dedup ratio by content class, GC lag (refcount-zero blobs pending delete), orphan-chunk audits (blobs with zero refs — must trend to zero), and the reverse audit: every referenced chunk hash must resolve to a blob (sampled).
+- **Metadata plane:** shard latency p95, CAS conflict rate (a rising conflict rate in a team's tree predicts user pain before users complain), permission-cache invalidation lag.
+- **Upload plane:** chunk upload retry rate, resumable-session recovery rate, per-chunk error slices by network class.
+- **Invariant monitors:** change-log sequence monotonicity per user; version counters never regress; `used_bytes` reconciles with the sum of unique owned chunk sizes nightly.
+
+## 20. Trade-offs and Alternatives
+
+<TradeOffTable
+  title="Drive-Style Storage and Sync Trade-offs"
+  caption="Chunk-level addressing, optimistic concurrency, and human-resolved conflicts trade infrastructure complexity for bandwidth efficiency and zero data loss."
+>
+
+| Design Choice | Selected Solution | Alternative Rejected | Trade-off & Justification |
+| :--- | :--- | :--- | :--- |
+| **Transfer unit** | Content-defined chunks (~1 MB) with hash probing | Whole-file upload | 20x less bandwidth on edits and free dedup; costs a client-side chunker, a giant hash index, and refcount GC. |
+| **Conflict policy** | Conflict copies (both versions preserved) | Last-writer-wins | Zero silent loss at the cost of occasional cleanup chores and conflict-copy UX. |
+| **Sync transport** | Per-user change log + cursors + push wakeups | Polling list endpoints | O(changes) catch-up vs O(tree) scans; costs a durable log tier and cursor bookkeeping. |
+| **Metadata consistency** | Strong per-node CAS, shard by owner | AP multi-master tree | Tree mutations are rare relative to reads; strong keeps renames/moves sane. Conflicts surface as copies, not corrupt trees. |
+| **Chunk addressing** | Global content-addressed dedup | Per-user namespace | 35-44% byte savings; cost: cross-user side channels (existence of a hash leaks that content exists) and strict refcount correctness. |
+| **Encryption** | Server-side envelope encryption | End-to-end | Enables dedup, search, thumbnails, and sharing UX; honestly gives up zero-knowledge privacy — a stated product trade-off. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Google Drive-Style Architecture"
+  caption="Clients chunk and hash locally; only missing chunks and manifests cross the wire; a sharded metadata tree with a per-user change log drives delta sync; refcounted content-addressed chunks live in erasure-coded object storage."
+>
+```mermaid
+flowchart TB
+  Clients["Devices: laptop, phone, web"] -->|"POST uploads (chunk hashes, get missing list)"| UploadSvc["Upload service"]
+  UploadSvc --> ChunkIdx[("Chunk index: hash to refcount (KV)")]
+  Clients -->|"PUT missing chunks"| Blob[("Erasure-coded content-addressed object storage")]
+  Clients -->|"commit revision (parent_version CAS)"| SyncSvc["Sync service"]
+  SyncSvc --> Meta[("Metadata shards by owner: nodes, revisions, grants")]
+  SyncSvc --> Log[("Per-user change log")]
+  Log --> Notifier["Change notifier: wake devices"]
+  Notifier --> Clients
+  Clients -->|"GET delta from cursor"| SyncSvc
+  SyncSvc --> PermCache[("Resolved-permissions cache")]
+  GC["Refcount GC reapers (trash, retention)"] --> ChunkIdx
+  GC --> Blob
+  Workers["Async workers: search index, thumbnails"] --> Log
+```
+</ArchitectureDiagram>
+
+**Verified vs. teaching:** publicly documented/verifiable industry facts include content-defined chunking and dedup in cloud backup/storage systems (Dropbox and others have described chunked deduplication), resumable/chunked upload protocols, conflict-copy semantics popularized by Dropbox, and Drive's public revision-history and trash windows (30 days for trash as of this writing). The exact schema, cache design, and refcount pipeline here are a teaching reconstruction in that shape, not a disclosed internal design.
+
+## 22. Requirement Verification
+
+- **Delta sync:** a 5% edit to a 40 MB file moves ~5 MB, not 40 MB — verified by the chunk-manifest arithmetic in the worked example.
+- **Dedup:** the upload-probe endpoint skips existing chunks before any byte moves; cross-user savings verified by the chunk index's global hash key.
+- **No silent data loss:** every commit passes a version CAS; losing writers get conflict copies — the guarantee holds even across simultaneous three-way edits (each loser becomes a distinct copy).
+- **Offline catch-up:** cursors plus a paginated change log make reconnect cost O(changes since cursor), not O(tree size).
+- **Sharing at scale:** inherited-grant resolution cached per (node, grantee) keeps the per-read permission check off the metadata primary.
+- **Recoverability:** revisions and trash are metadata states over immutable chunk manifests — restore costs a row flip, not a byte copy.
+
+## 23. Interview Follow-Up Questions
+
+1. **Why content-defined chunking instead of fixed-size blocks?**
+   - *Reasoning:* Fixed blocks re-cut everything after an insertion — one added byte shifts all subsequent boundaries and re-hashes the entire tail, destroying dedup on edited files (the majority of changes). Rolling-hash boundaries anchor to content, so edits touch only the chunks they overlap. Delta sync *is* dedup across revisions; both depend on the same property.
+2. **A user drags a 10,000-file folder into another shared folder. What does the sync system actually send to other devices, and what could go wrong?**
+   - *Reasoning:* The move is a metadata mutation: per-file `MOVE` change-log entries (or one batched entry referencing a range), zero bytes. Risks: permission inheritance changes for everyone below (a private folder dragged into a public share leaks access — hence subtree permission-change detection and audit), and cross-shard effects if the destination tree has a different owner (the design avoids this by moving links within the owner's shard, with the grant flowing through the shared parent).
+3. **How do you prevent a client from using the chunk index as an oracle ("does anyone else have this file?")?**
+   - *Reasoning:* Probe responses reveal hash existence, and hash existence reveals content existence — a documented side channel of dedup systems. Mitigations: per-user salting is impossible (it breaks dedup); practical answers include rate-limiting probes, requiring authentication with abuse scoring, randomizing the *response* only for clearly sensitive content classes, and accepting the trade-off explicitly — a good interview acknowledges that global dedup and zero side channels are irreconcilable, and states which one the product chose.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A user changes one paragraph at the beginning of a 40 MB document stored in 1 MB content-defined chunks. Roughly how many chunks must be uploaded, and why is this NOT approximately 'the number of bytes changed divided by chunk size'?"
+  options={[
+    "About 5 chunks, because chunk boundaries are content-anchored: only chunks overlapping the edit re-cut, the rest keep identical hashes",
+    "About 1 chunk, because a paragraph always fits in one chunk regardless of position",
+    "All 40 chunks, because every chunk hash includes the file's total length",
+    "Zero chunks, because the server diff-fills edited regions automatically",
+  ]}
+  correctIndex={0}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: A.</strong> An edit near the front shifts nothing downstream: rolling-hash cut points are derived from local content, so bytes after the edit produce the same boundaries and the same hashes. Only the chunk containing the edit (plus possibly a neighbor split by the new boundary) re-cuts and uploads. If chunk hashes depended on file length or global position, every edit would invalidate the tail — which is exactly why fixed-size block schemes lose dedup on edits.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Alice and Bob both have a shared spreadsheet open offline in a plane. On landing, both devices commit within the same second. Describe the exact sequence of events in the server, and what each person sees when their clients next sync."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Step 1 — first commit wins the CAS:</strong> Alice's commit arrives first; her `parent_version` matches the current node version, so the conditional update succeeds, version advances (42 to 43), a new revision manifest is stored, and a `MODIFY` change is appended to the log.</p>
+    <p><strong>Step 2 — Bob's CAS fails:</strong> Bob's commit carries `parent_version` 42, but the node is now at 43 — zero rows match the conditional update. The server does not overwrite: it stores Bob's chunk manifest as a new conflict-copy node beside the original, named with his identity and date, and logs a `CONFLICT_COPY` change.</p>
+    <p><strong>Step 3 — both devices converge:</strong> On delta sync, Alice sees her file updated with her revision (version 43). Bob sees the canonical file at Alice's revision AND his own `spreadsheet (conflicted copy from bob@x.com 2026-01-04)` — both versions preserved, nothing lost. Whoever reviews the folder merges manually, and the conflict copy becomes a normal file that can itself be versioned.</p>
+    <p><strong>Why not auto-merge?</strong> Merging arbitrary file types (spreadsheets, decks, binaries) is unsolved in the general case; the system's contract is preservation plus visibility, delegating the merge to humans — the deliberate AP choice from the [consistency section](/courses/system-design/05-distributed-systems/strong-and-eventual-consistency).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Using section 5's numbers, a naive whole-file system would re-upload 600 PB/day for modifications. Compute the daily upload volume with content-defined chunking at a 5% median change footprint, and the annual raw disk consumption if dedup saves 35% of new unique bytes and erasure coding adds 50% overhead."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Modification upload volume:</strong> 150 million modifications × 4 MB × 5% changed bytes = <code>150e6 × 4 MB × 0.05 = 30 PB/day</code> — a 20x reduction from 600 PB/day.</p>
+    <p><strong>New unique bytes per day:</strong> fresh uploads (2 PB logical) plus modification deltas (30 PB) = 32 PB logical; after 35% dedup savings = <code>32 × 0.65 ≈ 20.8 PB/day</code> of new stored chunks.</p>
+    <p><strong>Annual raw disk:</strong> 20.8 PB/day × 365 = 7,592 PB logical-year of chunks; with 1.5x erasure coding overhead ≈ <code>11,388 PB ≈ 11.4 EB/year</code> of raw capacity — large, but 20x smaller than the naive whole-file, no-dedup design, which would need roughly 230 EB/year of raw disk.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways points={[
+  "Chunk the bytes, tree the metadata: files become ordered lists of content-addressed chunks in object storage, while a sharded relational tree owns names, permissions, and revisions.",
+  "Content-defined chunking is what makes delta sync and dedup the same mechanism — edits touch only the chunks they overlap, everywhere else the hashes are unchanged.",
+  "Optimistic concurrency with conflict copies guarantees no silent data loss: concurrent writers both survive, one canonically and one visibly, and humans do the merge.",
+  "Delta sync rides a per-user ordered change log with device cursors — offline catch-up costs O(changes), never O(tree size).",
+  "Refcounted chunks are the safety core of dedup: a blob is deleted only when the authoritative index says zero references remain, through an idempotent GC pipeline.",
+  "Permission inheritance is resolved once and cached per (node, grantee); the cache sits on every read, so invalidation on ancestor changes is a correctness path, not an optimization.",
+]} />

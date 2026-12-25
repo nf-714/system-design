@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft, ArrowRight, ChevronRight, Clock, Tag } from "lucide-react";
+import { ArrowLeft, ArrowRight, Clock } from "lucide-react";
 import {
   getAllCourses,
   getAllLessons,
@@ -74,54 +74,22 @@ export default async function LessonPage({
     <>
       <ReadingProgress />
       <div className="mx-auto flex max-w-[1140px] gap-10 px-4 py-8 sm:px-8 sm:py-10">
-        <article className="min-w-0 max-w-[760px] flex-1">
-          <nav
-            aria-label="Breadcrumb"
-            className="mb-6 flex flex-wrap items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400"
-          >
-            <Link
-              href="/"
-              className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
-            >
-              Curriculum
-            </Link>
-            <ChevronRight className="h-3.5 w-3.5" />
-            <Link
-              href={`/courses/${courseSlug}`}
-              className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
-            >
-              {course.title}
-            </Link>
-            <ChevronRight className="h-3.5 w-3.5" />
-            <Link
-              href={`/courses/${courseSlug}/${meta.moduleSlug}`}
-              className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
-            >
-              Module {String(meta.moduleOrder).padStart(2, "0")}:{" "}
-              {meta.moduleTitle}
-            </Link>
-            <ChevronRight className="h-3.5 w-3.5" />
-            <span className="font-medium text-zinc-900 dark:text-zinc-100">
-              {meta.title}
-            </span>
-          </nav>
-
-          <header className="space-y-4 border-b border-zinc-200 pb-7 dark:border-zinc-800">
+        <article className="enter-fade min-w-0 max-w-[760px] flex-1">
+          <header className="space-y-4 border-b border-line pb-7">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="rounded-md bg-blue-50 px-2 py-0.5 font-mono font-medium text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
-                  M{String(meta.moduleOrder).padStart(2, "0")} · L
-                  {String(meta.order).padStart(2, "0")}
+              <div className="flex flex-wrap items-center gap-2 text-[13px] text-muted">
+                <span className="mr-1 text-fg">
+                  Module {meta.moduleOrder}, lesson {meta.order}
                 </span>
-                <span className="rounded-md border border-zinc-200 px-2 py-0.5 font-medium text-zinc-700 dark:border-zinc-800 dark:text-zinc-300">
+                <span className="rounded-full bg-hover px-2.5 py-1">
                   {capitalize(meta.difficulty)}
                 </span>
-                <span className="inline-flex items-center gap-1 text-zinc-500 dark:text-zinc-400">
-                  <Clock className="h-3.5 w-3.5" />
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-hover px-2.5 py-1">
+                  <Clock className="size-3.5" />
                   {meta.readingTime} min read
                 </span>
                 {meta.origin ? (
-                  <span className="rounded-md border border-zinc-200/80 bg-zinc-50 px-2 py-0.5 text-[11px] text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+                  <span className="rounded-full bg-hover px-2.5 py-1">
                     {meta.origin}
                   </span>
                 ) : null}
@@ -130,17 +98,17 @@ export default async function LessonPage({
               <LessonActions lessonId={lessonId} compact />
             </div>
 
-            <h1 className="text-3xl font-bold tracking-tight text-zinc-950 sm:text-4xl dark:text-zinc-50">
+            <h1 className="font-display text-3xl text-balance text-fg sm:text-[40px] sm:leading-[1.1]">
               {meta.title}
             </h1>
 
-            <p className="text-base leading-relaxed text-zinc-600 dark:text-zinc-400">
+            <p className="text-base leading-relaxed text-muted">
               {meta.description}
             </p>
 
             {resolvedPrerequisites.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
-                <span className="font-medium text-zinc-500 dark:text-zinc-400">
+                <span className="font-medium text-muted">
                   Prerequisites:
                 </span>
                 {resolvedPrerequisites.map(({ key, lesson }) =>
@@ -148,14 +116,14 @@ export default async function LessonPage({
                     <Link
                       key={key}
                       href={lesson.href}
-                      className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-zinc-700 transition hover:border-blue-400 hover:text-blue-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-blue-500 dark:hover:text-blue-400"
+                      className="rounded-full border border-line px-2.5 py-1 text-soft transition hover:border-accent hover:text-accent"
                     >
                       {lesson.title}
                     </Link>
                   ) : (
                     <span
                       key={key}
-                      className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400"
+                      className="rounded-full border border-line px-2.5 py-1 text-muted"
                     >
                       {key}
                     </span>
@@ -166,11 +134,10 @@ export default async function LessonPage({
 
             {meta.tags.length > 0 ? (
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                <Tag className="h-3 w-3 text-zinc-400" />
                 {meta.tags.map((tag) => (
                   <span
                     key={tag}
-                    className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-600 dark:bg-zinc-900 dark:text-zinc-400"
+                    className="rounded-full bg-hover px-2.5 py-1 text-xs text-muted"
                   >
                     {tag}
                   </span>
@@ -181,13 +148,13 @@ export default async function LessonPage({
 
           <div className="lesson-prose mt-7">{renderedMdx}</div>
 
-          <footer className="mt-12 space-y-6 border-t border-zinc-200 pt-7 dark:border-zinc-800">
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-900/40">
+          <footer className="mt-12 space-y-6 border-t border-line pt-7">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-raised p-5">
               <div>
-                <p className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">
+                <p className="text-sm font-semibold text-fg">
                   Finished studying this lesson?
                 </p>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                <p className="text-xs text-muted">
                   Track your progress locally across modules and courses.
                 </p>
               </div>
@@ -201,13 +168,13 @@ export default async function LessonPage({
               {prevLesson ? (
                 <Link
                   href={prevLesson.href}
-                  className="group flex flex-col justify-between rounded-xl border border-zinc-200 p-4 transition hover:border-zinc-300 hover:bg-zinc-50/60 focus-visible:outline-2 focus-visible:outline-blue-600 dark:border-zinc-800 dark:hover:border-zinc-700 dark:hover:bg-zinc-900/40"
+                  className="group flex flex-col justify-between rounded-2xl border border-line p-4 transition hover:border-line-strong hover:bg-hover"
                 >
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
                     <ArrowLeft className="h-3.5 w-3.5 transition-transform group-hover:-translate-x-0.5 motion-reduce:transition-none" />
                     Previous
                   </span>
-                  <span className="mt-1 text-sm font-semibold text-zinc-950 dark:text-zinc-100">
+                  <span className="mt-1 text-sm font-semibold text-fg">
                     {prevLesson.title}
                   </span>
                 </Link>
@@ -218,13 +185,13 @@ export default async function LessonPage({
               {nextLesson ? (
                 <Link
                   href={nextLesson.href}
-                  className="group flex flex-col items-end justify-between rounded-xl border border-zinc-200 p-4 text-right transition hover:border-zinc-300 hover:bg-zinc-50/60 focus-visible:outline-2 focus-visible:outline-blue-600 dark:border-zinc-800 dark:hover:border-zinc-700 dark:hover:bg-zinc-900/40"
+                  className="group flex flex-col items-end justify-between rounded-2xl border border-line p-4 text-right transition hover:border-line-strong hover:bg-hover"
                 >
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
                     Next
                     <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5 motion-reduce:transition-none" />
                   </span>
-                  <span className="mt-1 text-sm font-semibold text-zinc-950 dark:text-zinc-100">
+                  <span className="mt-1 text-sm font-semibold text-fg">
                     {nextLesson.title}
                   </span>
                 </Link>

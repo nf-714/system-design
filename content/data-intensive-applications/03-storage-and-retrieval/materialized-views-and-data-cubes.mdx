@@ -1,0 +1,325 @@
+---
+title: "Materialized Views and Data Cubes"
+description: "Why databases cache query results: virtual vs. materialized views, the read/write maintenance trade-off, incremental aggregate maintenance, data cubes as pre-computed grids of aggregates, and when to precompute instead of computing on the fly."
+module: "03-storage-and-retrieval"
+order: 7
+difficulty: "intermediate"
+readingTime: 14
+prerequisites: ["event-sourcing-and-cqrs-models", "column-oriented-storage", "query-execution-compilation-and-vectorization"]
+tags: ["materialized-views", "data-cubes", "olap", "aggregation", "precomputation", "derived-data"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish a **virtual view** (a saved query expanded at read time) from a **materialized view** (a physical copy of query results on disk), and explain why only the second changes performance.
+- Reason about the **read/write trade-off** of materialization: extra work on every write in exchange for cheaper repeated reads, and why OLTP systems therefore avoid materialized views while read-heavy warehouses embrace them.
+- Maintain a **data cube** incrementally, computing exactly which cells, margins, and totals a single new fact touches (and why a k-dimensional cube needs 2^k aggregate updates per fact).
+- Use the cube's **dimensional structure** to answer precomputable queries instantly — and recognize the queries it cannot answer, such as aggregates over attributes that are not dimensions.
+- Decide **when to precompute and when to compute on the fly**, and connect materialized views to the **derived data** thinking of modules 11 and 12.
+
+## Introduction
+
+Columnar storage and vectorized execution — the previous two lessons — make each analytical query cheaper. But there is an even older trick for making queries cheap: do the work once, store the answer, and reuse it. Data warehouse queries overwhelmingly involve aggregate functions — `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` — and if hundreds of dashboard panels ask the *same* aggregations every hour, recomputing them from raw facts each time is wasted motion.
+
+This lesson covers the two standard mechanisms for caching aggregation work: **materialized views**, which persist the result of an arbitrary query and are kept up to date as the underlying data changes, and **data cubes** (OLAP cubes), a special kind of materialized aggregate that pre-computes sums along every combination of dimensions. Both are instances of one deep idea — moving work from read time to write time — that reappears throughout this course: it is the same read/write model split you met in [Event Sourcing and CQRS Models](/courses/data-intensive-applications/02-data-models/event-sourcing-and-cqrs-models), and the same derived-data philosophy we return to in modules 11 and 12.
+
+## The Problem Before the Solution
+
+You run the analytics platform for the grocery chain from the previous lessons. The executive team's regional dashboard has 300 panels, each showing weekly sales totals: per store, per product category, per promotion. Every panel refreshes hourly, and each refresh triggers a fresh aggregation over the 10-billion-row `fact_sales` table. Thanks to columnar storage and vectorized execution, each query takes "only" about 10 seconds — but 300 panels times 24 refreshes per day means roughly 72,000 ten-second scans per day, several hours of aggregate compute, most of it recomputing nearly identical numbers over and over.
+
+Meanwhile the writes are modest: about one million new sales facts arrive per day in a nightly ETL batch. The asymmetry is stark — a million cheap writes against seventy-two thousand expensive repeated reads of *the same aggregations*. Spending a little work per write to eliminate most of the read work looks like a bargain. The question is what to store, when to update it, and what you give up in exchange.
+
+## First-Principles Explanation
+
+### Virtual Views: Saved Queries, Not Saved Results
+
+Every SQL database supports views. A standard view is a **virtual view**: a named query. Writing `SELECT * FROM weekly_sales` where `weekly_sales` is a view definition makes the SQL engine expand the view into its underlying query and process it on the fly, as if you had typed the whole thing out. A virtual view costs nothing on writes, keeps zero extra bytes on disk, and delivers exactly the performance of the query inside it — which, for our dashboard panels, is the 10-second scan we are trying to escape. Views are about *convenience and abstraction* (hiding joins and permissions behind a stable name), not speed.
+
+### Materialized Views: Derived Data on Disk
+
+A **materialized view** is the same definition with a different contract: the query's results are actually computed and written to disk as a table-like object. Reads against it are as cheap as any small-table lookup — the 10-second aggregation becomes a millisecond read of pre-summed rows. The price is that the stored copy is a *denormalized duplicate* of data derived from the base tables: whenever the underlying data changes, the view must be updated too, or it serves stale answers.
+
+This is the read/write trade-off in its purest form:
+
+- **Write side:** every insert, update, or delete to the base table potentially requires additional work updating the view. More materialized views means more write amplification — one logical write fans out into several physical updates.
+- **Read side:** queries that match the view's shape get dramatically faster; queries that do not match it are unaffected.
+
+That asymmetry explains the adoption pattern. OLTP databases, where writes are frequent and latency-sensitive, rarely use materialized views: paying maintenance cost on every transaction to serve occasional heavy reads is usually a bad deal. Read-mostly data warehouses are the natural habitat — a million nightly writes against thousands of repeated heavy reads is exactly the profile where materialization wins (though whether it *actually* improves read performance always depends on the individual case: a view nobody queries is pure write overhead).
+
+### Maintaining a Materialized View
+
+The engineering heart of the topic is maintenance strategy. Broadly, three options exist:
+
+1. **Periodic rebuild.** Recompute the entire view from scratch on a schedule (nightly, hourly). Simple and always correct, but the view is stale between rebuilds, and a full rebuild of a big aggregation is expensive — you pay the original 10-second query again, at scale.
+2. **Eager transactional maintenance.** Update the view synchronously inside the transaction that changes the base data, so the view is never stale. SQL Server's *indexed views* work this way; they give read-your-writes consistency but add latency to every write, which is why they suit moderately written tables rather than hot OLTP paths.
+3. **Incremental (delta) maintenance.** Compute only the *change* to the view. If one new fact arrives, you do not rescan 10 billion rows — you apply the fact's delta to the stored aggregate. Systems like Oracle have long offered fast incremental refresh for qualifying views; PostgreSQL supports manual `REFRESH MATERIALIZED VIEW` (with a `CONCURRENTLY` variant that avoids locking readers during refresh); and specialized systems such as **Materialize** perform general incremental view maintenance continuously over changing data, treating the base table's change stream as an input.
+
+Incremental maintenance is easy for some aggregates and genuinely hard for others. `SUM` and `COUNT` are *additive*: a new fact of quantity 5 on January 2 simply adds 5 to the January 2 sum — one addition, no rescans. `MAX` and `MIN` can be increased incrementally but cannot be cheaply *decreased* when the fact holding the maximum is deleted (what is the new maximum? You may have to look). `COUNT(DISTINCT ...)` is the classic hard case: adding an element to a set is easy, but removing the *last occurrence* of an element requires knowing whether another occurrence remains — approximate structures like HyperLogLog sketches trade exactness for incrementality. When a view cannot be maintained incrementally, engines either refuse it or fall back to full rebuilds.
+
+### Data Cubes: Pre-Aggregation Along Dimensions
+
+The most common materialized aggregate in warehouses is the **data cube** (or OLAP cube): a grid of aggregates grouped by different *dimensions* — the fact table's foreign keys into date, product, store, promotion, and customer.
+
+Start with two dimensions, `date_key` and `product_sk`. Draw a two-dimensional table with dates along one axis and products along the other; each cell holds the aggregate (`SUM` of `net_price`) of all facts with that date-product combination. Then apply the same aggregate along each row or column to produce summaries *reduced by one dimension*: sales by product regardless of date, or sales by date regardless of product — the margins of the grid. Sum those again for the grand total. A concrete example fills the next section.
+
+Real fact tables have more dimensions. With five dimensions (date, product, store, promotion, customer), the "cube" is a five-dimensional hypercube that is hard to visualize but works identically: each cell holds the sales for one particular combination, and the values can be summarized along each dimension to produce every coarser view — per store, per day, per product-promotion pair, and so on. Analysts' *drill-down* (view a total broken into finer detail) and *roll-up* (aggregate to a coarser level) both become reads of precomputed cells and margins rather than fresh scans.
+
+The cube's limitation is as important as its power: it can only answer questions *along its dimensions*. It cannot tell you the proportion of sales from items priced above $100, because price is not one of the cube's dimensions. That is why most warehouses keep as much raw data as possible and treat cubes as a performance boost for specific, known-heavy queries — a cache, not a replacement.
+
+### When to Precompute and When to Compute on the Fly
+
+The decision reduces to a frequency-and-flexibility trade:
+
+- **Precompute when** the same aggregations are queried frequently, the underlying data changes slowly relative to query volume, the query shapes are stable (they match your dimensions or view definitions), and some staleness (or maintenance latency) is acceptable.
+- **Compute on the fly when** queries are exploratory and unpredictable, data changes so fast that maintenance cost rivals the read savings, exact freshness is required, or the number of distinct aggregates is so large that precomputing all of them costs more than it saves.
+
+Modern columnar engines shifted this balance toward "on the fly": a vectorized scan that takes 2 seconds makes precomputation less necessary than it was when the same scan took 20 minutes. Precomputation is still decisive for the hot path — the dashboard every executive loads — and for aggregates too expensive to repeat. This is also the thinking to carry forward: modules 11 and 12 revisit materialized views as *derived datasets*, where a stream of changes maintains aggregates continuously, and where systems like Materialize generalize "materialized view" from a database feature into an architecture ([Data Integration](/courses/data-intensive-applications/12-designing-data-systems/data-integration) and [Unbundling Databases](/courses/data-intensive-applications/12-designing-data-systems/unbundling-databases); see also [Databases and Streams](/courses/data-intensive-applications/11-stream-processing/databases-and-streams)).
+
+## Practical Worked Examples
+
+### A Worked Data Cube
+
+Suppose — simplifying the grocery warehouse — each fact references only two dimensions: date and product. The relevant facts total $227.40 of net sales:
+
+| | apples (sk 31) | bananas (sk 68) | candy (sk 69) | Row total |
+| :--- | :--- | :--- | :--- | :--- |
+| **Jan 1** | 36.00 | 9.90 | 24.00 | 69.90 |
+| **Jan 2** | 18.00 | 19.80 | 4.00 | 41.80 |
+| **Jan 3** | 54.00 | 29.70 | 32.00 | 115.70 |
+| **Column total** | 108.00 | 59.40 | 60.00 | 227.40 |
+
+Read the structure: each interior cell is a `SUM(net_price)` over one date-product combination; each right-margin cell is the day's total (a roll-up over product); each bottom-margin cell is the product's total (a roll-up over date); the corner is the grand total. To answer "total candy sales, all days," the cube reads one precomputed margin cell — no scan of raw facts. Verify the margins: `36.00 + 18.00 + 54.00 = 108.00`, and `69.90 + 41.80 + 115.70 = 227.40`. Aggregation is associative, so the margins are consistent with the cells by construction.
+
+### Incremental Maintenance Arithmetic
+
+<Calculation title="One New Fact, Two Dimensions: Exactly Four Updates" summary="A k-dimensional full cube requires 2 to the k aggregate updates per fact">
+A new fact arrives: Jan 2, candy, net price 12.00. With a fully
+materialized two-dimensional cube, which stored aggregates change?
+
+1) The cell: Jan 2 x candy
+   4.00 + 12.00 = 16.00 (one update)
+
+2) The date margin: Jan 2 row total
+   41.80 + 12.00 = 53.80 (second update)
+
+3) The product margin: candy column total
+   60.00 + 12.00 = 72.00 (third update)
+
+4) The grand total
+   227.40 + 12.00 = 239.40 (fourth update)
+
+Count of updates = 2^2 = 4: the fact lands in exactly one cell of
+each grouping: the full grid, the by-date grid, the by-product grid,
+and the grand total. In general, a fully materialized cube over
+k dimensions needs 2^k updates per fact — which is why cubes with
+many dimensions explode in both storage and maintenance cost.
+</Calculation>
+
+Notice the arithmetic is *additive* (`SUM`), so each update is a single addition to one stored number — no rescans. Deleting that same fact is equally cheap for `SUM` (subtract), but recall the `MAX`/`MIN` and `COUNT(DISTINCT)` caveats from earlier: not every aggregate enjoys this property.
+
+### The Cost-Benefit of Materialization
+
+<Calculation title="Daily Compute Cost With and Without a Materialized View" summary="Recompute-on-read costs 5,000 seconds per day; incremental maintenance costs under a second">
+Given: the dashboard issues 500 aggregation queries per day, each
+scanning raw facts in 10 seconds. The warehouse ingests 1 million
+new facts per day. An incrementally maintained view updates 4
+stored aggregates per fact (the two-dimensional cube above), each
+update costing about 100 nanoseconds.
+
+1) Compute on the fly:
+   500 queries x 10 s = 5,000 s of warehouse compute per day
+   (about 83 CPU-minutes of scanning per day, forever).
+
+2) Incremental maintenance:
+   Per fact: 4 updates x 100 ns = 400 ns
+   Per day: 1,000,000 facts x 400 ns = 400,000,000 ns = 0.4 s
+   plus a one-time initial build of about 1,000 s.
+
+3) Break-even on the initial build:
+   1,000 s / (5,000 s saved per day) = 0.2 days.
+   The view pays for its own construction before the first
+   morning dashboard refresh completes.
+
+Read side after materialization: each panel reads a small
+pre-aggregated table in about 10 ms instead of scanning for 10 s
+— roughly a 1,000x latency improvement on the hot path.
+</Calculation>
+
+The caveat hiding in step 3: this arithmetic assumes the view's shape matches what panels actually query. A materialized view that answers the wrong questions provides write amplification and no read savings.
+
+## Step-by-Step Walkthrough
+
+Reasoning from the 300-panel dashboard problem to a design:
+
+1. **Classify the reads.** Instrument the query log: which aggregations repeat? Suppose 90% of panel traffic collapses to a handful of shapes — weekly sales by store, by category, by promotion — over rolling date windows.
+2. **Check the write budget.** One million facts per day, batch-loaded: maintenance cost per write is negligible at this volume. (At 50,000 writes per second, the same decision needs much harder thinking — eager maintenance would tax every write.)
+3. **Choose the mechanism per shape.** Ad-hoc-shaped but repeated aggregations become ordinary materialized views with nightly or hourly refresh; the dimensional core (sales by date, product, store) becomes a data cube, because dashboards roll up and drill down constantly and the margins answer the roll-ups for free.
+4. **Choose maintenance strategy per view.** Nightly batch load means nightly incremental delta application suffices for most panels; anything requiring intra-day freshness (a "sales today" panel) needs either hourly refreshes or eager incremental maintenance.
+5. **Keep the raw data.** The cube cannot answer non-dimensional questions, and analysts' ad-hoc exploration cannot be anticipated. Raw facts stay in columnar storage (the previous two lessons) as the source of truth; precomputed aggregates are a cache in front of it, never a replacement.
+6. **Monitor freshness.** Record, for every materialized object, the timestamp of the last refresh and the lag behind the base table — so "the dashboard is wrong" becomes an observable metric rather than an executive complaint.
+
+<ArchitectureDiagram
+  title="Precomputed Aggregates in Front of Raw Columnar Facts"
+  caption="Writes pay maintenance on a small set of derived objects; reads hit the cheap aggregates when their shape matches and fall back to raw scans otherwise."
+  chart={`flowchart LR
+  ETL["Nightly ETL: 1 million facts"] --> FT["fact_sales: raw columnar storage"]
+  FT -->|"incremental delta: 4 updates per fact"| CUBE["Data cube: cells, margins, grand total"]
+  FT -->|"refresh on schedule"| MV1["Materialized view: weekly sales by store"]
+  FT -->|"refresh on schedule"| MV2["Materialized view: weekly sales by category"]
+  DASH["Executive dashboard panels"] -->|"9 of 10 queries hit an aggregate"| CUBE
+  DASH --> MV1
+  DASH --> MV2
+  ADHOC["Analyst ad-hoc exploration"] -->|"unpredictable shapes scan raw data"| FT
+`}
+/>
+
+### Component Responsibilities and Behavior
+
+- **Raw fact table:** the source of truth; every aggregate can be rebuilt from it; serves unanticipated queries at columnar-scan speed.
+- **Materialized views and cube:** derived caches; each must declare its maintenance strategy and freshness bound; sized against the frequency of the queries they serve.
+- **Maintenance job:** applies write deltas (incrementally when the aggregate allows, by rebuild when it does not); must be idempotent and observable, since a failed refresh silently degrades every downstream panel.
+- **Query router or planner:** sends each query to a matching aggregate when one exists (many engines do this rewriting automatically) and to raw storage otherwise.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Three levels of precomputation, from no caching to full dimensional cubes."
+  headers={["Dimension", "Compute on the Fly", "Materialized View", "Data Cube"]}
+  rows={[
+    ["Extra work on writes", "None", "Moderate: update per view per change", "Highest: up to 2^k aggregate updates per fact"],
+    ["Read latency for matching queries", "Scan time, however fast the engine", "Small-table lookup", "Single cell or margin lookup"],
+    ["Flexibility", "Full: any query on raw data", "Only queries matching the view definition", "Only aggregates along cube dimensions"],
+    ["Freshness", "Always current", "Staleness between refreshes unless eagerly maintained", "Same as its maintenance schedule"],
+    ["Storage cost", "Base data only", "One copy of one query result", "Can explode with dimension count and cardinality"],
+    ["Maintenance complexity", "None", "Incremental if the aggregate allows; rebuilds otherwise", "Nontrivial: cell, margin, and total updates must stay consistent"],
+    ["Best fit", "Exploratory, low-frequency, freshness-critical queries", "Known heavy queries on stable shapes", "Roll-up and drill-down dashboards over a few key dimensions"],
+  ]}
+/>
+
+The prose summary: materialization trades write work and staleness risk for read speed. The more you materialize, the more you pay per write and the more rigid your read patterns become; the less you materialize, the more you lean on scan performance — which columnar storage and vectorized execution have made a much stronger position than it once was. The mature answer is almost always hybrid: raw data plus a small, deliberately chosen set of hot aggregates. For the general denormalization trade-offs behind this pattern, see the system design course's [Denormalization](/courses/system-design/03-databases/denormalization) lesson.
+
+## Real-World Engineering Context
+
+- **Oracle** has shipped materialized views since the 1990s, with query rewrite (the optimizer transparently redirects queries to the view) and two refresh modes: fast (incremental, for qualifying views) and complete (full rebuild).
+- **PostgreSQL** provides `CREATE MATERIALIZED VIEW` with `REFRESH MATERIALIZED VIEW [CONCURRENTLY]` — refresh is manual by default, and the `CONCURRENTLY` variant lets readers keep querying a non-stale previous version during refresh.
+- **Microsoft SQL Server**'s *indexed views* are eagerly maintained: every base-table transaction updates the view synchronously, giving always-fresh results at the cost of write latency — a good illustration of the OLTP-side trade-off.
+- **Snowflake** supports materialized views maintained incrementally by its cloud services layer (restricted to single-table aggregations), a natural fit for its separated storage-and-compute architecture.
+- **Materialize** generalizes incremental view maintenance to arbitrary SQL views over continuously changing data, computing deltas as changes arrive — in effect, a database whose materialized views are maintained by a streaming engine, previewing the stream-processing ideas of module 11.
+- **Apache Kylin** builds pre-computed cubes over big fact tables (historically in Hive) and answers dimensional queries from the cube, trading large build jobs and storage for sub-second roll-up and drill-down — the cube trade-off at warehouse scale.
+- Traditional OLAP servers such as **Essbase** made the cube itself the product: analysts pivot and slice precomputed multidimensional arrays rather than write SQL against raw facts.
+
+## Code: Defining and Refreshing a Materialized View
+
+The SQL below (PostgreSQL syntax) creates the weekly-sales materialized view for one dashboard shape and shows both refresh modes. Inputs are the base fact table; output is a small pre-aggregated table the dashboard can query in milliseconds.
+
+```sql
+-- Virtual view: saved query, zero storage, zero write cost,
+-- and the SAME 10-second scan at read time.
+CREATE VIEW weekly_sales_by_store AS
+SELECT date_trunc('week', d.date)  AS week,
+       f.store_sk,
+       SUM(f.net_price)           AS total_sales
+FROM fact_sales f
+JOIN dim_date d ON f.date_key = d.date_key
+GROUP BY 1, 2;
+
+-- Materialized view: stored copy of the results.
+CREATE MATERIALIZED VIEW weekly_sales_by_store_mv AS
+SELECT date_trunc('week', d.date)  AS week,
+       f.store_sk,
+       SUM(f.net_price)           AS total_sales
+FROM fact_sales f
+JOIN dim_date d ON f.date_key = d.date_key
+GROUP BY 1, 2;
+
+-- Refresh after the nightly ETL. CONCURRENTLY avoids locking
+-- readers out, at the cost of a slower refresh that needs a
+-- unique index on the view.
+CREATE UNIQUE INDEX ON weekly_sales_by_store_mv (week, store_sk);
+REFRESH MATERIALIZED VIEW CONCURRENTLY weekly_sales_by_store_mv;
+```
+
+Limitations: refresh is manual (a scheduler must run it after each load), a refresh without `CONCURRENTLY` blocks readers, and between refreshes the view serves stale data — acceptable for a nightly-loaded warehouse, wrong for an operational dashboard.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Treating views and materialized views as the same thing">
+A plain view is a macro: it stores a query, not results, and delivers exactly the performance of that query. Teams routinely "optimize" a slow dashboard by wrapping its 10-second query in a view and wonder why nothing got faster. Only a materialized view changes where the work happens — and only then do the maintenance and staleness questions in this lesson arise.
+</Warning>
+
+<Warning title="Assuming every aggregate can be maintained incrementally">
+`SUM` and `COUNT` accept deltas cheaply; `AVG` can be maintained via running `SUM` and `COUNT`; but `MAX` under deletion, `MIN` under deletion, and `COUNT(DISTINCT)` have no cheap inverse. Designing a "fully incremental" pipeline around an aggregate that secretly requires rescans is a classic production surprise. Check the aggregate's algebra before promising maintenance costs.
+</Warning>
+
+<Warning title="Materializing everything instead of the hot path">
+A cube over k dimensions maintains 2^k aggregates per fact; with six dimensions of realistic cardinality, storage and refresh costs explode while most precomputed cells are never read. Precompute the few aggregations your dashboards actually hammer, keep raw data for everything else, and re-measure as query patterns drift.
+</Warning>
+
+## Failure Scenarios
+
+1. **Silent staleness after a failed ETL.** The nightly load fails halfway; the refresh job never runs; at 9 a.m. the executive dashboard confidently displays last week's numbers. Nobody is alerted because queries still succeed. *Detection:* freshness metrics — last-refresh timestamp and row-count delta between base table and each view — with alerting, exactly as the walkthrough prescribed. *Recovery:* re-run the load, refresh with `CONCURRENTLY`, and investigate why the failure was silent.
+2. **Write amplification on a hot ingestion path.** A team adds three materialized views to a table receiving continuous updates, with eager maintenance; ingestion latency doubles and the write path's p99 breaches its SLA. *Detection:* write latency regressions correlated with view creation. *Recovery:* switch to scheduled refresh where staleness is acceptable, consolidate overlapping views, or move maintenance off the write path entirely — the streaming approach of module 11 exists precisely for this tension.
+3. **Maintenance races during refresh.** A refresh without concurrency support takes a lock; dashboards time out during the hour the refresh runs, or worse, some engines serve an empty/partial view mid-rebuild. *Detection:* read error spikes aligned to refresh windows. *Recovery:* use non-blocking refresh variants, refresh replicas out of phase, or rebuild into a shadow copy and atomically swap — the same blue-green trick used elsewhere in systems engineering.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A team wraps a slow dashboard query in `CREATE VIEW hourly_sales AS ...` and observes no performance change. Meanwhile, a materialized view of the same query makes the dashboard instant but the base table's nightly load takes 20% longer. What explains both observations?"
+  options={[
+    "The plain view stores results too, so the slowness must come from a network issue",
+    "A plain view is just a saved query expanded at read time, so it cannot change performance; a materialized view stores results, so reads get cheap but writes pay maintenance cost",
+    "Materialized views are always faster because they use columnar storage automatically",
+    "The materialized view made the load slower because the view definition contains an error that forces full rebuilds"
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> A virtual view is a query macro: the engine expands it into its underlying SQL and executes it on the fly — identical work, identical latency. A materialized view persists the query's <em>results</em>, so the dashboard reads a small precomputed table instead of scanning raw facts; the cost moves to the write side, where every load must also update the stored copy (here, 20% longer).</p>
+    <p>Answer C invents a storage property materialized views do not automatically have — materialization changes <em>when</em> work happens, not the storage format. Answer A misdiagnoses the unchanged latency; nothing was cached. Answer D is possible in principle but does not explain the general phenomenon the question describes.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Using the cube from this lesson (dates Jan 1 to Jan 3; products apples, bananas, candy; grand total 227.40), a fact arrives for Jan 1, apples, net price 8.00. List every stored aggregate that must change and its new value. Then state how many aggregates a single fact touches in a fully materialized cube over 5 dimensions, and what that implies about high-dimensional cubes."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Updates (a two-dimensional cube, so 2^2 = 4 aggregates):</strong></p>
+    <ul>
+      <li>Cell Jan 1 x apples: <code>36.00 + 8.00 = 44.00</code></li>
+      <li>Date margin Jan 1 row total: <code>69.90 + 8.00 = 77.90</code></li>
+      <li>Product margin, apples column total: <code>108.00 + 8.00 = 116.00</code></li>
+      <li>Grand total: <code>227.40 + 8.00 = 235.40</code></li>
+    </ul>
+    <p><strong>Five dimensions:</strong> each fact lands in exactly one cell of each grouping — full detail, five single-dimension margins, ten two-dimension groupings, and so on — one per subset of dimensions, totaling <code>2^5 = 32</code> aggregate updates per fact. The general law: <code>2^k</code> updates per fact for <code>k</code> dimensions. Maintenance and storage costs therefore double with every added dimension, which is why production cubes precompute a small number of dimension combinations rather than the full cube.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your warehouse ingests 1 million facts per day in a nightly batch. Two consumers need sales aggregates: (1) an executive dashboard running 500 fixed weekly-roll-up queries per day, and (2) a data science team running unpredictable exploratory queries, sometimes filtering on attributes like item price that are not warehouse dimensions. Recommend a precomputation strategy for each consumer, with your reasoning."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Dashboard: precompute.</strong> The query shapes are fixed and repeated 500 times daily, while writes arrive in one cheap nightly batch — the ideal materialization profile. A cube over the dashboard's dimensions (date, store, category) makes every roll-up a single margin lookup, and nightly batch loading lets incremental deltas be applied once per day: roughly <code>1M facts x 4 updates</code> costs well under a second of maintenance, versus about 5,000 seconds of daily raw scanning.</p>
+    <p><strong>Data science: compute on the fly.</strong> Exploratory queries are unpredictable, so no precomputed shape reliably matches them — and crucially, their predicates (like price above $100) fall on non-dimensional attributes that a cube simply cannot answer. Keep these queries on raw columnar facts, leaning on the scan performance of the previous two lessons. Precomputing for them would produce write amplification with little read benefit; revisit only if the query log later shows stable, repeated shapes worth promoting to the precomputed tier.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- A virtual view is a saved query (no performance change); a materialized view is a stored copy of results (fast reads, paid for with extra work on writes) — the same read/write-model split as CQRS, applied inside the database.
+- Materialization's home turf is the read-heavy warehouse: a million nightly writes against thousands of repeated heavy reads is a bargain; hot OLTP write paths usually reject the same trade.
+- Maintenance strategy is the engineering decision: periodic rebuild, eager transactional maintenance, or incremental deltas — with `SUM`/`COUNT` cheap to maintain and `MAX`/`MIN` under deletion and `COUNT(DISTINCT)` genuinely hard.
+- A data cube pre-computes aggregates along every dimension combination; a fully materialized k-dimensional cube needs 2^k aggregate updates per fact, and it can only answer questions along its dimensions.
+- Keep raw data and treat every precomputed aggregate as a cache: modern columnar, vectorized engines make on-the-fly scans viable, and modules 11 and 12 generalize these ideas into continuously maintained derived datasets.
+</KeyTakeaways>

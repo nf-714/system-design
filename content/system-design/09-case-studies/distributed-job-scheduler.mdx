@@ -1,0 +1,522 @@
+---
+title: "Design a Distributed Job Scheduler"
+description: "Architect a cron-at-scale platform: sharded time wheels with leader-based dispatch, exactly-once run creation via (job, scheduled_time) uniqueness, at-least-once execution with leased workers, catch-up versus skip policies for missed fires, fair queues, and first-class run observability."
+module: "09-case-studies"
+order: 19
+difficulty: "advanced"
+readingTime: 23
+prerequisites: ["leader-election", "distributed-locks", "delivery-guarantees", "dead-letter-queues"]
+tags: ["case-study", "job-scheduler", "cron", "time-wheel", "at-least-once", "leases", "fairness", "observability"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Design the **distributed job scheduler** for a large platform: the service that runs "every night at 02:00 UTC, generate the finance report," "every 5 minutes, poll this feed," and "in 30 minutes, send this reminder email" — reliably, at the scale of millions of scheduled jobs and tens of thousands of trigger events per second.
+
+A scheduler looks trivial ("just sleep until the timestamp") and is treacherous for exactly one reason: **time is not a distributed-systems primitive.** Clocks drift, leap seconds exist, daylight-saving transitions shift local midnights, and whole datacenters pause for maintenance. On top of that, the trigger pattern is *pathologically spiky*: humans write cron expressions like `0 2 * * *`, so 70% of daily jobs want to fire in the same minute. A naive design spends 23 hours idle and then dies at 02:00.
+
+The core goal is a platform with three planes kept cleanly separate: a **trigger plane** that decides *when* a job should run and creates a run record exactly once per fire; an **execution plane** of leased workers that run job code at-least-once with retries and dead-lettering; and a **visibility plane** that turns every run into inspectable history — because "did the nightly job run?" is the first question of every on-call morning. This is the engineering core of systems like Chronos, Airflow schedulers, Quartz clusters, and cloud cron products.
+
+## 2. Clarifying Assumptions
+
+- **Scale:** `5 million` registered schedules; `50,000` triggers/second at the nightly peak (minute-boundary pile-ups), `2,000/s` average; up to `40,000` concurrent job executions at once.
+- **Job types:** short HTTP/queue fan-out tasks (seconds), data-pipeline launches (minutes, executed by submitting work to a separate compute system), and user-facing delayed tasks (reminder emails, delayed queue messages) with second-level precision.
+- **Semantics:** at-least-once execution with idempotency expected of job code; exactly-once **run creation** (the trigger plane never double-creates the same fire); scheduling precision of `±2 s` under normal load.
+- **Missed-run policy:** configurable per job — `CATCH_UP` (run late, preserve all fires), `SKIP` (drop missed windows, fire next), `COALESCE` (run once for a run of missed windows, with the latest window's payload).
+- **Out of scope:** workflow DAG orchestration (task dependencies belong to an orchestrator built on top of this), exactly-once side effects (that is the job's own idempotency problem — see [idempotency](/courses/system-design/05-distributed-systems/idempotency)), and cross-region sub-100 ms scheduling.
+
+## 3. Functional Requirements
+
+1. **Time-based triggers:** cron expressions (5-field, per-minute granularity) and one-shot timestamps; timezone-aware evaluation including daylight-saving transitions.
+2. **Delayed messages:** API to enqueue "run this in 30 minutes" with second precision — the substrate for reminders, expiring holds (see the [ticket booking case study](/courses/system-design/09-case-studies/ticket-booking-system) TTL reaper), and retry timers.
+3. **Exactly-once run creation:** for a given (job, scheduled_time), at most one run record ever exists, no matter how schedulers crash, duplicate, or race.
+4. **At-least-once execution with failure policy:** run attempts go to leased workers; failures retry with exponential backoff and jitter; exhausted attempts dead-letter.
+5. **Missed-run policy:** after an outage or clock jump, each job's fires resolve per its `CATCH_UP` / `SKIP` / `COALESCE` policy.
+6. **Priority and fairness:** urgent jobs (payment retries) jump queues; per-tenant quotas stop one noisy customer from starving everyone else.
+7. **Run visibility:** every run is queryable history — scheduled, dispatched, started, finished times, attempts, logs, and outcome.
+
+## 4. Non-Functional Requirements
+
+- **Trigger reliability (`99.99%`):** a due fire is dispatched even if a scheduler node, a queue partition, or an availability zone dies; no fire silently disappears.
+- **Bounded trigger lag:** dispatch within `2 s` of due time at p95, `10 s` at p99 even during the 02:00 pile-up; lag is the system's headline metric.
+- **No double-run under failures:** crashed dispatchers may cause duplicate *execution attempts* (at-least-once), but never duplicate *run records*; and concurrent duplicate execution windows are minimized via leases.
+- **Multi-region tolerance:** a regional outage fails scheduling over with at most a policy-resolvable gap (the missed-run policy exists precisely for this moment).
+- **Multi-tenancy safety:** per-tenant rate limits and fair-queue weights; one tenant's 10,000 cron jobs cannot monopolize dispatch capacity.
+- **Operability:** any run's full lineage — from schedule evaluation to execution logs — is one query away.
+
+## 5. Capacity Estimation
+
+<Calculation title="Trigger Rate, Spikiness, Storage, and Queue Sizing" summary="~173M fires/day · 70% pile into boundary minutes · 86M run records/day (30-day history ~26 TB) · 02:00 minute handles 3.5M fires in one minute">
+1. Steady-state trigger rate:
+   - 5 million schedules; average fire interval 25 minutes (mix of 5-min polls, hourly, daily crons) → 5e6 × (60/25) fires/hour = 12 million fires/hour ≈ 288 million/day. Take a more conservative mix: ~173M fires/day (7 fires/schedule/day average) ≈ 2,000 fires/s average.
+2. The pile-up problem:
+   - ~70% of cron schedules specify a boundary minute (02:00, hourly :00, every-15 :00/:15/:30/:45). At 02:00 UTC: daily jobs 1.2M + hourly jobs' minute share... estimate: 3.5 million fires due within one minute → 58,300 fires/s for 60 seconds — a 29x spike over average sustained for a minute. Every component must absorb this shape, which is why dispatch is queue-buffered and workers scale horizontally.
+3. Run records and history:
+   - 173M runs/day × ~600 bytes (ids, timestamps, attempt data, outcome) ≈ 104 GB/day; 30-day history ≈ 3.1 TB of run records plus ~8 TB of logs/pointer metadata — partition by (job_id, scheduled_time) and time-tier.
+4. Schedules and next-fire index:
+   - 5M schedule rows (~1 KB each) = 5 GB — tiny. The hot structure is the **due-index**: next_fire_at per schedule in a time-bucketed index; the 02:00 bucket holds 3.5M entries ≈ 200 MB — fits in one scheduler's memory, which is exactly why the 02:00 minute is a single-shard risk if not pre-partitioned.
+5. Queues:
+   - Peak dispatch 58,000 fires/s at ~1 KB per dispatch message ≈ 58 MB/s through the queue during the spike; per-tenant fairness requires logical queues per tenant with weighted round-robin drain, not one physical FIFO.
+</Calculation>
+
+## 6. Core Entities
+
+- **JobDefinition:** the durable spec (`job_id`, tenant, schedule spec — cron or interval, timezone, payload/endpoint reference, `missed_policy`, priority class, timeout, retry policy, enabled flag).
+- **NextFire slot:** the scheduling index entry — `(next_fire_at, job_id)` — the trigger plane's entire working set.
+- **Run:** one materialized fire (`run_id`, `job_id`, `scheduled_time`, state machine: `CREATED → DISPATCHED → RUNNING → SUCCEEDED | FAILED | DEAD | SKIPPED | COALESCED`, attempt count, worker assignments). Uniqueness on `(job_id, scheduled_time)` is the exactly-once guarantee.
+- **Lease:** a worker's time-bounded claim on a run attempt (`run_id`, worker_id, `lease_expires_at`) — the fencing mechanism from the [distributed locks lesson](/courses/system-design/05-distributed-systems/distributed-locks).
+- **FairQueue / priority class:** dispatch lanes with per-tenant quotas and weights.
+- **DeadLetterEntry:** exhausted runs with their last error payload, awaiting manual replay or drop.
+- **ClockSource:** the scheduler's monotonic evaluation clock plus a UTC wall-clock service, kept separate deliberately (section 16).
+
+## 7. Database Schema Design
+
+```sql
+-- Durable job definitions (small, strongly consistent, replicated)
+CREATE TABLE job_definitions (
+  job_id        VARCHAR(24) PRIMARY KEY,
+  tenant_id     VARCHAR(24) NOT NULL,
+  spec_type     SMALLINT NOT NULL,            -- 1 cron, 2 interval, 3 one-shot
+  cron_expr     VARCHAR(64) NULL,             -- '0 2 * * *'
+  timezone      VARCHAR(40) NOT NULL DEFAULT 'UTC',
+  payload_ref   TEXT NOT NULL,                -- endpoint/queue/args document
+  missed_policy VARCHAR(12) NOT NULL DEFAULT 'SKIP',   -- CATCH_UP | SKIP | COALESCE
+  priority      SMALLINT NOT NULL DEFAULT 5, -- 1 highest..9 lowest
+  timeout_sec   INT NOT NULL DEFAULT 300,
+  max_attempts  SMALLINT NOT NULL DEFAULT 3,
+  enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at    TIMESTAMPTZ NOT NULL
+);
+
+-- The trigger plane's due index: bucketed by fire minute for hot loading
+CREATE TABLE next_fires (
+  fire_minute   BIGINT NOT NULL,             -- unix epoch minute
+  next_fire_at  TIMESTAMPTZ NOT NULL,
+  job_id        VARCHAR(24) NOT NULL,
+  PRIMARY KEY (fire_minute, job_id)
+);
+
+-- Runs: the exactly-once core. The unique constraint IS the dedup mechanism.
+CREATE TABLE runs (
+  run_id         VARCHAR(24) NOT NULL,
+  job_id         VARCHAR(24) NOT NULL,
+  scheduled_time TIMESTAMPTZ NOT NULL,
+  state          VARCHAR(12) NOT NULL,      -- CREATED..SKIPPED per state machine
+  attempts       SMALLINT NOT NULL DEFAULT 0,
+  last_error     TEXT NULL,
+  created_at     TIMESTAMPTZ NOT NULL,
+  started_at     TIMESTAMPTZ NULL,
+  finished_at    TIMESTAMPTZ NULL,
+  PRIMARY KEY (run_id)
+);
+CREATE UNIQUE INDEX uniq_run_fire ON runs (job_id, scheduled_time);
+CREATE INDEX idx_runs_state ON runs (state, scheduled_time);
+
+-- Leases: fencing tokens for at-least-once execution
+CREATE TABLE run_leases (
+  run_id         VARCHAR(24) PRIMARY KEY,
+  worker_id      VARCHAR(40) NOT NULL,
+  fencing_token  BIGINT NOT NULL,
+  lease_expires_at TIMESTAMPTZ NOT NULL
+);
+
+-- Per-tenant dispatch quotas (enforced by the fair-queue drainers)
+CREATE TABLE tenant_quota (
+  tenant_id   VARCHAR(24) PRIMARY KEY,
+  weight      INT NOT NULL DEFAULT 100,
+  max_concurrent_runs INT NOT NULL DEFAULT 500
+);
+```
+
+The `uniq_run_fire` index is the heart of the design: **any number of schedulers may race to create the same fire, and exactly one wins** — the others get a uniqueness violation, read the existing row, and move on. No leader is needed for correctness of run creation; leaders are an efficiency optimization for evaluation.
+
+## 8. API Design
+
+### Create a cron job (`POST /v1/jobs`)
+
+```json
+// Request
+{
+  "spec": { "type": "cron", "expr": "0 2 * * *", "timezone": "America/New_York" },
+  "payload": { "http": "https://api.example.net/nightly-report", "method": "POST" },
+  "missed_policy": "CATCH_UP",
+  "priority": 4,
+  "timeout_sec": 600,
+  "max_attempts": 3
+}
+
+// Response (201 Created)
+{
+  "job_id": "job_9f31",
+  "next_fire_at": "2026-01-05T07:00:00Z",
+  "next_fire_local": "2026-01-05T02:00:00-05:00"
+}
+```
+
+Note `next_fire_at` is the instant; `next_fire_local` shows the DST-resolved local wall time the caller asked for (02:00 America/New_York — which is 07:00 UTC in winter, 06:00 in summer).
+
+### Enqueue a delayed task (`POST /v1/tasks/delayed`)
+
+```json
+// Request
+{ "delay_sec": 1800, "payload": { "queue": "reminders", "body": { "user_id": "u_771", "kind": "CART_ABANDON" } } }
+
+// Response (202 Accepted)
+{
+  "task_id": "task_55ab",
+  "scheduled_time": "2026-01-04T10:35:12Z"
+}
+```
+
+### Query run history (`GET /v1/jobs/job_9f31/runs?since=2026-01-05&limit=50`)
+
+```json
+// Response (200 OK)
+{
+  "runs": [
+    {
+      "run_id": "run_c101",
+      "scheduled_time": "2026-01-05T07:00:00Z",
+      "state": "SUCCEEDED",
+      "attempts": 1,
+      "started_at": "2026-01-05T07:00:01Z",
+      "finished_at": "2026-01-05T07:00:47Z",
+      "worker_id": "w-eu-17"
+    },
+    {
+      "run_id": "run_c0ff",
+      "scheduled_time": "2026-01-04T07:00:00Z",
+      "state": "DEAD",
+      "attempts": 3,
+      "last_error": "HTTP 503 after 3 attempts",
+      "finished_at": "2026-01-04T07:03:12Z"
+    }
+  ],
+  "next_page": null
+}
+```
+
+The `DEAD` run lives in the dead-letter lane; a `POST /v1/runs/run_c0ff/replay` re-dispatches it as a new attempt with the same scheduled time semantics.
+
+## 9. Initial Naive Architecture
+
+A prototype runs cron as literally as possible: one server, an in-memory list of schedules, a loop that sleeps until the next minute, and shell-executed jobs. Eager engineers add a second server for availability.
+
+<ArchitectureDiagram
+  title="Initial Naive Scheduler Prototype"
+  caption="A single in-memory timer wheel plus shell execution: every restart drops pending fires, two servers double-fire everything, and the 02:00 spike is a fork bomb."
+>
+```mermaid
+flowchart LR
+  Admin["Job Admin UI"] -->|"insert row"| DB[("jobs table")]
+  Cron["Single Scheduler Process"] -->|"SELECT * FROM jobs, sleep to next minute"| DB
+  Cron -->|"exec job in shell, synchronous"| Shell["Fork/exec job processes"]
+  Ops["On-call engineer"] -->|"check cron logs manually every morning"| Cron
+```
+</ArchitectureDiagram>
+
+## 10. End-to-End Request Flow (Naive Design)
+
+1. The scheduler loads all jobs at boot, sleeps in minute increments, and fires due jobs synchronously in-process — a 600-second nightly report blocks every 5-minute poll job behind it.
+2. Restart at 01:59:50 (deploy, crash, kernel panic): the 02:00 fires never happen, nobody notices until finance asks where the report is, and there is no record anything was missed.
+3. A well-meaning second replica for "high availability" fires the same minute's jobs *twice* — duplicate report emails, double-charged retry jobs.
+4. The nightly spike forks 3,500 processes in one minute and the box spends the next twenty minutes reaping zombies.
+5. DST night: jobs scheduled at 02:30 local simply do not exist on spring-forward night, and 01:30 runs twice on fall-back; the in-memory loop never knew.
+
+## 11. Bottlenecks (and Failure Modes) in the Initial Design
+
+1. **In-memory schedule state:** restarts, deploys, and crashes lose the timer wheel; there is no durable notion of "fires that were due while I was down."
+2. **Synchronous in-process execution:** one slow job starves all timers; execution and triggering share a fate.
+3. **No dedup across replicas:** without `(job, scheduled_time)` uniqueness, "high availability" actively causes double-execution — the reverse of the [delivery guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees) spectrum.
+4. **Boundary-minute thundering herd:** the 02:00 shape (29x average in one minute) is unqueueable in-process.
+5. **Wall-clock naivety:** DST, NTP steps, and leap seconds silently create skipped or duplicated local times.
+6. **Invisible runs:** no run records means missed fires are undiscoverable — the worst failure mode in scheduling is not the missed job, it is the unnoticed missed job.
+
+## 12. Incremental Architectural Evolution
+
+### Stage 1 — Durable fires: the due-index and exactly-once run creation
+
+Schedules get a durable `next_fires` index bucketed by minute. A **tick loop** (per shard) loads the next minute's bucket, and for each entry creates a run with an **idempotent insert**: `INSERT INTO runs ... ON CONFLICT (job_id, scheduled_time) DO NOTHING`. Concurrent ticks (after failover, or during overlapping scheduler membership) race harmlessly — the unique index arbitrates, and the loser simply observes the winner's row. Run creation then enqueues a dispatch message and advances the job's `next_fire_at` (cron evaluation for the *next* window, which is independent of whether this run succeeded).
+
+<ArchitectureDiagram
+  title="Stage 1: Durable Due-Index with Exactly-Once Run Creation"
+  caption="A minute-bucketed due index feeds idempotent run inserts; the unique (job_id, scheduled_time) constraint makes double-fire impossible even with racing schedulers."
+>
+```mermaid
+flowchart LR
+  JobDefs[("job_definitions")] --> Eval["Cron evaluator: next-fire computation (UTC + tz resolution)"]
+  Eval --> DueIdx[("next_fires: (fire_minute, job_id)")]
+  Tick["Tick loop (per shard, leader-leased)"] -->|"load minute bucket"| DueIdx
+  Tick -->|"INSERT run ON CONFLICT DO NOTHING"| Runs[("runs (unique job_id + scheduled_time)")]
+  Runs -->|"run created: emit dispatch"| Outbox[("Transactional outbox to dispatch queues")]
+  Tick -->|"advance next_fire_at"| DueIdx
+```
+</ArchitectureDiagram>
+
+### Stage 2 — Leased execution: at-least-once with fencing and fairness
+
+Execution separates from triggering completely. Dispatch messages drain through **fair queues**: each tenant has a logical lane; a weighted round-robin drainer picks lanes by `tenant_quota.weight` while capping each tenant's in-flight runs — so a tenant with 10,000 schedules cannot starve a payment-retry tenant.
+
+Workers **claim** runs with a lease: `(run_id, worker_id, fencing_token++, lease_expires_at)` persisted before execution. The worker executes (HTTP call, queue submission, container launch), heartbeats the lease for long jobs, and completes the run *with its fencing token* — a completion from a stale token (the worker paused, lease expired, another worker re-claimed) is rejected and the run's truth stays with the current lease holder. This is precisely the [fencing-token discipline](/courses/system-design/05-distributed-systems/distributed-locks) that prevents a GC-paused zombie worker from marking a run complete after the world moved on. Failures retry with exponential backoff and jitter; exhausted attempts dead-letter with full error context — the standard [dead-letter queue](/courses/system-design/06-event-driven-architecture/dead-letter-queues) hygiene.
+
+### Stage 3 — Leader-based dispatch sharding and the missed-run policies
+
+For **efficiency** (not correctness), each shard of the due-index elects a leader (lease-based, as in the [leader election lesson](/courses/system-design/05-distributed-systems/leader-election)) — only the leader ticks. Followers stand warm; when the leader's lease lapses, the next leader starts ticking, and the exactly-once insert absorbs any overlap during the transition. Shards split the 02:00 bucket by job-id hash, so 3.5M fires in one minute are 3,500 fires per shard across 1,000 shards — each shard's minute-bucket fits in memory.
+
+Missed runs get first-class semantics. When a scheduler (or a region) is down from 01:58 to 02:07, the due-index still holds the 02:00 bucket. On recovery, the tick loop finds buckets whose minute is in the past and applies each job's policy:
+
+- **CATCH_UP:** create and dispatch runs for every missed window, immediately (finance reports, backup jobs — all fires eventually happen, just late).
+- **SKIP:** mark the missed windows as `SKIPPED` run records and move on (a 5-minute metrics poll from 40 minutes ago is worthless — stale data beats no data only until the next fire).
+- **COALESCE:** create one run for the missed range with the latest window's payload (cache refreshes, digests — one run representing the whole gap).
+
+The same policy machinery handles **clock jumps and DST** on evaluation: cron `next_fire_at` is computed by resolving the expression in the job's calendar timezone and converting to UTC instants, so spring-forward's nonexistent 02:30 local maps to 03:30, and fall-back's ambiguous 01:30 gets a documented tie-break (earliest instant). Monotonic evaluation (in-process) versus wall-clock (storage) separation keeps NTP steps from double-firing or skipping — instants in the due-index are immutable once computed.
+
+<WorkedExample title="Outage gap resolved three ways">
+Nightly report job (02:00 daily, `CATCH_UP`), 5-minute metrics poll (`SKIP`), and hourly digest (`COALESCE`) all face a scheduler outage from 01:58 to 02:07 (nine minutes). The due-index contains: one report fire (02:00), two poll fires (02:00, 02:05), one digest fire (02:00). On recovery: (1) report — a run is created for 02:00 and dispatched at 02:07 with `scheduled_time = 02:00`, seven minutes late but done; (2) poll — both fires become SKIPPED records (visible in history, not silently dropped), and the 02:10 fire proceeds normally; (3) digest — one run is created labeled with the latest missed window (02:00) and a `COALESCED` marker covering the range. Every decision is a queryable row: the on-call engineer sees exactly what the outage cost, per job, in one dashboard.
+</WorkedExample>
+
+### Tick loop with exactly-once creation and missed-run policy (TypeScript)
+
+```ts
+type MissedPolicy = "CATCH_UP" | "SKIP" | "COALESCE";
+
+interface DueIndex {
+  loadBucket(minute: number): Promise<JobFire[]>;          // job_id + policy
+  advanceNextFire(jobId: string): Promise<void>;
+}
+interface RunStore {
+  insertRun(jobId: string, scheduledTime: Date, state: string): Promise<"CREATED" | "EXISTS">;
+}
+interface Dispatcher {
+  dispatch(runId: string, jobId: string, scheduledTime: Date, priority: number): Promise<void>;
+}
+
+export class TickLoop {
+  constructor(
+    private readonly due: DueIndex,
+    private readonly runs: RunStore,
+    private readonly dispatcher: Dispatcher,
+    private readonly clock: { now(): Date },
+  ) {}
+
+  async tickMinute(minute: number): Promise<{ created: number; skipped: number; coalesced: number }> {
+    const bucket = await this.due.loadBucket(minute);
+    let created = 0;
+    let skipped = 0;
+    let coalesced = 0;
+
+    const overdue = this.clock.now().getTime() - minute * 60_000 > 120_000; // bucket is >2 min late
+    for (const fire of bucket) {
+      if (!overdue) {
+        if ((await this.runs.insertRun(fire.jobId, new Date(minute * 60_000), "CREATED")) === "CREATED") {
+          created++;
+        }
+      } else {
+        // The bucket is late: apply the job's missed-run policy.
+        switch (fire.missedPolicy as MissedPolicy) {
+          case "CATCH_UP":
+            if ((await this.runs.insertRun(fire.jobId, new Date(minute * 60_000), "CREATED")) === "CREATED") {
+              created++;
+            }
+            break;
+          case "SKIP":
+            if ((await this.runs.insertRun(fire.jobId, new Date(minute * 60_000), "SKIPPED")) === "CREATED") {
+              skipped++;
+            }
+            break;
+          case "COALESCE":
+            coalesced++; // grouped by job; one run per job per gap is created post-loop
+            break;
+        }
+      }
+      await this.due.advanceNextFire(fire.jobId);
+    }
+    return { created, skipped, coalesced };
+  }
+}
+```
+
+**Rationale and limits:** the `insertRun` idempotency (backed by the unique index) is what makes leader failover safe — overlapping leaders converge on the same rows rather than duplicating fires. The `overdue` threshold (2 minutes) is the grace window during which late dispatch happens without policy application, absorbing small tick jitter while keeping genuine outages policy-resolved. Production systems add per-short-job backpressure (a bucket too large to drain in one tick is processed incrementally across ticks rather than stalling), and the COALESCE post-loop step creates exactly one run per job per contiguous gap, labeled with the range.
+
+## 13. Caching Strategy
+
+- **Schedule definitions cache:** job specs are read on every tick per fire; definitions are read-mostly, so a version-keyed cache (invalidated on update through the outbox) removes the database from the hot trigger path.
+- **Due-index prefetch:** each shard keeps the next few minutes' buckets in memory — the 02:00 pile-up is known minutes in advance, so prefetch converts a surprise spike into a scheduled batch read.
+- **Tenant quota cache:** weights and caps are small and rarely change; the drainer reads them from a local cache refreshed every few seconds.
+- **Do not cache:** run state transitions or lease checks — fencing correctness must read the authoritative row. A cached "lease is mine" answer is precisely the stale-answer bug fencing exists to kill.
+
+## 14. Asynchronous Processing & Queues
+
+- **Dispatch queues with priority lanes:** run creation emits a dispatch message through the transactional outbox (run row + outbox row commit atomically — no run without its dispatch, no dispatch without its run). Priority classes map to queue tiers drained with strict priority *within* a tenant and weighted fairness *across* tenants.
+- **Lease reaper:** a background sweeper finds expired leases and returns those runs to the dispatch queue (incrementing attempts) — crash recovery is a periodic query, not a heroic distributed diagnosis.
+- **Retry timers:** failed attempts schedule their own retry via the delayed-task path — the scheduler uses itself for backoff, with jitter to prevent synchronized retry storms (the [retries lesson](/courses/system-design/05-distributed-systems/retries-and-exponential-backoff) applied recursively).
+- **Dead-letter consumption:** dead-lettered runs emit events to the tenant's ops channel with run id, error, and replay link — dead-lettering without notification is a silent data-loss machine.
+- **Metrics and run-event streams:** every state transition streams to the observability plane (section 19) asynchronously; trigger correctness never waits on analytics.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Due-index and runs by job-id hash:** a job's fires, run records, and lease all land on one shard — the tick loop, policy application, and history queries are single-partition operations. The 02:00 herd is thus pre-spread across shards by hash rather than concentrated by time.
+- **Time-tiered run history:** hot runs (last 7 days) on the operational store; older runs tier to cheaper columnar storage — history is a query product, not a trigger-plane dependency.
+- **Queue partitioning by tenant + job hash:** dispatch messages for one job stay ordered (attempts must not reorder), while cross-tenant fairness is the drainer's weighted policy.
+- **Replication:** run records replicate synchronously (a run is a promise — losing it after a dispatch-visible state is a correctness failure); due-index replicas are warm-standby, re-tickable on failover. Schedules replicate everywhere (small).
+- **Multi-region:** active-active regions with shard *ownership* leases (one region ticks a given shard) and failover of ownership on region loss — with the gap resolved by missed-run policies exactly like a crash gap. Scheduling is a natural CP-vs-AP-per-shard domain: better a 2-minute gap resolved by policy than split-brain double-fires.
+
+## 16. Consistency Model
+
+- **Run creation:** strongly consistent exactly-once per (job, scheduled_time) via the unique index — the invariant that survives every failure mode in this design.
+- **Run state transitions:** monotonic per the state machine; a stale-lease worker's completion is rejected by fencing token, so "who owns the run's truth" is always unambiguous.
+- **Execution:** explicitly at-least-once — duplicate *attempts* can occur (lease expiry races), duplicate *runs* cannot. Job code must be idempotent, and the platform makes that requirement loud (payload docs, SDK helpers with idempotency keys).
+- **Next-fire advancement:** happens on evaluation, not on run success — a failed Tuesday run never suppresses Wednesday's fire; the schedule's cadence is independent of execution outcomes (retries handle failures, not silence).
+- **Clocks:** wall-clock (UTC instants) is used only to *compute* fire times at evaluation; dispatch order and lease enforcement use monotonic time. NTP steps cannot retroactively change an instant already stored in the due-index — the separation is what makes the system immune to clock-step double-fires.
+
+<Callout type="info" title="Cron, DST, and the nonexistent minute">
+In timezones with daylight saving, spring-forward night has no 02:00–03:00 local — a job at 02:30 local simply does not fire that day (or fires at 03:30 by policy), and fall-back night has two 01:30s. The correct evaluation model resolves the expression against the *calendar timezone*, producing UTC instants — never evaluating 'minutes since midnight' against a wall clock. This is also why the schema stores `timezone` with the spec: the instant is computed once, stored, and never re-derived from local strings. Cloud cron products and Quartz both had to learn this the hard way.
+
+</Callout>
+
+## 17. Failure Handling and Recovery
+
+- **Scheduler crash mid-tick:** uncommitted inserts roll back; committed runs keep their dispatch (outbox). The next tick re-reads the bucket; already-created fires hit the unique index and are skipped — recovery is idempotent by construction.
+- **Leader failover:** lease expiry promotes a follower; overlap is absorbed by exactly-once inserts. Trigger lag during failover is the metric that tells you whether your lease TTL is well-tuned.
+- **Worker crash mid-execution:** the lease expires; the reaper re-dispatches with `attempts++`. If the job's side effect already happened (at-least-once!), the retry re-executes — this is why idempotency is a platform requirement, not advice.
+- **GC-paused zombie worker:** heartbeats stall, lease expires, another worker claims; the zombie's late completion carries a stale fencing token and is rejected. The zombie's own writes to job-internal state are the job's problem (idempotency keys), but the scheduler's own bookkeeping is never corrupted by zombies.
+- **Region loss:** shard ownership moves; the ownership gap on each shard is resolved by per-job missed-run policies on the surviving region — the same code path as a crash gap, exercised deliberately in game days.
+- **Poison job (crashes workers):** retries exhaust into the dead-letter lane; a per-job circuit breaker temporarily disables repeat offenders and alerts the tenant — the [circuit breaker](/courses/system-design/05-distributed-systems/circuit-breakers) applied to job bodies.
+
+## 18. Security Considerations
+
+- **Payload integrity:** job payloads (endpoints, arguments) are stored signed and versioned; a tampered payload must not silently change what a 02:00 job does — audit every definition update.
+- **Dispatch authentication:** workers call job endpoints with scoped, short-lived credentials minted per dispatch (tenant-scoped service tokens), never with the scheduler's own identity.
+- **Tenant isolation:** one tenant cannot enumerate or trigger another's jobs (authorization on every API), and quota enforcement is abuse prevention as much as fairness — a runaway tenant's 50k fires/s is contained by their lane.
+- **Run history access:** payloads and error bodies can contain sensitive data (URLs with tokens, customer ids in reminder bodies) — history access is tenant-scoped and redaction-filtered.
+- **Replay authorization:** dead-letter replay is a privileged action with an audit trail — replay is the most powerful (and most abused) button in the system.
+
+## 19. Observability
+
+- **The headline metric — trigger lag:** per shard, `dispatch_time − scheduled_time` p50/p95/p99, sliced by priority class. Alert if p95 exceeds the SLO (2 s) or if the 02:00 spike's tail grows quarter over quarter (shard rebalancing needed).
+- **Pile-up dashboard:** fires per minute scheduled vs. dispatched, with the minute-boundary multiplier visible — the 29x shape is healthy at 02:00; the same shape at 14:37 means a tenant is gaming the system.
+- **Run outcomes:** success/failure/dead/skipped rates per tenant and job class; skipped runs per outage (the cost-of-gap ledger); dead-letter age (a dead-letter older than 24 h means someone is not watching).
+- **Lease health:** lease-expiry re-dispatch rate (worker fleet stability signal), fencing rejections (zombie detection — nonzero is *good*, it means fencing is working), heartbeat loss rates by worker pool.
+- **Per-run lineage:** one query from schedule to outcome — scheduled_time, created, dispatched, lease claims, attempts with errors, final state. "Did the nightly job run?" must never require SSH.
+
+## 20. Trade-offs and Alternatives
+
+<TradeOffTable
+  title="Scheduler Design Trade-offs"
+  caption="Durable exactly-once triggering plus leased at-least-once execution trades duplicate attempts for never-lost fires, with policies trading freshness against load on gaps."
+>
+
+| Design Choice | Selected Solution | Alternative Rejected | Trade-off & Justification |
+| :--- | :--- | :--- | :--- |
+| **Run creation** | Unique (job_id, scheduled_time) index, idempotent inserts | Leader-only creation with no dedup | Index dedup survives leader races and failover overlaps; leader-only turns every failover seam into a double-fire window. |
+| **Execution semantics** | At-least-once with leases + fencing + DLQ | Exactly-once execution platform-wide | Exactly-once side effects are impossible to promise generically; the platform guarantees duplicate-free *runs* and makes retries safe, not invisible. |
+| **Missed runs** | Per-job CATCH_UP / SKIP / COALESCE | Uniform catch-up or uniform skip | Reports need every fire; polls want freshness; digests want one run — one policy for all wastes capacity or data. |
+| **Dispatch shape** | Queue-buffered fair lanes + leased workers | Synchronous in-process execution | The 29x minute spike is only survivable when buffered and horizontally drained; costs queue infrastructure and lag. |
+| **Leadership** | Leased leaders per shard (efficiency only) | Fully democratic ticking | One ticker avoids redundant work; correctness never depends on the leader because inserts are idempotent — leadership is an optimization, not an invariant. |
+| **Clock model** | UTC instants computed at evaluation, monotonic enforcement | Wall-clock comparisons at tick time | DST/NTP immunity; costs timezone storage and a resolver, both small prices. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Distributed Job Scheduler Architecture"
+  caption="Definitions flow through a timezone-aware evaluator into a sharded, minute-bucketed due-index; leased leaders tick buckets into exactly-once run records; dispatch flows through fair per-tenant lanes to leased workers; policies resolve gaps; every run is visible history."
+>
+```mermaid
+flowchart TB
+  AdminUI["Job Admin + Tenant APIs"] --> Defs[("job_definitions + tenant_quota")]
+  Defs --> Eval["Cron / interval evaluator (tz-aware, UTC instants)"]
+  Eval --> Due[("Sharded due-index: (fire_minute, job_id), hash-spread")]
+  Lead["Leased shard leaders (tick loops)"] -->|"load minute buckets"| Due
+  Lead -->|"idempotent insert (unique job + time)"| Runs[("runs: state machine + history")]
+  Runs --> Outbox[("Transactional outbox")]
+  Outbox --> FairQ["Fair dispatch lanes: weighted per-tenant drain, priority classes"]
+  FairQ --> Workers["Leased workers (fencing tokens, heartbeats)"]
+  Workers -->|"execute: HTTP / queue / container"| Jobs["Job endpoints"]
+  Workers -->|"complete / fail (token-checked)"| Runs
+  Reaper["Lease reaper + retry timers"] --> Runs
+  Runs --> DLQ["Dead-letter lane + replay (audited)"]
+  Runs --> Observability["Run event stream: lag, outcomes, skips, lineage"]
+```
+</ArchitectureDiagram>
+
+**Verified vs. teaching:** publicly documented systems with this shape include Apache Mesos Chronos (leader-elected, ZooKeeper-backed scheduling), Quartz clusters (database-row-locked fire times), Airflow's scheduler loops (backfill as a form of catch-up), and cloud cron products (Google Cloud Scheduler, AWS EventBridge Scheduler) documenting at-least-once delivery and missed-run handling for disabled-then-re-enabled schedules. The exact schema, fairness drainer, and policy set here are a teaching reconstruction in that shape.
+
+## 22. Requirement Verification
+
+- **Exactly-once run creation:** the unique `(job_id, scheduled_time)` index arbitrates every race — failovers, overlapping leaders, duplicate bucket loads — and the state machine records the arbitration.
+- **At-least-once execution:** leases + reapers + retries guarantee a created run gets executed attempts until success, exhaustion (dead-letter), or an explicit SKIP; nothing vanishes.
+- **±2 s dispatch under spikes:** sharded buckets (hash-spread 02:00 herd) + queue-buffered fair drain + horizontal workers keep trigger lag bounded; the pile-up dashboard proves it nightly.
+- **Missed-run policies:** the worked example traces all three policies through one outage with queryable per-run evidence.
+- **Fairness:** weighted lanes with per-tenant concurrent-run caps contain a noisy tenant by construction.
+- **Visibility:** every run's full lineage is a single query; skipped and coalesced runs are records, not silence.
+
+## 23. Interview Follow-Up Questions
+
+1. **Why does the design need both a leader (per shard) AND idempotent inserts — isn't one enough?**
+   - *Reasoning:* Idempotent inserts alone are correct but wasteful — every follower ticking would duplicate all the work of evaluation and insert-retries. Leadership alone is efficient but fragile — every lease expiry or network partition during a tick becomes a double-fire window. Together: the leader avoids redundant work, and idempotency absorbs the leader's failure seams. Correctness from the index, efficiency from the leader; never invert that by trusting the leader for correctness.
+2. **A tenant's job takes 30 minutes but the lease is 5 minutes. Walk through the failure and the fix.**
+   - *Reasoning:* Without heartbeats, the lease expires at 5 minutes, the reaper re-dispatches, and a second worker starts the same run — duplicate execution of a 30-minute job, possibly repeatedly, never completing: a liveness disaster. The fix is heartbeat renewal for long jobs (lease extended while the worker is alive), with the fencing token still protecting completion — if the *process* pauses past the lease despite heartbeats, the zombie's token is rejected. Sizing rule: lease TTL comfortably above the heartbeat interval times the tolerated missed-beat count.
+3. **Why advance `next_fire_at` on evaluation instead of after run completion?**
+   - *Reasoning:* Completion-coupled advancement couples scheduling liveness to execution health: a permanently failing Tuesday job would never schedule Wednesday, converting one failed run into permanent silence for the job. The schedule's cadence is a promise about *triggering*; execution failures are the retry system's domain. The two lifecycles are independent by design — same separation as the trigger and execution planes.
+4. **How do you test DST handling without waiting for the actual transition nights?**
+   - *Reasoning:* Evaluation is a pure function from (spec, calendar timezone, window) to UTC instants — so property-test it against a table of known hard cases (spring-forward gaps, fall-back ambiguities, southern-hemisphere offsets, half-hour-offset zones like India) across arbitrary simulated dates, then replay production schedules through the resolver in a dry-run mode. The bugs live in the resolver, and the resolver is exhaustively testable; only an untested resolver waits for March to break.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Two scheduler shards both believe they are the leader for the same job bucket and simultaneously attempt to create the run for (job_9f31, 02:00). What exactly happens, and what does the loser see?"
+  options={[
+    "Both runs are created and the job executes twice - leaders must never overlap",
+    "The unique (job_id, scheduled_time) index lets one insert win; the loser gets a uniqueness violation, observes the existing run row, and skips dispatch - no double fire",
+    "The loser's insert blocks until the winner's run finishes, then re-checks success state",
+    "The system detects dual leadership and kills both schedulers for safety",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Run creation is deduplicated at the storage layer: the <code>uniq_run_fire</code> unique index is the single arbiter, so overlapping leaders converge instead of colliding. The loser's <code>INSERT ... ON CONFLICT DO NOTHING</code> returns "exists," it reads the winner's row, and moves on — no dispatch, no error storm. This is why the design says leadership is an <em>efficiency</em> optimization and idempotent creation is the <em>correctness</em> mechanism: any failover seam (expiry, partition, GC pause in the leader) is absorbed by the same index rather than by hoping leadership never overlaps.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="At 02:00:00 a shard's tick creates 3,500 runs and dispatches them. Worker w-17 claims run R with fencing token 7 and starts a 40-second job. At 02:00:20, w-17's process freezes for 30 seconds (GC); its lease (TTL 15 s) expires, the reaper re-dispatches R, and worker w-22 claims it with token 8 and completes at 02:00:50. At 02:00:52, w-17 wakes and reports success for R. What does the system record, and what could go wrong in the job's own side effects?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Scheduler bookkeeping:</strong> w-17's completion carries token 7, but the run's current lease token is 8 — the completion is rejected as stale, and the run's final state is w-22's token-8 SUCCEEDED at 02:00:50. The scheduler's truth is never ambiguous: <strong>fencing protects the record</strong>.</p>
+    <p><strong>The side effects are the real problem:</strong> w-17 <em>did</em> execute the job to completion in the real world — both workers performed the job's writes. That is the at-least-once contract: duplicate <em>execution</em> happened, and the platform cannot un-write the job's external effects. If the job charged a card or sent an email, the job's code must dedupe by an idempotency key (e.g., derived from run_id) so the second execution's effect is a no-op. The platform guarantees duplicate-free <em>runs</em>; duplicate-free <em>effects</em> are the job's idempotency duty — the contract is stated loudly in the payload docs.</p>
+    <p><strong>Tuning insight:</strong> heartbeats for long jobs and a lease TTL above the tolerated pause window shrink the duplicate-execution window, but no TTL eliminates it — which is exactly why at-least-once + idempotent jobs is the industry-standard semantics for schedulers.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Using section 5's numbers: 173 million fires/day, 70% of schedules pinned to boundary minutes, and a peak minute that concentrates 3.5 million fires. Compute the average fires/second, the peak minute's fires/second, the spike multiplier, and the per-shard load if the due-index is hash-sharded across 1,000 shards."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Average:</strong> 173e6 ÷ 86,400 ≈ <code>2,002 fires/s</code> average.</p>
+    <p><strong>Peak minute:</strong> 3.5e6 fires in 60 s ≈ <code>58,333 fires/s</code> for that minute.</p>
+    <p><strong>Spike multiplier:</strong> 58,333 ÷ 2,002 ≈ <code>29x</code> the daily average, sustained for a full minute — the defining load shape of a cron platform (which is also why 'average' sizing fails instantly: every component must be provisioned for the pile-up, or the 02:00 lag becomes the daily incident).</p>
+    <p><strong>Per shard:</strong> 3.5e6 ÷ 1,000 = <code>3,500 fires per shard per peak minute</code> ≈ 58 fires/s per shard — comfortably processable by one tick loop within the minute, which validates hash-sharding the due-index: the herd is spread by job-id hash instead of concentrating every 02:00 fire on one time-ordered hot partition.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways points={[
+  "Separate the trigger plane from the execution plane: exactly-once run creation at the storage layer (unique job_id + scheduled_time), at-least-once execution by leased workers — never let a failover seam decide whether a job fires.",
+  "The unique (job, scheduled_time) index is the correctness core: leaders are an efficiency optimization, and idempotent inserts absorb every leader race, crash, and re-tick.",
+  "Leases with fencing tokens keep zombie workers from corrupting run state, but duplicate execution is a contract, not a bug — platform guarantees duplicate-free runs, jobs own idempotent effects.",
+  "Missed-run policies (CATCH_UP, SKIP, COALESCE) turn outages and clock gaps into explicit, queryable records instead of silent data loss — skipped runs are visible history.",
+  "Cron's load shape is a 29x minute-boundary pile-up: hash-shard the due-index, buffer dispatch through fair weighted per-tenant lanes, and provision for the spike, not the average.",
+  "Evaluate schedules as UTC instants resolved from calendar timezones, enforce leases with monotonic time, and keep run lineage one query away — trigger lag and per-run visibility are the system's true products.",
+]} />

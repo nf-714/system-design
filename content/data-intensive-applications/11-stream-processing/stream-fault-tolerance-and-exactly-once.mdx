@@ -1,0 +1,312 @@
+---
+title: "Stream Fault Tolerance and Exactly-Once"
+description: "At-most-once, at-least-once, and effectively-once semantics; microbatching and checkpointing of operator state; atomic offset acknowledgment with output; idempotent sinks and idempotency keys for end-to-end duplicate suppression; and running stream processors on bounded state."
+module: "11-stream-processing"
+order: 5
+difficulty: "advanced"
+readingTime: 18
+prerequisites: ["event-streams-and-messaging-systems", "stream-processing-fundamentals", "durable-execution-and-workflows", "distributed-transactions-and-two-phase-commit"]
+tags: ["fault-tolerance", "exactly-once", "checkpointing", "microbatching", "idempotency", "idempotency-key", "effectively-once"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Define the three delivery semantics — at-most-once, at-least-once, and effectively-once — and explain why "exactly-once" in stream processing is best read as "at-least-once plus engineered deduplication."
+- Explain microbatching (Spark Streaming) and checkpointing (Flink): how a stream is cut into recoverable units, and how checkpoints act as write-ahead logs of operator state.
+- Describe the atomic commitment requirement — outputs, operator state changes, and input offset acknowledgments must commit together — and how frameworks achieve it without XA-style distributed transactions.
+- Apply idempotence and **idempotency keys** to suppress duplicates end to end, including at external side effects the framework cannot reach.
+- Choose a strategy for operator state after failures: remote state, replicated local state, or rebuild from the input log — and understand how bounded state makes long-running streams operable.
+
+## Introduction
+
+[Batch processing](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations) got fault tolerance almost for free: input files are immutable, each task writes to a separate output, and a failed task is simply restarted — its partial output discarded. The job's visible result is *as if* every record were processed exactly once, even though records were in fact processed multiple times. That "as if" is the whole game, and it works because a batch job *ends*: waiting for completion before making output visible is an option.
+
+A stream job does not end. It has been producing output for months when an operator's host dies, and the output already emitted — database rows, emails, published messages — cannot be recalled. This lesson is about recreating the batch world's "as if nothing failed" illusion for a pipeline that never finishes: bounding how much work is redone after a crash, and making the redo indistinguishable from the original. The three lessons of this module converge here: the durable, replayable [log](/courses/data-intensive-applications/11-stream-processing/event-streams-and-messaging-systems) makes replay possible; [event-time determinism](/courses/data-intensive-applications/11-stream-processing/stream-processing-fundamentals) makes replay faithful; and this lesson makes replay *invisible*.
+
+The companion lesson on [delivery guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees) in the system design course covers the same taxonomy at API level; here we go after the operator state and offset machinery that implement it.
+
+## The Problem Before the Solution
+
+Consider a stream job that charges customers: it consumes `purchase` events from a Kafka topic, applies pricing rules, and writes charges to a payments database, advancing its consumer offset after each write. Mid-December, the job crashes after writing a 120-dollar charge but before recording the offset. On restart, it resumes from the last committed offset — and processes the same purchase again. The customer is charged twice.
+
+Every failure scenario in streaming reduces to this shape: the processing of one input event produced *multiple* effects (an output write, a state update, an offset advance), and the crash landed between them. Move the offset commit earlier and you get the dual failure: the offset advances, *then* the job crashes before the output is written, and the charge never happens at all — a silently lost charge, worse because it is invisible. Whichever ordering you choose, a crash can split one event's effects; correctness requires the effects to be *atomic*. The engineering question is how to get atomicity for millions of events per second without paying XA's costs — and what to do about the effects no framework can make atomic, like the email already sent.
+
+## First-Principles Explanation
+
+### The three semantics
+
+- **At-most-once:** events may be lost. Commit the offset before (or instead of) processing; if anything crashes, the unprocessed events are skipped. Cheap, and appropriate only for loss-tolerant data like periodically sampled metrics.
+- **At-least-once:** no event is lost, but duplicates occur. Commit the offset only after processing succeeds; on crash, replay from the last committed offset, reprocessing everything since. This is the default posture of [log-based consumption](/courses/data-intensive-applications/11-stream-processing/event-streams-and-messaging-systems) — the redelivery-plus-replay behavior we traced through broker acknowledgments and consumer offsets.
+- **Effectively-once (marketed as exactly-once):** every event affects the outputs exactly once, *even though* it may be processed multiple times. Duplicate processing happens and is made invisible by deduplication. A widely adopted coinage describes it as "at-least-once plus idempotence" — the term *effectively-once* is more honest than *exactly-once*, which is why this lesson uses it. There is nothing approximate about it: the output is exact; only the processing is repeated.
+
+### Microbatching: cut the stream into tiny batches
+
+The first strategy imports batch semantics directly: treat each small slice of the stream as a miniature batch job. This is **microbatching**, the model of Spark Streaming. Each slice (typically around one second) is processed as a bounded dataset; the slice's output is committed only when the whole slice succeeds, and a failed slice is recomputed from the immutable input log.
+
+The batch interval is a compromise dial: smaller batches shorten the latency of results becoming visible but increase scheduling and coordination overhead; larger batches amortize overhead but delay outputs. Microbatching also implicitly imposes a tumbling window equal to the batch size (windowed by *processing* time — with all the artifacts that implies, per the [event-time lesson](/courses/data-intensive-applications/11-stream-processing/stream-processing-fundamentals)); jobs needing longer windows must carry state from slice to slice explicitly.
+
+### Checkpointing: barriers and write-ahead logs of operator state
+
+The second strategy drops the fixed slices. Apache Flink pioneered **distributed checkpoints**: the job periodically snapshots every operator's state — window buffers, join state, counters — and writes the snapshots to durable storage such as a distributed filesystem. The snapshot is a **write-ahead log of operator state**: after a crash, the operator restores the snapshot and replays the input from the corresponding offsets, discarding any output the pre-crash instance produced downstream.
+
+The trigger is elegant: the coordinator injects a **barrier** into the input stream (one per partition); operators receive barriers from all input partitions, take their snapshot, forward the barrier downstream, and continue. The barrier flows through the dataflow graph, and the checkpoint that results is a globally consistent cut — every operator's snapshot corresponds to exactly the same position in every input. Flink's implementation does this asynchronously, without pausing the pipeline, so a checkpoint interval of a few seconds costs little throughput.
+
+Whether you slice by microbatch or snapshot by barrier, the recovery unit is the same shape: *a durable, consistent point in the computation, plus replay of the input since that point.*
+
+### Atomic commit: offsets, outputs, and state together
+
+Within a framework, microbatching and checkpointing deliver the batch illusion: failed work is redone, partial output discarded. But recall our charging job — the failure appears exactly when the output *leaves* the framework for a database, a broker, or an email service. To make recovery invisible end to end, all of the following must take effect atomically, for a given unit of work:
+
+1. Every message sent downstream (to operators or external systems),
+2. every database write and operator state change, and
+3. the acknowledgment of input messages — including advancing the consumer offset in a log-based broker.
+
+Either all happen or none do. This is the atomic commit problem of [two-phase commit](/courses/data-intensive-applications/09-consistency-and-consensus/distributed-transactions-and-two-phase-commit) — but the general, heterogeneous, XA-style implementations are slow and operationally notorious. The modern trick is *restriction*: keep the transaction **inside** one system that owns both messaging and state changes, so no cross-technology coordinator is needed. Kafka's transactional producer and consumer offsets live in the same broker; Google Cloud Dataflow, Flink's two-phase-commit sinks, VoltDB, and Kafka Streams all work this way, amortizing the protocol's overhead by committing many input messages per transaction. The guarantee is scoped — it covers what the framework can see — and the moment output crosses to a technology the framework cannot coordinate, something more is needed. That something is idempotence.
+
+### Idempotence: making duplicates harmless
+
+An operation is **idempotent** if performing it multiple times has the same effect as performing it once: deleting a key, writing a fixed value to a key, setting a status. Incrementing a counter is not. The same insight we used for [durable execution](/courses/data-intensive-applications/04-encoding-and-evolution/durable-execution-and-workflows) applies to streams: if every effect of processing is idempotent, then at-least-once delivery *is* effectively-once — replay freely.
+
+Even non-idempotent operations become idempotent with a bit of metadata. The canonical stream pattern: when writing to an external database, **write the input message's offset alongside the value**. On replay, the writer sees the stored offset is already at or past the current message's offset and skips the write — the duplicate corrects itself. Storm's Trident state handling worked this way, and the same idea underlies every stream processor's idempotent sink. The assumptions you buy into: replayed messages arrive in the same order (a log guarantees this), processing is deterministic, and no other writer concurrently mutates the same keys. When failover moves processing to a new node while the old one lingers, you may additionally need **fencing** — tokens that let the new instance override the old one's writes, as discussed for [distributed locks](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-in-practice).
+
+### Idempotency keys: end-to-end duplicate suppression
+
+The offset trick deduplicates within one pipeline, against one log. Business-side end-to-end suppression needs an **idempotency key**: a stable, application-level identifier for the operation, chosen when the request is first made — the order ID for a charge, the reservation ID for a booking. Every effect carries the key; every sink remembers which keys it has applied; a replayed request with an already-applied key is a no-op.
+
+This is the same key idea from [durable execution](/courses/data-intensive-applications/04-encoding-and-evolution/durable-execution-and-workflows), and it is the *only* mechanism that extends effectively-once past the framework boundary — to payment processors, email services, and any side effect that cannot join a transaction. Design it deliberately: derive the key from the event's identity (not from a volatile field), scope it to the operation, and store applied keys with a retention policy covering your maximum replay window (crash, recovery, and catch-up). Note what it costs: an idempotency-key store is itself state to operate, and an external service that ignores your key still forces you into at-least-once visible effects.
+
+### Rebuilding state after failure, and bounded state
+
+Effectively-once requires operator state to survive failures. Three strategies, in rising order of self-sufficiency:
+
+- **Remote state:** keep all state in an external datastore and query it per event. Simple, but adds a network round trip to every record — often fatal to throughput.
+- **Replicated local state:** keep state local (memory or local disk — fast) and replicate it periodically. Flink writes checkpoint snapshots to durable storage; **Kafka Streams** instead republishes every state change to a dedicated, log-compacted **changelog topic**, so the state is recoverable by replay — the same CDC pattern from [databases and streams](/courses/data-intensive-applications/11-stream-processing/databases-and-streams), pointed at the processor's own state. VoltDB redundantly processes each message on several nodes.
+- **Rebuild from the input:** sometimes replication is unnecessary — short-window aggregation state can be rebuilt by replaying the input window, and a CDC-fed local table can be rebuilt by re-scanning the compacted changelog. Whether rebuilding beats replicating depends entirely on your infrastructure's latency and bandwidth ratios; no choice is universally right.
+
+All of this forces the broader discipline: **bounded state**. A long-running stream job cannot accumulate keyed state indefinitely — window buffers expire, changelogs compact, checkpoints prune, and enrichment tables stay sized to the *current* dataset, not its history. Bounded state is what makes a job that runs for years restartable in minutes: recovery time is proportional to the checkpoint gap plus the state size, not to the age of the job.
+
+## Practical Worked Examples
+
+### Anatomy of a crash, with and without atomic commit
+
+<WorkedExample title="One Crash, Three Postures">
+A job consumes purchase events at 100 events/second,
+checkpointing every 30 seconds. At 47 seconds after the
+last checkpoint, its host dies.
+
+Posture 1 - at-most-once:
+  The job commits offsets before processing. The 4,700
+  events (100/s x 47 s) since the checkpoint are lost
+  forever. Charges silently never happen.
+
+Posture 2 - at-least-once, non-atomic sink:
+  On restart the job replays 4,700 events. Every charge
+  written before the crash but not yet offset-committed
+  fires a second time. With per-event offset commits
+  spilling mid-window, suppose 200 charges were in
+  flight: 200 duplicate charges.
+
+Posture 3 - effectively-once:
+  Checkpoint (state + offsets) commits atomically, and
+  the sink is idempotent (charges keyed by order ID).
+  The same 4,700 events replay; the 200 duplicate
+  writes hit the sink and are recognized as
+  already-applied keys - no-op. Output equals a run
+  with no crash, at the cost of one 47-second replay.
+</WorkedExample>
+
+### Sizing the replay and the key store
+
+<Calculation title="Duplicate Exposure and Idempotency-Key Retention" summary="Replay volume follows the checkpoint gap; key retention must cover the worst-case recovery window">
+Pipeline: 20,000 events/second, checkpoint interval
+60 seconds, operator expects about one crash or
+planned restart per week.
+
+Worst-case replay per failure:
+  20,000 events/s x 60 s = 1,200,000 reprocessed events
+
+Fraction of all traffic that is reprocessed per year
+(52 restarts):
+  52 x 1,200,000 = 62,400,000 replayed events
+  62,400,000 / (20,000 x 3,600 x 24 x 365) is about
+  0.0098 percent - under one hundredth of one percent.
+
+Idempotency-key store sizing:
+  Suppose charges average 200 events/second of that
+  traffic and the maximum disaster recovery window
+  (restore from backup plus catch-up) is 24 hours:
+    200/s x 86,400 s = 17,280,000 keys must remain
+    remembered to suppress every replayed duplicate.
+  At 32 bytes of key plus bookkeeping, roughly
+  552 MB - a modest store, but retention shorter than
+  the recovery window reopens duplicate holes exactly
+  during disasters.
+</Calculation>
+
+The punchline: the checkpoint interval is your duplicate *volume* knob, and the idempotency-key retention is your duplicate *horizon* knob. Tighten either carelessly and you pay in throughput or storage; leave either loose and you pay in duplicate effects.
+
+## Step-by-Step Walkthrough
+
+The sequence below shows a barrier-driven checkpoint followed by a crash and effectively-once recovery.
+
+<ArchitectureDiagram
+  title="Checkpoint, Crash, and Effectively-Once Recovery"
+  caption="A barrier flows through the operators producing a consistent checkpoint; after a crash, state restores from the checkpoint, inputs replay, and the idempotent sink absorbs the duplicates."
+>
+```mermaid
+sequenceDiagram
+  participant SRC as Input log (offsets)
+  participant OP as Operator (window state)
+  participant CP as Durable checkpoint storage
+  participant SNK as Idempotent sink
+  SRC->>OP: events, offsets 1000..1500
+  OP->>SNK: outputs (each carries idempotency key)
+  OP->>CP: barrier arrives: snapshot state + offset 1500
+  CP-->>OP: checkpoint committed
+  Note over OP: crash at offset 1820
+  Note over OP: restart: restore checkpoint (state, offset 1500)
+  OP->>SRC: resume from offset 1501
+  OP->>SNK: replayed outputs for offsets 1501..1820
+  SNK-->>OP: keys already applied - writes are no-ops
+  Note over SNK: sink contents identical to a crash-free run
+```
+</ArchitectureDiagram>
+
+1. **Process and emit.** Outputs flow continuously — no waiting for job completion, because there is no completion.
+2. **Barrier, snapshot, commit.** At the checkpoint, operator state and input offsets commit *together*, atomically, inside the framework's transactional scope.
+3. **Crash anywhere.** Whatever was in flight after the last checkpoint is lost — output discarded (if the framework still owns it) or about to be duplicated (if it left).
+4. **Restore and replay.** State restores from the snapshot; the input log — the same durable, ordered log from lesson one — is replayed from the checkpointed offset. Event-time windowing guarantees the replay reproduces the same computation.
+5. **Absorb duplicates at the boundary.** The idempotent sink recognizes replayed effects by idempotency key (or offset) and no-ops them. The end state equals the no-failure run: effectively-once.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="The three delivery semantics and what each costs."
+  headers={["Dimension", "At-most-once", "At-least-once", "Effectively-once"]}
+  rows={[
+    ["Loss on failure", "Events skipped", "None", "None"],
+    ["Duplicates on failure", "None", "Every replayed event", "None visible: deduped by keys or offsets"],
+    ["Mechanism", "Commit offsets before processing", "Commit offsets after processing", "Checkpointing/transactions + idempotent sinks"],
+    ["Latency cost", "None", "None beyond acks", "Checkpoint interval bounds recovery; transaction overhead amortized"],
+    ["Infrastructure demand", "Minimal", "Durable log", "Durable log, checkpoint storage, idempotency-key store, fencing"],
+    ["Appropriate workloads", "Lossy metrics, sampled telemetry", "Most analytics, recompute-tolerant views", "Payments, billing, alerting, anything with irreversible effects"]
+  ]}
+/>
+
+A second axis of trade-offs concerns state: remote state buys simple recovery and pays a network round trip per event; replicated local state buys speed and pays snapshot/changelog plumbing and restore time proportional to state size; rebuild-from-input buys independence from replication machinery and pays replay time proportional to the input window. And a third: microbatching buys batch-proven semantics and simple state carry-over but pays a latency floor and processing-time windowing artifacts; continuous checkpointing buys low latency and true event-time semantics but pays the complexity of consistent distributed snapshots.
+
+## Real-World Engineering Context
+
+- **Verified — Spark Streaming:** originated microbatching (discretized streams) with a typical one-second batch interval, treating each slice as a small, restartable batch job.
+- **Verified — Flink:** distributed checkpoints with asynchronous barrier snapshots (the Lightweight Asynchronous Snapshots paper, 2015) provide exactly-once semantics within the dataflow, and its two-phase-commit sink protocol extends the guarantee to external sinks that support transactions.
+- **Verified — Kafka:** the transactional producer (KIP-98) atomically writes messages and consumer offsets to the log, so consume-transform-produce pipelines commit input position and output together; Kafka Streams recovers its state stores by replaying log-compacted changelog topics, and its processing guarantees are built on those transactions.
+- **Verified — Storm Trident:** one of the earliest distributed stream systems to build exactly-once state handling on idempotent, offset-aware writes.
+- **Verified — effectively-once terminology:** the term was coined explicitly to describe at-least-once delivery plus idempotent operations — a reminder that the marketing term "exactly-once processing" never meant each event is processed once.
+- **Hypothetical teaching example:** the charging job, its 47-second crash, and the key-store sizing are invented for arithmetic clarity; the mechanisms mirror the cited systems.
+
+## Code Example
+
+An idempotent sink that pairs offset tracking with idempotency keys — the pattern that turns at-least-once replay into effectively-once output. Inputs are processed records; output is a store of applied effects. Limitations: single-writer assumption, no fencing, in-memory store.
+
+```ts
+interface ProcessedEvent { key: string; offset: number; effect: Record<string, unknown> }
+
+class IdempotentSink {
+  private applied = new Map<string, number>();  // idempotency key -> last offset applied
+
+  // Called on the initial pass and again on every replay after a crash.
+  // Returns true if the effect was newly applied, false if it was a duplicate.
+  write(e: ProcessedEvent): boolean {
+    const lastOffset = this.applied.get(e.key);
+    if (lastOffset !== undefined && e.offset <= lastOffset) {
+      return false;                        // duplicate: this key already covers this offset
+    }
+    this.applied.set(e.key, e.offset);     // apply the effect, remember the key
+    return true;
+  }
+}
+
+const sink = new IdempotentSink();
+sink.write({ key: "order-981", offset: 1000, effect: { charge: 120 } });  // true: applied
+sink.write({ key: "order-981", offset: 1000, effect: { charge: 120 } });  // false: replay absorbed
+sink.write({ key: "order-981", offset: 1050, effect: { charge: 120 } });  // true: a NEW charge for the same order id?
+// The last call is the design warning: keys must identify the *operation*,
+// not just the entity - otherwise a legitimate second charge is swallowed.
+```
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Reading 'Exactly-Once Processing' as 'Each Event Is Processed Once'">
+No stream framework avoids processing events multiple times after failures. What the guarantee means is that *the visible effect on outputs and state* is as if each event were processed once — achieved by replay plus deduplication. Believing the literal reading leads teams to skip idempotent sink design, which is precisely the work that makes the guarantee real at the boundaries.
+</Warning>
+
+<Warning title="Relying on Framework-Internal Exactly-Once to Protect External Side Effects">
+Checkpointing and transactional offsets make duplicates invisible *inside* the pipeline. The database across the network, the payment processor, and the email service do not participate in the framework's transactions. Without an idempotency-key discipline at each external effect, a crash will duplicate exactly the effects that matter most.
+</Warning>
+
+- **Committing offsets before processing.** This single ordering choice converts your pipeline to at-most-once: a crash after the commit and before the processing silently drops events. Offsets commit after — and atomically with — the work.
+- **Checkpointing too rarely because it costs throughput.** The checkpoint interval is the replay volume on failure. A one-hour interval means one hour of replay and — if any output escaped non-idempotently — one hour of duplicates. Size the interval to an acceptable recovery time, not to a throughput benchmark.
+- **Idempotency keys that are not stable.** A key derived from a timestamp, a retry counter, or a client-supplied random value changes on replay and defeats the whole scheme. Derive keys from the durable identity of the operation: order ID, reservation ID, event ID.
+- **Assuming deterministic processing without checking.** If an operator consults the wall clock, a random sample, or a nondeterministic remote service, replay produces different results and deduplication keys stop matching. Determinism is a *requirement* of effectively-once, not a free attribute of stream code.
+- **Unbounded state, discovered during recovery.** Window buffers and keyed stores that grow without limit make the eventual restore slow enough that the job misses its recovery window — the failure compounds. Prune, compact, and expire state as deliberately as you checkpoint it.
+
+## Failure Scenarios
+
+1. **The zombie writer.** The "dead" operator instance was only paused by a garbage-collection stop; it wakes mid-recovery and continues writing while the restored instance also writes — interleaved effects from two instances of the same logic. *Detection:* unexpected-effect audits, fencing-token mismatch errors in logs. *Recovery:* fence writes with a token (epoch) so the older instance's writes are rejected; sequence state changes so the restored instance always wins.
+2. **The duplicate beyond the horizon.** A recovery takes 30 hours (restore from backup plus catch-up), but the idempotency-key store retains 24 hours of keys: the tail of the replay re-applies charges that the store has already forgotten. *Detection:* key-retention age metrics versus recovery-duration runbooks. *Recovery:* reconcile by statement export and refund; lengthen retention to cover the worst-case recovery window.
+3. **The slow checkpoint spiral.** State grows (a windowed join over a hot key range); checkpoints take longer than the checkpoint interval; the job spends more time checkpointing than processing, falls behind, and the lag alarm fires during the incident the checkpoint was supposed to fix. *Detection:* checkpoint-duration and state-size metrics. *Recovery:* shrink or spill state, raise the interval temporarily, and rebalance hot keys — then re-derive the interval from the new state size.
+4. **The nondeterministic replay.** An operator enriches events with the *current* value from a remote service (not a CDC-fed local copy); after a crash the replay calls the service again, gets different values, and the recovered output diverges from the pre-crash output. *Detection:* replay diff checks on a sample of keys. *Recovery:* route all join inputs through deterministic, replayable sources — local CDC-maintained state, never a live remote lookup.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A stream job consumes events from a log-based broker, writes aggregates to an external database, and commits its consumer offsets after every database write. It crashes between the database write and the offset commit for event E. Without any deduplication, what is the visible outcome for E after recovery?"
+  options={["E is never processed: the offset was not committed, so the broker discards it", "E is lost and the offset resets to an earlier value", "E is processed twice: the offset replays it, and the database receives a second write", "E is processed exactly once because the database write already succeeded"]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: C.</strong> The offset was committed *after* the write, so an uncommitted offset means the broker will redeliver E on restart — nothing is lost (this is the at-least-once posture). But the first write already reached the database, so the replay writes it again: a duplicate. This is the atomicity gap — one event, multiple effects, crash between them — and it cannot be closed by reordering the two operations; moving the offset commit before the write converts the duplicate into a loss. The durable fixes are atomic commit of offsets with outputs (transactions inside one system) or an idempotent sink that recognizes the replayed write.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your team runs a Flink job at 50,000 events/second with checkpoints every 10 seconds, writing orders to a PostgreSQL database via an idempotent upsert keyed by order ID. A broker misconfiguration causes a six-hour outage of the *output* database while the input keeps flowing. Describe what happens during and after the outage, and what determines whether recovery is clean."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>During the outage, the job cannot commit its sinks, so checkpoints start failing; depending on configuration the job either keeps buffering or restarts in a failure loop. The input log keeps every event — nothing is lost, but lag grows: 50,000 events/second for 21,600 seconds is about 1.08 billion events of backlog once the database returns.</p>
+    <p>Recovery cleanliness hinges on three deliberate designs. First, checkpoint consistency: state and offsets restore from the last *successful* checkpoint, and replay covers the outage window — event-time windowing makes that replay faithful. Second, idempotence: every replayed order hits the upsert keyed by order ID, so duplicate writes collapse into updates of the same row rather than duplicate charges. Third, the key-retention and write-path assumptions: the upsert must be the only writer of those rows (no concurrent service inserting the same orders), and any side effects *besides* the upsert — emails, webhooks to the warehouse — need their own idempotency keys, because the database's atomicity does not extend to them. If those hold, the six-hour backlog drains into a database whose contents are exactly what a no-outage run would have produced.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain why Kafka Streams can recover a state store by replaying a log-compacted changelog topic, what this has in common with change data capture, and the assumption about state updates that makes it work."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Kafka Streams records every change to a state store as a message on an internal changelog topic, keyed the same way as the store itself, with log compaction retaining the latest value per key. After a failure, a new instance re-creates the store by consuming the changelog from the beginning: the latest message per key determines the key's current value, so the scan reconstructs the store's full current contents. Compaction bounds the changelog's size to the current state, not the state's history.</p>
+    <p>The structural parallel with change data capture is exact: a table (here, the operator's state store) is the integral of its changelog, and the changelog is its derivative. CDC streams a database's changes to external followers; this streams the processor's own state changes to a future copy of itself. The enabling assumption is that state updates are last-value-wins per key — the update for a key fully determines the key's new value, so intermediate values can be discarded by compaction. If state updates were instead additive facts (like event-sourced intent), compaction would be unsound and the changelog would have to be retained in full.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "At-most-once loses events (offsets commit before processing); at-least-once never loses but duplicates (offsets commit after); effectively-once means the visible output is as if each event were processed once — the honest term for what is marketed as exactly-once.",
+    "Microbatching (Spark Streaming) treats small slices of the stream as miniature restartable batch jobs; continuous checkpointing (Flink's barrier snapshots) writes globally consistent write-ahead logs of operator state without pausing the pipeline.",
+    "Correctness under failures is atomicity: outputs, operator state changes, and input offset acknowledgments must commit together. Frameworks achieve this efficiently by keeping the transaction inside one system (Kafka transactions over messages plus offsets), not by paying XA's cross-technology costs.",
+    "The guarantee ends at the framework boundary: idempotent sinks — writing the input offset alongside each value, or better, an application-level idempotency key — are what extend effectively-once to databases, payment processors, and emails.",
+    "Replay must be deterministic and ordered for deduplication to work: logs supply the order, event-time windowing supplies the determinism, and fencing protects against zombie writers from before the crash.",
+    "Operator state survives via remote state, replicated local state (Flink snapshots; Kafka Streams' log-compacted changelogs — CDC pointed at the processor itself), or rebuild from the input; bounded state — expired windows, compacted changelogs, current-sized tables — is what makes a years-long job recoverable in minutes."
+  ]}
+/>

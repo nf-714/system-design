@@ -1,0 +1,356 @@
+---
+title: "Snapshot Isolation and Multiversion Concurrency Control"
+description: "How read skew lets an observer see a database that contradicts itself, how snapshot isolation fixes it by freezing a consistent view per transaction, how MVCC implements those snapshots with row versions and monotonic transaction IDs, and why lost updates still slip through — with the standard remedies."
+module: "07-transactions-and-isolation"
+order: 3
+difficulty: "intermediate"
+readingTime: 20
+prerequisites: ["transactions-and-acid-meaning", "weak-isolation-and-read-committed", "b-trees"]
+tags: ["snapshot-isolation", "mvcc", "read-skew", "lost-updates", "transaction-ids", "compare-and-set", "select-for-update"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Recognize read skew — the anomaly in which a reader assembles a self-contradictory view of committed data — and name the situations (backups, analytics, integrity checks) where it is unacceptable rather than merely cosmetic.
+- Explain snapshot isolation: every transaction reads from a consistent snapshot of the database as it existed when the transaction started, so readers never block writers and writers never block readers.
+- Describe how MVCC implements snapshots: multiple committed versions per row tagged with monotonic transaction IDs, delete-marked rows, and visibility rules that filter versions by the reader's start time.
+- Reproduce the lost-update anomaly under snapshot isolation and apply the standard remedies: atomic write operations, explicit locking with `SELECT FOR UPDATE`, automatic conflict detection, and compare-and-set.
+
+## Introduction
+
+The previous lesson left the impression that [read committed](/courses/data-intensive-applications/07-transactions-and-isolation/weak-isolation-and-read-committed) nearly finishes the job: no dirty reads, no dirty writes, readers never wait. But every guarantee it makes is *per row*. Nothing stops a transaction from reading row A at one moment and row B three seconds later, where row B's writer was mid-flight in between — so the two reads reflect two different points in database history. Each row read was perfectly committed; the *combination* is a lie.
+
+This lesson is about that gap. First the anomaly — **read skew**, demonstrated with money that visibly vanishes. Then the fix, **snapshot isolation**: each transaction reads from a consistent snapshot of the database frozen at the moment the transaction began. Then the machinery, **multiversion concurrency control (MVCC)**, the elegant data structure that keeps several versions of every row alive so that readers of every age can find the version they are entitled to see — the mechanism we foreshadowed as the "old value" trick in read committed, now fully general. And finally the catch: snapshot isolation still permits **lost updates**, the anomaly that matters most to counters, balances, and inventories, along with the four standard ways to close it.
+
+Snapshot isolation is not an exotic feature. Variants ship in PostgreSQL, MySQL/InnoDB, Oracle, and SQL Server, and it is the *highest* isolation level in some systems (Oracle, TiDB, Aurora DSQL) and the backbone of cloud warehouses like BigQuery, which hand analytical queries a frozen point-in-time view of an actively written database.
+
+## The Problem Before the Solution
+
+A customer, Amara, has $1,000 of savings split evenly across two accounts — $500 in each. She initiates a transfer of $100 from account 1 to account 2. The transfer transaction debits account 1 to $400, then credits account 2 to $600, then commits. Meanwhile Amara has her banking app open, and its overview screen — a read-only transaction — reads account 1, then account 2, while the transfer is between its two writes:
+
+| Step | Transfer transaction | Overview read transaction |
+| :--- | :--- | :--- |
+| 1 | debits account 1: $500 → $400 | |
+| 2 | | reads account 1: **$400** |
+| 3 | | reads account 2: **$500** |
+| 4 | credits account 2: $500 → $600 | |
+| 5 | commits | |
+
+The overview now reports a total of $400 + $500 = **$900**. One hundred dollars has apparently evaporated. Note carefully what has *not* happened: there was no dirty read (both values read were committed at the moment of reading), no dirty write, and nothing that violates read committed. The database was in a perfectly legal state at each read; it is the *pair* of reads that straddles the transfer's midpoint. This is **read skew**, a form of nonrepeatable read — if the overview re-read account 1 a moment later it would see $600... and total $1,100, with money conjured from nowhere.
+
+For a user refreshing a web page, read skew is a momentary embarrassment that a reload cures. But two production situations cannot tolerate it at all:
+
+- **Backups.** Copying a large database takes hours, and writes continue throughout. A backup assembled from parts observed at different moments bakes read skew in permanently: on restore, the missing $100 is missing forever — for every account, not just Amara's. This is precisely why backup tools need a consistent snapshot to copy from.
+- **Analytical queries and integrity checks.** A scan over a large fraction of the database — a nightly revenue roll-up, a corruption audit — produces nonsense if different regions reflect different points in time. An integrity check that sums account balances needs them all from one instant.
+
+The general need is clear: some transactions must see the database *as of one frozen moment*, even while other transactions keep writing. And ideally they should get that view without blocking anyone — a backup that must lock the whole database for hours is its own outage. That is snapshot isolation.
+
+## First-Principles Explanation
+
+### Snapshot isolation: read the database as of your start time
+
+The idea is disarmingly simple: when a transaction starts, the database conceptually freezes a snapshot for it — everything committed at that instant, and nothing after. Every read the transaction makes for its entire duration is served from that snapshot, so the read-only overview above would see account 1 at $500 and account 2 at $500 (its snapshot predates the transfer's commit), or at $400 and $600 (if the transfer had committed before the snapshot), but never the skewed $400/$500 pair.
+
+Two properties make this design attractive rather than merely correct:
+
+- **Readers never block writers; writers never block readers.** Snapshot isolation keeps read committed's row-level *write* locks for dirty-write prevention, but reads take no locks whatsoever. A hours-long backup runs against a frozen snapshot while production writes proceed untouched, with no lock contention between them.
+- **Long read-only transactions become sane.** When a query's data is frozen, the query's *meaning* is stable — you can reason about what it will return. A query racing live writes has no stable meaning at all.
+
+Write-write conflicts still use locks, exactly as in read committed: two transactions writing the same row serialize, the first writer blocking the second until commit. (Some systems refine this into *first-committer-wins* aborts — discussed below in the lost-update section — but the read path is always lock-free.)
+
+### MVCC: keeping many versions alive
+
+How can a reader started an hour ago be served "the database as of an hour ago" without blocking anyone's writes and without copying the whole database per transaction? **Multiversion concurrency control**: instead of keeping one current value per row, the database keeps several versions of each row side by side, each stamped with the transaction that created it. A reader selects the version appropriate to its snapshot; a writer adds a new version without disturbing old ones.
+
+The design, in the shape popularized by PostgreSQL (other implementations are similar):
+
+- Every transaction receives a **unique, always-increasing transaction ID (txid)** at start. The numbering is *monotonic*: a transaction that starts later always has a larger ID, so ID order is a proxy for start order.
+- Whenever a transaction writes, the data it writes is **tagged with its txid**.
+- Each row carries metadata for its lifecycle: the ID of the transaction that **inserted** it, and — initially empty — the ID of the transaction that **deleted** it. A delete does not physically remove a row; it marks the row as deleted by a given txid.
+- An **update is implemented as a delete plus an insert**: the old version is marked deleted by the updating transaction, and a new version is inserted by the same transaction. When Amara's account 1 goes from $500 to $400, the table briefly contains *both* rows — the $500 row marked deleted by the transfer's txid, and the $400 row inserted by it.
+- All versions of a row live in the same storage heap, linked in a **version chain** from newest to oldest, so a lookup can walk from any version to its neighbors.
+- A background **garbage collector** removes versions once no live transaction can still see them — old versions cannot accumulate forever.
+
+The monotonic transaction ID is the linchpin, because it turns time into a comparable number: "as of my snapshot" becomes "ignore writes from any txid greater than mine." One practical footnote with real operational bite: PostgreSQL's txids are 32-bit integers, which wrap around after roughly four billion transactions — the `VACUUM` process must keep cleanup running so wraparound never corrupts visibility decisions. Whole production incidents exist around that maintenance being neglected.
+
+### Visibility rules: choosing the version a reader sees
+
+When a transaction reads a row, the database walks the row's version chain and applies visibility rules to decide which version — if any — this reader may see. The rules amount to: *a version is visible if it was committed before my snapshot was taken, and it was not deleted (by a transaction committed) before my snapshot was taken.* Concretely:
+
+1. At snapshot time, the database notes every other transaction that is **in progress** (started but not yet committed or aborted). Writes by those transactions are invisible to the snapshot — *even if they commit later*. This is what makes the snapshot stable: late-breaking commits cannot leak into it.
+2. Writes by transactions with a **later txid** (started after me) are invisible, whether or not they have committed.
+3. Writes by **aborted** transactions are always invisible, regardless of timing — aborting does not have to physically remove anything, since the visibility rules filter the writes out and the garbage collector reclaims them later.
+4. Everything else — committed before my snapshot — is visible.
+
+Applied to both the insert side and the delete side, the rules answer "which balance does Amara's overview see?" completely. Say the transfer runs as transaction 13 and the overview started earlier as transaction 12, with account 2 having two versions: $500 inserted by transaction 5 and marked deleted by transaction 13; $400 inserted by transaction 13. The overview (txid 12) sees the $500 version: transaction 13's *deletion* is invisible (rule 2 — later txid), and transaction 13's *insertion* of the $400 row is invisible for the same reason. Had the overview started after transaction 13 committed, both of transaction 13's effects would be visible, and it would see $400. There is no reading at which it sees the skewed combination.
+
+A long-running transaction simply keeps using its old snapshot: hours later it still reads values that have long been overwritten — everyone else sees the new world; it lives in the old one, consistently. That consistency is exactly what backups and analytics need.
+
+### Indexes in a multiversion database
+
+Secondary indexes (the structures from the [B-tree lesson](/courses/data-intensive-applications/03-storage-and-retrieval/b-trees)) coexist with version chains in two main ways. The common approach: each index entry points at *some* version of the row, and a query walks the version chain from that entry until it finds a version visible to its snapshot. Garbage collection prunes index entries along with dead versions. PostgreSQL adds an optimization: if the new version fits on the same page, index entries can remain valid, avoiding index churn. The other approach inverts the philosophy entirely: **append-only, copy-on-write B-trees** (CouchDB, Datomic, LMDB) never overwrite pages; every write transaction builds new pages up to a new root, and the root *is* the snapshot — no visibility filtering needed, since old trees are immutable and shared, at the price of background compaction.
+
+### Naming confusion: snapshot isolation versus repeatable read
+
+Snapshot isolation is not in the SQL standard, which froze its isolation-level vocabulary in 1975, before snapshot isolation was invented. Vendors therefore map it onto existing labels, inconsistently: PostgreSQL calls its snapshot isolation `REPEATABLE READ`; Oracle calls it `SERIALIZABLE` (it is weaker than the real thing); MySQL/InnoDB's `REPEATABLE READ` is an MVCC variant weaker than snapshot isolation; IBM Db2's `REPEATABLE READ` means serializable. The SQL standard's own definitions are ambiguous and implementation-flavored, and most databases do not meet the formal research definitions anyway. The practical takeaway: *an isolation-level name is a label on a dial position you have not verified*. Always read the engine's documentation for what the level actually guarantees — the anomaly tables in these lessons are your checklist.
+
+## Lost Updates Under Snapshot Isolation
+
+Snapshot isolation fixes what *readers* see, but the most commercially important write anomaly survives it. Recall the pattern from the previous lesson's counter: a **read-modify-write cycle** — read a value, compute a new value, write it back. If two transactions run the same cycle concurrently, the second write is based on a stale value and clobbers the first update: the **lost update**. Under snapshot isolation both transactions hold private snapshots, read the same old value from them, and happily write incompatible results; neither ever sees the other's write before committing. Counters, account balances, JSON document edits, and wiki page saves are all this pattern in different clothes. Four remedies exist, from best to last resort:
+
+### Atomic write operations
+
+If the read-modify-write cycle can be expressed *inside* the database as a single operation, the cycle disappears from application code entirely:
+
+```sql
+UPDATE counters SET value = value + 1 WHERE key = 'foo';
+```
+
+Most relational databases apply this exclusively and safely; MongoDB offers atomic in-document modifiers, Redis offers atomic operations on its data structures. Usually implemented by taking an exclusive lock on the object for the operation's duration (or funneling all such operations through one thread). This is the best answer *when it fits* — ORM-generated code that silently round-trips read-modify-write instead is a classic source of lost updates that no isolation level will catch.
+
+### Explicit locking: `SELECT FOR UPDATE`
+
+When the logic between read and write cannot be pushed into the database — check a game rule, validate a move against several rows — the application can lock the rows it is about to reason over, forcing any concurrent read-modify-write cycle to wait:
+
+```sql
+BEGIN;
+SELECT * FROM figures
+  WHERE name = 'robot' AND game_id = 222
+  FOR UPDATE;              -- locks all rows returned
+-- application checks move validity, then:
+UPDATE figures SET position = 'c4' WHERE id = 1234;
+COMMIT;
+```
+
+It works, but it is discipline the compiler cannot check: forget one `FOR UPDATE` and you have reintroduced the race. Locking multiple objects also invites the deadlocks of the previous lesson.
+
+### Automatic lost-update detection
+
+Rather than preventing concurrent cycles, some databases *detect* the conflict at commit time and abort the offender so it retries its cycle from a fresh snapshot: PostgreSQL's `REPEATABLE READ`, Oracle's `SERIALIZABLE`, and SQL Server's snapshot isolation do this — notably, MySQL/InnoDB's `REPEATABLE READ` does **not**, which is why some researchers say it does not qualify as snapshot isolation at all. Detection is attractive precisely because it needs no application cooperation: you can forget every lock and every atomic operation, and the database still refuses to let the update vanish. The application must still handle the abort-and-retry, and some systems refine the write-write rule into *first-committer-wins* — among transactions that started from the same snapshot and wrote the same row, the first commit succeeds and later ones abort at commit rather than overwriting.
+
+### Compare-and-set (optimistic locking)
+
+In stores without transactions, a **conditional write** applies the update only if the value is still what the application last read — the database equivalent of a CPU's compare-and-swap. A version column makes the check cheap:
+
+```sql
+UPDATE wiki_pages
+  SET content = 'new content', version = version + 1
+  WHERE id = 1234 AND version = 7;   -- no effect if version moved on
+```
+
+If the update affects zero rows, the value changed underneath you; reload and retry. Checking a version number instead of the full content is called **optimistic locking**. One subtlety: under MVCC, the concurrently written *new* value is not visible in the updater's snapshot — so implementations carve out an exception in the visibility rules, letting `UPDATE`/`DELETE` see other transactions' writes *only for evaluating the WHERE clause*, or the compare would never fire.
+
+A final scope warning: locks and compare-and-set both assume **one up-to-date copy** of the data. In multi-leader or leaderless replication, writes happen on several nodes and no single copy is authoritative, so neither remedy applies; the system needs sibling versions and commutative merges — the [versioning and conflict-resolution](/courses/data-intensive-applications/05-replication/versioning-and-concurrent-writes) machinery — and last-write-wins resolution is *itself* a lost-update generator.
+
+## Practical Worked Examples
+
+### Worked Example: the transfer, with and without a snapshot
+
+<Calculation title="Read Skew Arithmetic and the Snapshot Fix" summary="Committed-at-read-time values still sum wrongly; only a frozen snapshot sums right">
+Initial state: account 1 = 500 dollars, account 2 = 500 dollars.
+Total = 1000 dollars.
+
+Transfer (transaction 13): move 100 from account 1 to account 2.
+  debit:  account 1: 500 - 100 = 400
+  credit: account 2: 500 + 100 = 600
+  committed total: 400 + 600 = 1000 (invariant holds)
+
+Overview without a snapshot, reading between the two writes:
+  reads account 1 = 400 (post-debit, committed)
+  reads account 2 = 500 (pre-credit, committed)
+  displayed total = 400 + 500 = 900
+  apparent loss = 1000 - 900 = 100 dollars
+
+Overview with a snapshot taken before the transfer:
+  both reads served from the frozen view: 500 + 500 = 1000
+Overview with a snapshot taken after the transfer commits:
+  both reads served from the new view: 400 + 600 = 1000
+
+Only the middle configuration can display 900 or 1100 - and
+only a snapshot can eliminate the middle configuration without
+locking either account.
+</Calculation>
+
+### Worked Example: walking the version chain
+
+Run the transfer as transaction 13 over the original rows (inserted by transaction 5), and let three transactions read account 1: transaction 12 started before the transfer; transaction 14 starts *during* the transfer (after both writes, before commit); transaction 15 starts after it commits. Account 1 has two versions: $500 (inserted by txid 5, deleted by txid 13) and $400 (inserted by txid 13).
+
+- **Transaction 12** (snapshot before txid 13 existed): the deletion by 13 is invisible (later txid), the $400 insertion is invisible (later txid). Sees **$500**.
+- **Transaction 14** (txid 13 still in progress at its snapshot): writes of in-progress transactions are excluded even if they commit later. Sees **$500** — even after 13 commits, transaction 14's snapshot was fixed at start.
+- **Transaction 15** (started after 13 committed): both the deletion and the new insertion are visible. Sees **$400**.
+
+Every reader got a *consistent pair* with account 2's corresponding version — the invariant "the two accounts sum to $1,000" is visible to all three, while each read was lock-free.
+
+## Step-by-Step Walkthrough
+
+The full life of a snapshot-isolated transaction, from the reader's and writer's points of view:
+
+<ArchitectureDiagram
+  title="MVCC Snapshot Isolation: One Write, Three Readers, No Locks"
+  caption="Transaction 13 updates a row by inserting a new version and delete-marking the old one; each reader's snapshot selects the version it is entitled to see without blocking anyone."
+>
+```mermaid
+sequenceDiagram
+  participant T13 as Transfer txid 13
+  participant DB as Row versions for account 1
+  participant T12 as Reader txid 12
+  participant T14 as Reader txid 14
+  participant T15 as Reader txid 15
+  T12->>DB: snapshot taken (sees 500)
+  T13->>DB: write - insert 400, mark 500 deleted by 13
+  T14->>DB: snapshot taken (13 in progress - ignored, sees 500)
+  T13->>DB: commit (durability flush, locks released)
+  T15->>DB: snapshot taken (sees 400)
+  T12->>DB: read account 1 later
+  DB-->>T12: 500 (old version, still in snapshot)
+  T14->>DB: read account 1
+  DB-->>T14: 500 (13 was in progress at snapshot time)
+  T15->>DB: read account 1
+  DB-->>T15: 400 (new version, committed before snapshot)
+  Note over DB: garbage collector later removes versions invisible to every live transaction
+```
+</ArchitectureDiagram>
+
+1. **Start: assign a txid, freeze a snapshot.** The transaction gets the next monotonic ID and a snapshot: the set of transactions in progress right now. That set plus "my own earlier writes" defines everything it will ever see.
+2. **Read: walk version chains, filter by visibility.** Each row lookup follows the chain to the newest version that is visible under the rules above. No locks are taken; concurrent writers proceed unimpeded.
+3. **Write: insert a version, mark the predecessor deleted.** Writes still take row-level write locks against *other writers* of the same row (dirty-write prevention, as in read committed), but readers are unaffected — they never consult the locks.
+4. **Commit: flush, publish, hand back locks.** The commit makes the transaction's writes durable and visible to snapshots taken afterwards. Snapshots already in place are untouched.
+5. **Later: garbage collection.** Once no live snapshot can see an old version — the oldest running transaction has moved past it — the collector removes it and reclaims space (and in PostgreSQL's case, keeps txid wraparound at bay).
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Four remedies for the lost update under snapshot isolation."
+  headers={["Remedy", "How it works", "Strengths", "Weaknesses"]}
+  rows={[
+    ["Atomic write operation", "Read-modify-write folded into one database operation", "No application discipline needed; no extra round trips", "Only fits expressible logic; ORMs silently bypass it"],
+    ["SELECT FOR UPDATE", "Application explicitly locks rows before reasoning", "Handles arbitrary application logic between read and write", "Manual and easy to forget; multi-row locks invite deadlocks"],
+    ["Automatic detection", "Database aborts the conflicting transaction at commit", "Zero cooperation required - forgetful code is still safe", "Only some engines do it (MySQL/InnoDB does not); abort-and-retry still app-side"],
+    ["Compare-and-set", "Update applies only if version is unchanged", "Works in stores without transactions; optimistic - no locks held", "Retry loop is app-side; assumes a single up-to-date copy (not replicated writes)"]
+  ]}
+/>
+
+The broader level-choice trade-off: snapshot isolation buys consistent reads and full reader/writer concurrency at the cost of keeping multiple versions of hot rows alive (storage and GC pressure, index churn) — and it still is not serializable. The races it permits (lost updates unless remedied, and the write skew covered in the [next lesson](/courses/data-intensive-applications/07-transactions-and-isolation/write-skew-and-phantoms)) are precisely the ones that push systems the rest of the way to [two-phase locking](/courses/data-intensive-applications/07-transactions-and-isolation/two-phase-locking) or serializable snapshot isolation.
+
+## Real-World Engineering Context
+
+- **Verified — wide deployment:** snapshot isolation (under various labels) ships in PostgreSQL, MySQL/InnoDB, Oracle, and SQL Server; Oracle, TiDB, and Aurora DSQL use it as their *highest* isolation level; BigQuery-style cloud warehouses hand analytical queries snapshot views of actively written data.
+- **Verified — naming:** PostgreSQL's `REPEATABLE READ` is snapshot isolation; Oracle's `SERIALIZABLE` is snapshot isolation (with lost-update detection); MySQL/InnoDB's `REPEATABLE READ` does not detect lost updates; IBM Db2's `REPEATABLE READ` is serializable. The SQL standard predates snapshot isolation and its definitions are too ambiguous to settle any of these arguments.
+- **Verified — txid wraparound:** PostgreSQL transaction IDs are 32-bit; the `VACUUM` maintenance process must run to prevent wraparound from corrupting visibility — neglecting it has forced real emergency maintenance windows ("wraparound shutdowns").
+- **Verified — append-only MVCC:** CouchDB, Datomic, and LMDB implement copy-on-write B-trees where every write transaction produces a new tree root, and any root is a consistent snapshot without visibility filtering.
+- **Verified — replicated stores need different tools:** locks and compare-and-set assume a single up-to-date copy, so multi-leader and leaderless systems (see [leaderless replication](/courses/data-intensive-applications/05-replication/leaderless-replication-and-quorums)) use sibling versions and merges instead — and last-write-wins, their common default, is itself a lost-update mechanism.
+- **Hypothetical teaching example:** Amara's transfer and the version-chain walk are invented to make the interleavings concrete; the same arithmetic applies to any two-row invariant you operate.
+
+## Code Example
+
+A compact demonstration that snapshot isolation does *not* prevent lost updates, and that compare-and-set does. SQL Server variant; other engines are analogous. Inputs: two concurrent sessions, one row at version 7. Limitation: the exact interleaving needs timing — add a delay between the read and the write to reproduce it deterministically.
+
+```sql
+-- Session A                                     -- Session B
+BEGIN TRAN;                                      BEGIN TRAN;
+SELECT value FROM settings                        SELECT value FROM settings
+  WHERE key = 'maintenance_mode';                   WHERE key = 'maintenance_mode';
+-- snapshot frozen: value = 'off', version = 7   -- snapshot frozen: same old value
+UPDATE settings SET value = 'on',
+  version = version + 1                          UPDATE settings SET value = 'limited',
+  WHERE key = 'maintenance_mode'                    version = version + 1
+  AND version = 7;                                  WHERE key = 'maintenance_mode'
+COMMIT;                                            AND version = 7;   -- 0 rows: A won
+                                                   -- compare-and-set fails -> reload, retry, commit
+```
+
+Without the `AND version = 7` guard, both updates write `version + 1` and the second commit silently discards the first's change — a lost update under snapshot isolation. With the guard, the loser's update affects zero rows, which the application must check and treat as "retry from a fresh read."
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Believing Snapshot Isolation Prevents Lost Updates">
+It does not — this is the single most expensive misconception in the module. A snapshot-isolated transaction reads its private view and writes blindly on top of it; two concurrent read-modify-write cycles can each commit cleanly while one update vanishes. If your engine detects lost updates (PostgreSQL `REPEATABLE READ`, Oracle `SERIALIZABLE`, SQL Server snapshot), the safety comes from *detection*, not from the snapshot itself — and MySQL/InnoDB's `REPEATABLE READ` detects nothing. Counters, balances, and inventory code need atomic operations, `FOR UPDATE`, or compare-and-set regardless of the level's name.
+</Warning>
+
+<Warning title="Trusting an Isolation Level's Name Across Engines">
+PostgreSQL's repeatable read, MySQL's repeatable read, Oracle's serializable, and Db2's repeatable read are four different guarantees. Porting an application between engines without re-reading the isolation documentation means porting its correctness assumptions blindly — and the SQL standard will not arbitrate, because its definitions predate and fail to describe these levels. Map every level name to an anomaly checklist, per engine, before trusting it.
+</Warning>
+
+- **Letting long-running transactions pin old versions.** A transaction open for hours keeps its snapshot, which keeps every version it can see alive: table and index bloat, GC pressure, and (in PostgreSQL) txid-wraparound risk. Move analytics and backups to a replica or use bounded, explicit snapshot-export mechanisms instead of indefinite open transactions.
+- **Assuming your snapshot includes your own in-flight writes plus everyone's later commits.** A snapshot includes your own writes (you read your own updates) but excludes *everything not committed at start* — even transactions that commit a microsecond later. "But it committed before I did my second read" is not an argument; your snapshot was fixed at your start.
+- **Round-tripping read-modify-write through an ORM.** ORMs frequently fetch an entity, mutate it in application memory, and write the whole object back — an unsafe read-modify-write that atomic SQL operations would have made safe. Lost updates from this pattern are invisible in tests and routine in production.
+- **Using compare-and-set on replicated, multi-leader data.** CAS guards a single up-to-date copy. With concurrent writes on several replicas there is no such copy; use sibling versions and commutative merges instead.
+
+## Failure Scenarios
+
+1. **The nightly revenue double-count window.** An analytics job running at read committed sums orders while a cleanup job rewrites them; overlapping rows are observed at two points in time, and the roll-up double-counts a slice of revenue. *Detection:* compare snapshot-scoped sums against per-partition sums that cannot overlap. *Recovery:* rerun the roll-up inside one snapshot transaction. *Prevention:* run all wide scans at snapshot isolation; pin reports to an exported snapshot.
+2. **The restored backup with permanent read skew.** A backup tool copied tables one by one over four hours with no snapshot; restoring it produces accounts that permanently disagree with their ledger entries. *Detection:* integrity checks immediately after restore, before cutover. *Prevention:* take backups from a consistent snapshot (or a replica's exported snapshot) — the original motivation for snapshot isolation.
+3. **The lost update behind a silent ORM save.** Two support agents edit the same customer record; the ORM's full-object write-back makes the second save overwrite the first's field changes. No error is raised anywhere. *Detection:* audit tables with per-field old/new values or a version column; alert on version regressions. *Prevention:* optimistic locking with a version column enforced in the ORM mapping, or targeted field-level updates.
+4. **The bloat spiral.** A stuck transaction (a forgotten session, a crashed client with the connection pooled) holds a snapshot for a week; old row versions and index entries accumulate; queries slow as chains lengthen; vacuum falls behind and wraparound alarms start. *Detection:* monitor oldest-active-transaction age, table bloat, and txid consumption rate. *Recovery:* kill the stuck session, aggressive vacuum. *Prevention:* idle-in-transaction timeouts and connection-lifetime caps.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Transaction 13 updates a row while transaction 12 (started earlier) and transaction 15 (started after 13 committed) read it. Under MVCC-based snapshot isolation, what do transactions 12 and 15 see, and why?"
+  options={[
+    "Both see the new value, because the write was committed before their reads executed",
+    "Transaction 12 sees the old value (its snapshot predates the write), and transaction 15 sees the new value (the write committed before its snapshot)",
+    "Transaction 12 blocks until transaction 13 commits, then sees the new value, while transaction 15 reads freely",
+    "Both see the old value, because MVCC always serves the version with the lowest transaction ID",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Each reader's visibility is decided entirely by its snapshot, taken at transaction start. Transaction 12's snapshot predates transaction 13, so transaction 13's insertion and delete-mark are both invisible (later txid) and it reads the old version — no matter when the read physically executes. Transaction 15 started after 13 committed, so both the deletion and the new version are visible and it reads the new value.</p>
+    <p>A is wrong because snapshots are fixed at start, not at read time — this stability is the entire point. C describes a lock-based system; MVCC readers never block or wait on writers. D inverts the rule: readers see the newest version <em>visible to their snapshot</em>, not the oldest version overall.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain why a backup that copies a large database table-by-table over several hours is unsafe under read committed, and how snapshot isolation fixes it without taking locks that block production writes."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Under read committed, each statement — let alone each table — observes the database at a different moment. If a transfer commits <em>while</em> the backup is between copying the two account tables, the copy of the first table can predate the transfer and the copy of the second postdate it. Restoring that backup makes the read skew permanent: the accounts disagree with reality forever, for every customer whose activity overlapped the backup window. The data was committed and consistent at every instant; the <em>combination</em> across time is the corruption.</p>
+    <p>Snapshot isolation fixes it by freezing one snapshot at backup start: every table is copied as of the same instant, so the restored image is a coherent point-in-time database. And because MVCC readers take no locks and are served old versions, production writers continue committing throughout the backup — readers never block writers. The only costs are storage for the versions the backup keeps alive and the garbage collector's deferred reclamation.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A hotel booking service runs on MySQL/InnoDB at REPEATABLE READ. The code reads the number of bookings for a room in a time window, and if the count is zero, inserts a new booking — all inside one transaction. Two users occasionally book the same room for the same slot. Why does this happen despite snapshot isolation, and which two fixes are appropriate, given that this engine does not detect lost updates?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Why it happens:</strong> both transactions take their snapshots, both run the count (zero at both snapshots), both insert, both commit. The check-then-insert pattern is a read-modify-write over a set of rows: the second transaction's decision was computed from a stale snapshot, and snapshot isolation — which only governs what each transaction <em>sees</em> and does not prevent concurrent inserts that do not touch the same row — permits it. MySQL/InnoDB's REPEATABLE READ adds no lost-update detection, so nothing aborts either transaction. (This specific shape — the write changing the result of another transaction's search — is the write-skew/phantom family covered in the next lesson.)</p>
+    <p><strong>Fixes:</strong> (1) Explicit locking — run the count with <code>SELECT ... FOR UPDATE</code> (or lock the room row) so the second transaction's check waits for the first to commit and then sees the new booking. (2) A database-enforced uniqueness constraint — a unique index on (room, time slot) — turns the second insert into a constraint violation, converting a silent double-booking into a clean, retryable abort. An atomic operation does not fit here, and compare-and-set guards only a single pre-existing row, so neither covers the insert case.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="advanced"
+  prompt="Two support agents edit a customer profile stored as a JSON document. Each loads the document, changes one field in application memory, and writes the full document back — under snapshot isolation, with no version column. Show the resulting failure on the fields 'phone' and 'address', then design a fix using compare-and-set, and state what the application must do when the compare-and-set fails."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>The failure:</strong> Agent 1 loads the document with version 7 and changes <code>phone</code>. Agent 2 loads the same version 7 and changes <code>address</code>. Both write the entire document back; the second write lands on the same row and overwrites the first wholesale. Result: the saved document has the new <code>address</code> but the <em>old</em> <code>phone</code> — agent 1's change was lost, even though both transactions committed successfully. This is a lost update caused by a read-modify-write cycle at document granularity.</p>
+    <p><strong>Compare-and-set fix:</strong> add a <code>version</code> column and write with a guard: <code>UPDATE profiles SET document = :new_doc, version = version + 1 WHERE id = :id AND version = :loaded_version</code>. Agent 1's write succeeds and bumps the version to 8; agent 2's guarded update matches zero rows because the version is no longer 7. <strong>On failure:</strong> the application must treat a zero-row update as "the document changed under me" — reload the current version, reapply its field change to the fresh document (or surface a conflict to the user), and retry. The guard converts a silent loss into a detectable, retryable event; it does not merge the changes automatically.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Read skew: under read committed, a multi-row read can assemble values committed at different moments — Amara's overview shows $900 out of $1,000 — with no dirty read or dirty write anywhere in the trace; backups, analytics, and integrity checks cannot tolerate it.",
+    "Snapshot isolation gives every transaction a consistent snapshot frozen at its start: readers see the database as of one instant, readers never block writers, and writers never block readers.",
+    "MVCC implements snapshots by keeping multiple versions per row — inserts tagged with a monotonic transaction ID, updates as delete-plus-insert, versions linked in chains, garbage-collected when no snapshot can see them.",
+    "Visibility rules: a version is visible to a transaction if its inserting transaction committed before that transaction's snapshot, and its deleting transaction (if any) did not commit before the snapshot; in-progress and later transactions are invisible even if they commit later.",
+    "Isolation-level names are untrustworthy: PostgreSQL's repeatable read, Oracle's serializable, MySQL/InnoDB's repeatable read, and Db2's repeatable read are all different guarantees — always map the level name to its anomaly checklist per engine.",
+    "Snapshot isolation does NOT prevent lost updates: use atomic write operations, SELECT FOR UPDATE, automatic conflict detection (absent in MySQL/InnoDB), or compare-and-set with a version column — and note that locks and CAS assume a single up-to-date copy, so replicated multi-writer stores need sibling versions and merges instead."
+  ]}
+/>

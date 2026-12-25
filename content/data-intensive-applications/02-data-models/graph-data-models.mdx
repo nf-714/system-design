@@ -1,0 +1,333 @@
+---
+title: "Graph Data Models"
+description: "Property graphs and their relational representation, Cypher worked examples, recursive SQL queries, triple stores, RDF and SPARQL, a brief look at Datalog, and when graphs beat relational and document models."
+module: "02-data-models"
+order: 4
+difficulty: "advanced"
+readingTime: 17
+prerequisites: ["many-to-many-relationships-and-joins", "relational-vs-document-trade-offs"]
+tags: ["data-models", "graph-databases", "property-graph", "cypher", "sparql", "datalog"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Define the **property graph** model and express it as two relational tables (`vertices` and `edges`).
+- Write **Cypher** queries for insertion and pattern matching, including variable-length traversals.
+- Translate a graph query into SQL using **recursive common table expressions**, and articulate why the result is clumsy.
+- Describe **triple stores**, RDF, and **SPARQL**, and give a brief account of **Datalog** and its rule-based recursion.
+- Decide **when a graph model beats** both relational and document models, and when it does not.
+
+## Introduction
+
+The previous lessons arranged models along one axis: how interconnected your data is. [Document models](/courses/data-intensive-applications/02-data-models/relational-vs-document-models) suit trees of one-to-many data; [joins and normalization](/courses/data-intensive-applications/02-data-models/many-to-many-relationships-and-joins) handle moderate many-to-many. But some data has *no dominant shape at all*: anything can relate to anything, and the interesting questions are about paths several hops long. Social networks, road networks, dependency trees, fraud rings, and knowledge bases all behave this way. For these, the graph—vertices (nodes) plus edges (relationships)—becomes the natural model.
+
+This is advanced material because the payoff arrives only when you internalize the shift: in a relational query you name the tables and joins you need in advance, while in a graph query you describe a *pattern* and let the traversal follow an unpredictable number of hops. The right query language matters as much as the right model.
+
+## The Problem Before the Solution
+
+Your social network ships a feature: "show me everyone who was born in the United States and now lives in Europe." Behind this innocent sentence sits a location hierarchy of unpredictable depth. One person's birthplace is recorded as a state, another's as a city, a third's as a neighborhood—each nested inside a region, inside a state or départment, inside a country, inside a continent, and the nesting differs per country. France has régions and départements; the US has states and counties. You cannot know at query-writing time how many levels separate a city from its continent.
+
+In SQL, each level of the hierarchy is a join, and the number of joins is **not fixed in advance**. You could write a query with six self-joins and hope the data never gets deeper. The relational model can *store* this data easily; the problem is the *query*. This is exactly the gap graph databases and recursive queries were built to close.
+
+## First-Principles Explanation
+
+### Property Graphs
+
+A **property graph** consists of vertices and edges with this structure:
+
+- Each **vertex** has a unique identifier, a label (like `Person` or `Location`) naming the type of thing it represents, sets of incoming and outgoing edges, and a collection of properties (key-value pairs).
+- Each **edge** has a unique identifier, a tail vertex (where it starts), a head vertex (where it ends), a label describing the kind of relationship, and its own properties.
+
+Three properties make this model unusually expressive:
+
+1. **Any vertex can connect to any other vertex**—no schema restricts which kinds of things may be associated.
+2. **You can traverse efficiently in both directions** from any vertex, following edges forward and backward.
+3. **Different labels** let one graph hold heterogeneous data (people, places, events, comments) without forcing it into one shape.
+
+One limitation: an edge connects exactly **two** vertices, whereas a relational join table can hold three-way relationships on a single row (student, course, *and* semester). Graphs model such cases with an extra intermediate vertex connected by three edges, or a hypergraph.
+
+### The Relational Representation
+
+A property graph is almost literally two tables:
+
+```sql
+CREATE TABLE vertices (
+    vertex_id   integer PRIMARY KEY,
+    label       text,
+    properties  jsonb
+);
+
+CREATE TABLE edges (
+    edge_id     integer PRIMARY KEY,
+    tail_vertex integer REFERENCES vertices (vertex_id),
+    head_vertex integer REFERENCES vertices (vertex_id),
+    label       text,
+    properties  jsonb
+);
+
+CREATE INDEX edges_tails ON edges (tail_vertex);
+CREATE INDEX edges_heads ON edges (head_vertex);
+```
+
+The two indexes answer "all outgoing edges of vertex X" and "all incoming edges of vertex X" in constant depth—which is all a traversal needs to walk the graph one hop at a time, in either direction. Notice this is the [many-to-many join table](/courses/data-intensive-applications/02-data-models/many-to-many-relationships-and-joins) from the previous lesson, generalized so that one table holds *every kind* of relationship. That is the first insight of graph modeling: **a graph is not a new storage idea so much as a single, universal join table plus a language for walking it.**
+
+### Cypher: Pattern Matching on Graphs
+
+Cypher—created for Neo4j, later standardized as openCypher, and the basis of the ISO GQL standard published in 2024—is a declarative language for property graphs. Insertion uses ASCII-art arrows to declare edges:
+
+```text
+CREATE
+  (namerica :Location {name: 'North America', type: 'continent'}),
+  (usa      :Location {name: 'United States', type: 'country'}),
+  (idaho    :Location {name: 'Idaho',         type: 'state'}),
+  (lucy     :Person   {name: 'Lucy'}),
+  (idaho) -[:WITHIN]->  (usa),
+  (usa)   -[:WITHIN]->  (namerica),
+  (lucy)  -[:BORN_IN]-> (idaho)
+```
+
+The symbolic names (`lucy`, `idaho`) are variables local to the query. Now the emigration question becomes a four-line pattern:
+
+```text
+MATCH
+  (person) -[:BORN_IN]->  () -[:WITHIN*0..]-> (:Location {name: 'United States'}),
+  (person) -[:LIVES_IN]-> () -[:WITHIN*0..]-> (:Location {name: 'Europe'})
+RETURN person.name
+```
+
+Read it as: find a vertex `person` with an outgoing `BORN_IN` edge, from which some chain of `WITHIN` edges eventually reaches the location named United States; and the *same* person has an outgoing `LIVES_IN` edge whose `WITHIN` chain reaches Europe. The crucial fragment is `[:WITHIN*0..]`—follow a `WITHIN` edge zero or more times, exactly like the star in a regular expression. **The number of joins is decided at query time, not at code-writing time.** That single operator is what the SQL version must painfully reconstruct.
+
+Because the language is declarative, the optimizer picks the traversal direction: scan people and check both patterns, or find the two location vertices by index and work backward along incoming edges. Both plans compute the same answer; you never specify which.
+
+### Graph Queries in SQL: Recursive CTEs
+
+The same variable-length walk is expressible in SQL using a recursive common table expression (available in PostgreSQL, SQL Server, Oracle, and others since the SQL:1999 era). Sketch for one half of the query:
+
+```sql
+WITH RECURSIVE
+    -- all vertex IDs of locations within the United States
+    in_usa(vertex_id) AS (
+        SELECT vertex_id FROM vertices
+          WHERE properties->>'name' = 'United States'
+        UNION
+        SELECT edges.tail_vertex FROM edges
+          JOIN in_usa ON edges.head_vertex = in_usa.vertex_id
+          WHERE edges.label = 'within'
+    ),
+    -- ...in_europe defined identically, then
+    -- born_in_usa and lives_in_europe follow
+    -- incoming born_in / lives_in edges from those sets
+SELECT vertices.properties->>'name'
+FROM vertices
+JOIN born_in_usa     ON vertices.vertex_id = born_in_usa.vertex_id
+JOIN lives_in_europe ON vertices.vertex_id = lives_in_europe.vertex_id;
+```
+
+The pattern: seed the CTE with the anchor vertex, repeatedly join the edges table back into the set being built (`UNION` deduplicates and terminates the recursion), then intersect the person-sets with a final join. It works—but the fully written-out query runs to roughly thirty lines against Cypher's four, and it does not handle traversal-order choices or cycles as gracefully (modern PostgreSQL adds `SEARCH` and `CYCLE` clauses for exactly that). The lesson is not that SQL is incapable; it is that **the data model shapes the ergonomics**, and emulating one model inside another is possible but awkward.
+
+### Triple Stores and SPARQL
+
+The **triple store** model is the property graph's sibling with different vocabulary: all data is three-part statements `(subject, predicate, object)`—for example, `(Lucy, bornIn, Idaho)`. The subject is a vertex; the predicate either names a property (when the object is a literal value: `(Lucy, name, 'Lucy')`) or names an edge (when the object is another vertex: `(Lucy, bornIn, Idaho)`). Real systems extend the tuple: Amazon Neptune stores quads (adding a graph ID), Datomic stores five-element facts with transaction metadata.
+
+Triples are the data model of **RDF** (Resource Description Framework), which grew out of the early-2000s Semantic Web effort—an internet-wide machine-readable data vision that under-delivered, but whose useful legacy includes JSON-LD, Schema.org vocabularies, and knowledge graphs such as Wikidata. RDF identifies subjects and predicates with URIs so that one party's `within` can never collide with another's; the Turtle syntax keeps it readable:
+
+```text
+@prefix : <urn:example:>.
+_:lucy   a :Person;   :name "Lucy";  :bornIn _:idaho.
+_:idaho  a :Location; :name "Idaho"; :within _:usa.
+_:usa    a :Location; :name "United States"; :within _:namerica.
+```
+
+**SPARQL** is RDF's query language (the name is a recursive acronym, pronounced "sparkle"). Cypher's pattern matching was borrowed from it, so the emigration query looks familiar:
+
+```text
+PREFIX : <urn:example:>
+
+SELECT ?personName WHERE {
+  ?person :name ?personName.
+  ?person :bornIn  / :within* / :name "United States".
+  ?person :livesIn / :within* / :name "Europe".
+}
+```
+
+Variables start with `?`, and because RDF uses predicates for both properties and edges, the same syntax matches both. Property-path operators like `/ :within*` are the direct ancestor of Cypher's `[:WITHIN*0..]`.
+
+### Datalog, Briefly
+
+**Datalog** is older than both—1980s academic work, a subset of Prolog—used by Datomic, CozoDB, and LinkedIn's LIquid. Data is stored as facts (`within(idaho, usa)`), and queries are **rules** that derive new virtual tables from the facts:
+
+```text
+within_recursive(LocID, Name) :- location(LocID, Name, _).
+within_recursive(LocID, Name) :- within(LocID, Via),
+                                 within_recursive(Via, Name).
+```
+
+The first rule says every location is within itself (base case); the second says a location is transitively within everything its parent is within (recursion). Applying rule 1 to `within_recursive(usa, 'North America')` from the seed fact, then rule 2 twice, derives that Idaho is within North America—without storing it. Rules compose like functions calling functions, which makes Datalog a strength for complex, reusable recursive definitions, though it is less convenient for one-off queries.
+
+### When Graphs Beat Both Other Models
+
+The decision rule from this module, extended one notch:
+
+- **Data with a tree structure, few cross-links** — document model.
+- **Data with moderate many-to-many, known joins** — relational model.
+- **Data where anything can relate to anything, and queries traverse multiple hops** — graph model.
+
+The tell-tale signs for the third case: you are writing self-join after self-join; the number of joins varies with the data; you are implementing recursion in application code; or your schema churns because new features keep adding new relationship types between existing entities (graphs are excellent for evolvability—new edge labels extend the model without restructuring it). Note the asymmetry with document databases: documents optimize for *few* relationships between records; graphs optimize for *everything being related*. Amazon Neptune supports both the property-graph and RDF interfaces on one engine, and Facebook's TAO stores its social graph—people, posts, comments, likes—as one enormous heterogeneous graph.
+
+## Practical Worked Examples
+
+<Calculation title="Why variable-depth traversal breaks fixed SQL" summary="Each hierarchy level needs a join you must write in advance">
+Location hierarchy: city within region within state within country
+within continent — up to 5 levels below a person's recorded location.
+
+Fixed SQL plan:
+  'Born in the US' with a KNOWN 5-level hierarchy needs:
+    5 joins of location to itself (person -> loc -> ... -> continent)
+  plus the matching 5 joins for 'lives in Europe':
+    10 self-joins total in one query.
+
+The failure: user profiles record birthplace at DIFFERENT depths
+(neighborhood in one country, state in another):
+  - A person whose BORN_IN points directly at a state needs 2 hops
+    to reach the country; a person whose points at a neighborhood
+    needs 5. One fixed query cannot serve both without
+    LEFT JOINing every possible depth and COALESCE-ing results —
+    and it silently breaks when a country adds a new
+    administrative level.
+
+Recursive plan (or Cypher [:WITHIN*0..]):
+  one traversal whose length adapts to the data,
+  2 to 5 hops resolved per vertex at runtime.
+</Calculation>
+
+<WorkedExample title="One graph, three query languages">
+Question: which people born in the US now live in Europe?
+- Cypher: two MATCH patterns with [:WITHIN*0..], RETURN person.name — 4 lines.
+- SPARQL: two property paths :bornIn / :within* / :name — 4 lines, near-identical semantics.
+- SQL recursive CTEs: seed in_usa and in_europe, expand each with the edges self-join, derive born_in_usa and lives_in_europe, intersect — ~30 lines.
+- Datalog: define within_recursive with a base rule and a recursive rule, then a migrated rule joining born_in and lives_in — ~8 lines, and the rules are reusable in every future query.
+All four return: Lucy. The data model is the same graph in each case; the languages differ in how directly they express the variable-length walk.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Modeling a fraud-detection feature—flag accounts that share an address or phone number with a previously banned account within two hops:
+
+1. **Choose vertices.** Account, Person, Address, Phone, Device — each a labeled vertex with properties (creation date, risk score).
+2. **Choose edges.** `OWNS` (person to account), `REGISTERED_AT` (account to address/phone), `USED_DEVICE` (account to device). Edges carry properties such as first-seen timestamps.
+3. **Reject the relational reflex.** A join table per relationship type works, but the detection query needs to traverse an unknown mix of edge types with a fixed *depth* and an unfixed *path*: `(banned:Account)-[:REGISTERED_AT]->(:Phone)<-[:REGISTERED_AT]-(:Account)` and so on for addresses, devices, shared owners—each an alternative pattern in one query.
+4. **Write the Cypher pattern.**
+
+```text
+MATCH (flagged:Account {status: 'active'}) -[:REGISTERED_AT|USED_DEVICE]->
+      (shared) <-[:REGISTERED_AT|USED_DEVICE]- (banned:Account {status: 'banned'})
+RETURN DISTINCT flagged, shared
+```
+
+One pattern, two hops, any mix of the two edge labels, in either direction off the shared node. In a relational schema this is a multi-table query per edge type, unioned together, re-derived every time the rule changes.
+
+```mermaid
+flowchart LR
+  Lucy["Lucy :Person"] -->|BORN_IN| Idaho["Idaho :Location"]
+  Idaho -->|WITHIN| USA["United States :Location"]
+  USA -->|WITHIN| NAm["North America :Location"]
+  Lucy2["Lucy :Person"] -->|LIVES_IN| London["London :Location"]
+  London -->|WITHIN| UK["United Kingdom :Location"]
+  UK -->|WITHIN| Europe["Europe :Location"]
+```
+
+Two traversals of unbounded depth—one through the birthplace chain, one through the residence chain—must both succeed for a vertex to match. (The two Lucy nodes are the same vertex; the diagram splits them to keep the two chains readable.)
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="Choosing a model by the shape of the relationships and the queries."
+  headers={["Aspect", "Document", "Relational", "Graph"]}
+  rows={[
+    ["Dominant data shape", "Tree (one-to-many)", "Many-to-many, known joins", "Anything relates to anything"],
+    ["Variable-depth queries", "Not supported", "Recursive CTEs, clumsy", "Native ([:WITHIN*0..], paths)"],
+    ["Adding a new relationship type", "New fields / new references", "New join table + indexes", "New edge label, no restructuring"],
+    ["Referential constraints", "Application-enforced", "Foreign keys enforced", "Usually application-enforced"],
+    ["Storage model", "One document per record", "Tables of rows", "Vertices and edges (index-adjacency or two tables)"],
+    ["Typical systems", "MongoDB, Couchbase", "PostgreSQL, MySQL, Spanner", "Neo4j, Neptune, Memgraph"],
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Facebook's TAO** (documented in a USENIX ATC 2013 paper) is a production social graph store: people, posts, comments, likes, and check-ins as vertices and associations as edges, served at extreme read rates—verified evidence that single heterogeneous graphs back real social products.
+- **Neo4j, Memgraph, and Amazon Neptune** implement property graphs; Neptune also exposes the RDF/SPARQL interface; **Apache AGE** layers Cypher over PostgreSQL storage.
+- **ISO GQL**, published in 2024 and based on Cypher, is the first ISO-standard graph query language since SQL—expect growing uniformity across graph databases (alongside SQL/PGQ, its relational cousin).
+- **Wikidata and knowledge graphs** at major search engines publish entity-relationship facts in RDF-derived formats, and Schema.org and JSON-LD carry the Semantic Web's legacy into ordinary web development.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="'We have lots of relationships, so we need a graph database'">
+A relational database with well-indexed join tables handles many-to-many data perfectly well at moderate scale. The graph model pays off when queries traverse a *variable number* of hops or when the schema churns with new relationship types. Adopting a graph database to run fixed two-table joins adds operational surface for no modeling gain.
+</Warning>
+
+<Warning title="Unbounded traversals on a large graph">
+A `*0..` pattern with no cap can walk the entire connected component—and on a social graph with billions of edges, so can a careless friend-of-a-friend query. Real systems bound the depth (`*1..3`), filter by edge properties (traverse only edges newer than a timestamp), and apply `LIMIT` early. Treat an unbounded traversal like a query without a WHERE clause.
+</Warning>
+
+## Failure Scenarios
+
+1. **Cycles in a recursive traversal.** A location hierarchy contains a data-entry error making `within(a, b)` and `within(b, a)` both true; a naive recursive walk loops forever. Detection: query timeouts and duplicated rows. Recovery: deduplicate visited vertices (SQL: `UNION` semantics plus the `CYCLE` clause in PostgreSQL 14+; Cypher engines track visited sets per traversal).
+2. **Graph queries in an OLTP hot path.** A recommendation query that traverses four hops with per-edge property filters lands on the home-page request path; p99 latency becomes unbounded as the graph grows. Detection: per-query latency percentiles tied to traversal depth. Recovery: bound traversal depth, precompute high-value neighborhoods as materialized subgraphs, or move the heavy walk to an offline job that writes results back as derived data.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="What is the fundamental obstacle to expressing 'people born in the US now living in Europe' in plain (non-recursive) SQL against a location hierarchy of varying depth?"
+  options={[
+    "SQL cannot store graphs, so the data cannot be represented",
+    "SQL requires the number of joins to be fixed at query-writing time, but the hierarchy depth varies per record",
+    "SQL joins cannot follow foreign keys without indexes on both tables",
+    "SQL cannot filter on vertex properties stored as JSON",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Answer: B.</strong></p>
+    <p>The data fits fine in two relational tables (`vertices` and `edges`)—representation is not the problem. The problem is the <em>query</em>: each hierarchy level costs one self-join, and because one person's birthplace is recorded as a neighborhood (four hops to the continent) while another's is a state (two hops), the number of joins is data-dependent. Plain SQL forces you to pre-commit to a fixed join count; recursive CTEs, Cypher's `[:WITHIN*0..]`, and SPARQL's `*` path operator exist precisely to make the traversal length a runtime decision.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain how a property graph maps onto relational tables, and why graph queries are then harder in SQL than in Cypher even though the storage is equivalent."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A property graph is two tables: `vertices(vertex_id, label, properties)` and `edges(edge_id, tail, head, label, properties)`, with indexes on both `tail_vertex` and `head_vertex` so traversal works in both directions. Storage-wise, the graph is a universal join table holding every relationship type.</p>
+    <p>The difficulty is the query interface. A traversal of k hops is k self-joins of the edges table, and k varies with the data. SQL's recursive CTE machinery can express it, but it converts a four-line pattern into ~30 lines of set-building, because SQL has no native operator for 'follow this edge label zero or more times'. Cypher's pattern syntax—arrows, labels, and the star quantifier—makes the variable-length walk a first-class expression, and the optimizer chooses the traversal direction.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your product's data is mostly a self-contained document per order (header, line items, totals), but fraud detection needs multi-hop traversals across accounts, devices, and payment instruments shared between orders. Recommend a storage architecture, and justify why a single graph database for everything would be the wrong default."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Split by access pattern:</strong> keep orders in the relational or document store where whole-document reads, transactional updates, and fixed joins are the workload; mirror the relationship skeleton (account, device, payment instrument, and the edges between them) into a graph store for the fraud engine, kept current by change events from the order system.</p>
+    <p>A single graph database for everything is the wrong default because the order workload is tree-shaped and loaded whole—exactly what document locality serves—and forcing it into vertices and edges costs the transactions, constraints, and tooling of the operational store, while the fraud queries only need the small relationship graph, not the order payloads. The deciding question is always which model the <em>dominant access pattern</em> rewards; here two patterns point at two models.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- A **property graph** is vertices and edges, each with IDs, labels, and properties; it maps onto two relational tables with indexes on both edge endpoints—storage is easy, the *query language* is the differentiator.
+- **Cypher** expresses variable-length traversals with the `[:WITHIN*0..]` star operator; the same walk in SQL needs **recursive CTEs** and roughly ten times the lines.
+- **Triple stores** express the same ideas as `(subject, predicate, object)` statements; RDF's URIs keep vocabularies collision-free, and **SPARQL**'s property paths are the ancestor of Cypher's patterns.
+- **Datalog** composes recursive rules that derive virtual tables—unmatched for reusable, complex recursive definitions, less convenient for one-off queries.
+- Reach for graphs when **anything can relate to anything and queries traverse variable hops**; stay relational for fixed joins and documents for self-contained trees—and bound every unbounded traversal before it reaches production.
+</KeyTakeaways>

@@ -1,0 +1,325 @@
+---
+title: "Column-Oriented Storage"
+description: "How storing data by column instead of by row makes analytical scans orders of magnitude cheaper: bitmap and run-length compression, sort keys as an index, LSM-style bulk writes, and the storage/compute split behind cloud data warehouses."
+module: "03-storage-and-retrieval"
+order: 5
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["operational-vs-analytical-systems", "log-structured-storage-engines", "secondary-and-multicolumn-indexes"]
+tags: ["columnar-storage", "analytics", "olap", "compression", "data-warehouse", "parquet"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Contrast **row-oriented** and **column-oriented** storage layouts using a concrete fact table, and quantify how much I/O each layout requires for a typical analytics query.
+- Explain **bitmap encoding** and **run-length encoding**, and show why a sorted date column of billions of values can shrink to a few kilobytes.
+- Choose **sort keys** for a columnar table the way a warehouse administrator does, understanding both the scan-pruning and the compression benefits (and why the first sort key matters most).
+- Describe how columnar databases handle **writes** through an in-memory row store plus bulk merges, reusing the log-structured ideas from earlier in this module.
+- Explain why cloud data warehouses **separate storage from compute**, and name the layers that emerged when open source warehouses broke apart (query engine, storage format, table format, data catalog).
+
+## Introduction
+
+The storage engines we have examined so far in this module — log-structured engines in [Log-Structured Storage Engines](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines) and B-trees in [B-Trees](/courses/data-intensive-applications/03-storage-and-retrieval/b-trees) — are tuned for transactional workloads: many small queries, each touching a handful of rows found through an index. Analytical workloads are the opposite shape. As you saw in [Operational vs. Analytical Systems](/courses/data-intensive-applications/01-foundations-of-data-systems/operational-vs-analytical-systems), a data warehouse query scans millions or billions of rows but reads only a handful of columns out of each row. Serving that pattern with row-oriented storage wastes almost all of the disk bandwidth it consumes.
+
+Column-oriented (columnar) storage is the response, and it is now the default layout for practically every analytical engine — from cloud warehouses like Snowflake, BigQuery, and Amazon Redshift, to embedded single-node databases like DuckDB, to real-time analytics stores like Apache Pinot and Apache Druid, and file formats like Parquet and ORC. This lesson explains the layout, the compression it enables, how sorting turns storage itself into an index, how writes stay workable, and how cloud architectures split storage and compute into independently scalable layers.
+
+## The Problem Before the Solution
+
+Imagine you are the data platform engineer for a national grocery chain. Your point-of-sale system streams every transaction into a warehouse fact table, `fact_sales`, which now holds 10 billion rows. Each row has 120 attributes: keys into date, product, store, promotion, and customer dimensions, plus quantity, prices, discounts, tax, cashier IDs, timestamps, and dozens of bookkeeping fields. At 8 bytes per attribute on average, a row is roughly 960 bytes, so the raw table is about 9.6 terabytes.
+
+Every morning, the merchandising team runs a dashboard query: total quantity sold per weekday, for two product categories, over the current calendar year. In row-oriented storage, that query must materialize entire rows — all 120 attributes — to use three of them: `date_key`, `product_sk`, and `quantity`. Even with excellent indexes on `date_key` and `product_sk`, the engine still drags 9.6 TB of row data off disk, parses it, and throws away 97.5% of the bytes it read. The query takes twenty minutes; the dashboard refresh takes an hour; analysts start exporting CSVs to their laptops, which is worse.
+
+The problem is not indexing. It is that the physical layout of the data does not match the shape of the workload. Analytics needs many values of a few columns; row storage delivers all values of every column.
+
+## First-Principles Explanation
+
+### Row Layout, Revisited
+
+In a row-oriented store, a table is a sequence of rows, each stored contiguously: the values of one row sit next to each other on disk. This serves OLTP beautifully — fetching one complete row (to render a product page, say) is a single sequential read. Here is a six-row slice of our `fact_sales` table, as a row store sees it:
+
+| date_key | product_sk | store_sk | quantity | net_price |
+| :--- | :--- | :--- | :--- | :--- |
+| 20240101 | 31 | 3 | 2 | 3.60 |
+| 20240101 | 68 | 1 | 1 | 0.99 |
+| 20240101 | 69 | 1 | 3 | 12.00 |
+| 20240102 | 31 | 3 | 1 | 1.80 |
+| 20240102 | 68 | 3 | 2 | 1.98 |
+| 20240102 | 69 | 1 | 1 | 4.00 |
+
+Row layout stores those five rows as five contiguous blobs: `20240101, 31, 3, 2, 3.60` followed immediately by `20240101, 68, 1, 1, 0.99`, and so on. A query that needs `quantity` for every row must still read `date_key`, `product_sk`, `store_sk`, and `net_price` too, because there is no way to read one field without the bytes around it.
+
+### The Column-Oriented Layout
+
+Columnar storage makes the complementary choice: store all values from each column together. The table above becomes five separate sequences:
+
+- `date_key`: `20240101, 20240101, 20240101, 20240102, 20240102, 20240102`
+- `product_sk`: `31, 68, 69, 31, 68, 69`
+- `store_sk`: `3, 1, 1, 3, 3, 1`
+- `quantity`: `2, 1, 3, 1, 2, 1`
+- `net_price`: `3.60, 0.99, 12.00, 1.80, 1.98, 4.00`
+
+A query over `date_key`, `product_sk`, and `quantity` reads exactly those three sequences and never touches the other 117 columns. The layout stays relational — you can reconstruct any row because every column stores the rows in the same order: the kth entry in each column belongs to the same row, so entry 23 of every column assembles row 23 of the table.
+
+Two practical refinements matter. First, real engines do not store an entire trillion-row column as one sequence; they break the table into blocks of thousands to millions of rows and store each column separately within a block. Blocks commonly align with a timestamp range, so a date-filtered query loads only the blocks that overlap the range, and only the columns it needs from those blocks. Second, each block carries small metadata — minimum and maximum values per column, row counts — letting the engine skip blocks that provably cannot match the query predicates. This per-block skipping is the columnar analogue of the partition pruning you know from [Secondary and Multicolumn Indexes](/courses/data-intensive-applications/03-storage-and-retrieval/secondary-and-multicolumn-indexes), and it stacks with everything else in this lesson.
+
+### Column Compression: Bitmaps and Run-Length Encoding
+
+Reading 3 columns instead of 120 is already a 40x reduction, but columnar data has a second superpower: values of one column are homogeneous, so they compress extremely well.
+
+One technique that suits warehouse data particularly well is **bitmap encoding**. A retailer may have billions of transactions but only 100,000 distinct products. A column with n distinct values becomes n bitmaps — one per distinct value, one bit per row, with a 1 where the row holds that value. For our six-row `product_sk` column:
+
+- bitmap for `product_sk = 31`: `100100`
+- bitmap for `product_sk = 68`: `010010`
+- bitmap for `product_sk = 69`: `001001`
+
+Bitmaps answer warehouse predicates with cheap bitwise logic. A query filtering `product_sk = 31 AND store_sk = 3` computes the bitwise AND of the two bitmaps. The `store_sk` column gives bitmap `100110` for value 3, and `100100 AND 100110 = 100100` — rows 1 and 4, exactly the rows with product 31 sold at store 3. This works because all columns store rows in the same order, so the kth bit of every bitmap refers to the same row. A query like `product_sk IN (31, 68, 69)` becomes three bitmaps OR-ed together. The same trick even helps graph queries such as "users who follow X and are followed by Y."
+
+Raw bitmaps are mostly zeros for high-cardinality columns, so engines compress them with **run-length encoding (RLE)**: replace each run of consecutive identical bits with a single (value, count) pair. The bitmap `100100` becomes one 1, two 0s, one 1, two 0s — six bits described by four short numbers. On billions of rows the win is dramatic, and formats like roaring bitmaps switch between dense and run-length representations per chunk to stay compact. Beyond bitmaps, columnar engines pick encodings per column type — dictionary encoding for repeated strings, delta encoding for timestamps, and general-purpose compression on top. We will see in the next lesson that vectorized operators can often work directly on these compressed representations without ever decoding them into rows.
+
+### Sort Order as an Index
+
+Within a column store, rows do not have to be stored in insertion order — and imposing an order turns the storage itself into an index, much like the sorted runs of an LSM-tree you met earlier in this module.
+
+The crucial subtlety: you cannot sort each column independently. Sorting `product_sk` separately from `quantity` would destroy the correspondence between the kth entry of each column, and rows could no longer be reconstructed. Sorting must be done a whole row at a time, even though the result is stored by column. A database administrator (or table property) declares a list of sort keys. If analysts usually filter by date range, `date_key` becomes the first sort key, and last month's data lives contiguously in the last few blocks — the scan reads only those. A second sort key, say `product_sk`, groups same-day sales of the same product together, which accelerates grouping and filtering within a date range.
+
+Sorting also multiplies the compression win. If the first sort column has few distinct values — 365 dates over 10 billion rows — then after sorting it consists of a handful of very long runs, and run-length encoding compresses it to a few kilobytes. The effect is strongest on the first sort key; the second and third keys are progressively more jumbled, and columns far down the sort order look essentially random and compress poorly. Sorting by the first few columns is still a clear net win.
+
+One further idea, introduced by the C-Store research system and adopted by the commercial warehouse Vertica: store the same data redundantly in **several different sort orders**. Replication is needed anyway for fault tolerance (as you will see in the replication module), so each replica might as well be sorted differently, letting each query use the copy whose sort order best matches its predicates. This is loosely analogous to multiple secondary indexes on a row store, except a column store holds no pointers — just column values in different orders.
+
+### Writing to a Columnar Store
+
+Everything above makes reads fast, but it makes in-place writes painful. Rows are identified by their position within each column file, so inserting a row in the middle of a sorted, compressed table would mean rewriting every column file from the insertion point onward. An update-in-place B-tree approach simply does not fit compressed columnar files.
+
+The solution reuses the log-structured pattern from [Log-Structured Storage Engines](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines). All writes first land in an in-memory store — sorted and row-oriented, which handles point updates fine. When enough writes accumulate, the engine merges the batch with the existing column-encoded files on disk and writes out new immutable files in bulk. Rewriting compressed columns is expensive per write, but a batch of thousands of writes amortizes that cost. Old files stay immutable and new files are written whole, which makes object storage (with its cheap, high-throughput, append-friendly semantics — see the system design course's [Object Storage](/courses/system-design/03-databases/object-storage) lesson) an ideal home for these files. Queries must combine the columnar files on disk with the recent writes in memory, but the engine hides that distinction: to the analyst, inserts, updates, and deletes are visible immediately. Vertica, Snowflake, Pinot, and Druid all work this way.
+
+Note the workload assumption: warehouses typically receive writes as bulk ETL imports, not single-row OLTP traffic, so batch-oriented writing matches how data actually arrives. The same trade-off — write-optimized ingestion structure plus read-optimized on-disk layout — is exactly the LSM-tree philosophy from [Comparing B-Trees and LSM-Trees](/courses/data-intensive-applications/03-storage-and-retrieval/comparing-b-trees-and-lsm-trees).
+
+### Cloud Data Warehouses: Separating Storage from Compute
+
+Traditional warehouses like Teradata, Vertica, and SAP HANA shipped as monolithic software running on clusters you sized for both storage and compute at once. Cloud-native warehouses — Google BigQuery, Amazon Redshift in its modern architectures, and Snowflake — were built around a different contract: data lives in object storage, and compute is a pool of stateless workers you can grow, shrink, or suspend.
+
+This **separation of storage and compute** is transformative for economics. You pay for storage by the terabyte-month whether or not anything is running, and you pay for compute only while queries execute. One analyst can run a small virtual warehouse for an hour; fifty concurrent dashboards can scale to fifty times the compute on the same bytes. Nothing about the columnar layout changes — it is what makes this split workable, because columnar Parquet-like files on object storage are self-describing and cheap to scan in parallel, and immutable bulk-written files (as above) are exactly what object storage handles well.
+
+As analytics data moved to open data lakes on object storage, the open source warehouse stack (once a single system like Apache Hive) also broke apart into independently evolvable components:
+
+- **Query engines** — Trino, Presto, Apache DataFusion, and others — parse SQL, optimize it into an execution plan, and run it, possibly delegating task execution to frameworks like Spark or Flink.
+- **Storage formats** — Parquet, ORC, Lance, Nimble — define how a table's rows are encoded as bytes in a file, readable by any engine, not just one vendor's.
+- **Table formats** — Apache Iceberg, Databricks' Delta — sit above file formats, defining which files constitute a table, plus schema, time travel, garbage collection, and even transactions; they make inserts and deletes workable on top of immutable Parquet files.
+- **Data catalogs** — Snowflake's Polaris, Databricks' Unity Catalog, Iceberg's catalog — define which tables exist in a database, typically as a standalone service over REST, enabling discovery and governance tools to read the same metadata that query engines do.
+
+The practical consequence: you can store data once in open Parquet files and query it with several engines, resize or pause compute independently, and let governance tooling inspect the catalog without going through a query engine at all.
+
+## Practical Worked Examples
+
+Let's quantify the grocery-chain dashboard problem with real arithmetic.
+
+<Calculation title="Row Scan vs. Column Scan for a Three-Column Query" summary="Column layout cuts bytes read by 40x before compression, about 400x after">
+Given: fact_sales has 10 billion rows, 120 columns, average 8 bytes per column value.
+
+1) Table size:
+   Rows x row width = 10,000,000,000 x (120 x 8 bytes)
+   = 10 billion x 960 bytes = 9,600,000,000,000 bytes = 9.6 TB
+
+2) Row-oriented scan (must read every row in full):
+   Bytes read = 9.6 TB
+   At an aggregate 200 MB/s of disk throughput per node, split across
+   50 nodes (10,000 MB/s total): 9.6e12 / 1e10 = 960 seconds = 16 minutes.
+
+3) Column-oriented scan (3 of 120 columns: date_key, product_sk, quantity):
+   Bytes read = 10 billion x 3 x 8 = 240,000,000,000 bytes = 240 GB
+   Ratio: 9,600 GB / 240 GB = 40x less I/O (equals 120 columns / 3 columns).
+   Same 50-node cluster at 10,000 MB/s: 2.4e11 / 1e10 = 24 seconds.
+
+4) With typical columnar compression of about 10x on scanned columns:
+   Bytes read = about 24 GB, scan time about 2.4 seconds.
+   Effective reduction vs. the raw row scan: 9,600 / 24 = 400x.
+</Calculation>
+
+<WorkedExample title="Run-Length Encoding a Sorted Date Column">
+Suppose `fact_sales` is sorted by `date_key`, and the 10 billion rows span 365 dates. The sorted `date_key` column is then 365 runs: one run per date, each about 27.4 million rows long (10 billion divided by 365). Run-length encoding stores each run as a (date_key, count) pair — 8 bytes plus an 8-byte count.
+
+Total: 365 x 16 bytes = 5,840 bytes, roughly 5.7 KB.
+
+The same column, unsorted and stored raw, occupies 10 billion x 8 bytes = 80 GB. Sorting plus run-length encoding reduced 80 GB to about 5.7 KB — a factor of more than ten million — which is why administrators pick low-cardinality, frequently filtered columns as the first sort key.
+</WorkedExample>
+
+Note the interplay: the compression win only exists *because* of the sort order. An unsorted date column has no long runs, and RLE achieves nothing. Sort order, block pruning, and compression are three effects of one layout decision, not three independent features.
+
+## Step-by-Step Walkthrough
+
+Let's reason through the grocery warehouse design end to end.
+
+1. **Match the layout to the workload.** Queries are bulk aggregations over date ranges with a few columns each; writes arrive as nightly ETL batches. Columnar is the obvious substrate — no OLTP point lookups need to be fast here.
+2. **Pick block granularity.** Store the table in blocks of about one million rows, each covering roughly one day of data, with per-block min/max statistics on `date_key`. A one-week dashboard then touches about seven blocks per column requested, regardless of the other 9.993 billion rows.
+3. **Pick sort keys.** First key `date_key` (low cardinality, always filtered), second key `product_sk` (grouping within dates). Block metadata plus the sort order lets range predicates skip the vast majority of blocks, and `date_key` compresses to kilobytes via RLE.
+4. **Pick encodings per column.** Dictionary encoding for `product_sk` and `store_sk`, RLE bitmaps for low-cardinality columns, delta encoding for timestamps. Measure and adjust — compression ratios vary wildly by column.
+5. **Design the write path.** ETL batches land in an in-memory sorted row store; a background flush merges them into new immutable columnar block files and drops the old ones. Deletes and updates become tombstone records merged at flush time.
+6. **Deploy the read path on separate compute.** Files live in object storage; a stateless, elastic cluster of workers scans the block ranges each query needs, in parallel, and is resized independently of storage growth.
+
+The architecture that results:
+
+<ArchitectureDiagram
+  title="Columnar Warehouse with Separated Storage and Compute"
+  caption="Immutable compressed column blocks live in object storage; stateless query clusters scale independently and read only the blocks and columns each query needs."
+  chart={`flowchart LR
+  ETL["Nightly ETL batch"] --> M["In-memory sorted row store"]
+  M -->|"background bulk flush"| OBJ["Object storage: immutable columnar block files with min or max stats"]
+  CAT["Table format and catalog (Iceberg, Delta, Unity Catalog)"] -.->|"which files form the table"| OBJ
+  OBJ --> C1["Elastic warehouse cluster: 4 nodes"]
+  OBJ --> C2["Separate cluster for heavy BI reports"]
+  C1 --> DASH["Analyst dashboards"]
+  C2 --> DS["Data science notebooks"]
+`}
+/>
+
+### Component Responsibilities and Behavior
+
+- **In-memory row store:** absorbs inserts, updates, and deletes cheaply; makes them query-visible immediately; converts random write traffic into the bulk sequential writes that columnar files need.
+- **Object storage:** holds immutable, compressed, self-describing block files; pays nothing when idle; scales to essentially unlimited capacity without rebalancing compute.
+- **Catalog and table format:** tells every engine which files make up which table at which point in time; enables time travel and transactions over immutable files.
+- **Elastic compute:** stateless workers whose count follows query demand; suspended during quiet periods at zero compute cost; scaled per workload rather than shared, avoiding noisy-neighbor interference between dashboards and heavy reports.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Row-oriented and column-oriented layouts optimize opposite sides of the read/write and lookup/scan trade-off."
+  headers={["Dimension", "Row-Oriented Storage", "Column-Oriented Storage"]}
+  rows={[
+    ["Typical query", "Fetch or update a few complete rows by key", "Aggregate over millions of rows, touching a few columns"],
+    ["Bytes read per analytics query", "All columns of every scanned row (huge waste)", "Only the columns the query mentions"],
+    ["Compression", "Modest; mixed data types limit ratios", "Excellent; homogeneous values, RLE and bitmaps"],
+    ["Single-row insert or update", "Cheap, in-place or append", "Expensive in sorted compressed files; needs in-memory buffering and bulk merges"],
+    ["Reconstructing a full row", "One contiguous read", "Requires gathering one entry per column (slow for SELECT-star workloads)"],
+    ["Representative systems", "PostgreSQL, MySQL, Cassandra, HBase", "Snowflake, BigQuery, Redshift, Vertica, DuckDB, Pinot, Druid, Parquet files"],
+  ]}
+/>
+
+The prose version of that table: columnar storage is a bet that you can predict your workload's shape. When analytics queries dominate and writes arrive in batches, the bet pays off enormously — the 400x I/O reduction above is typical, not exceptional. When workloads are unpredictable (frequent `SELECT *`, point updates, row-level transactional access), columnar layouts lose their edge, and the in-memory write buffer plus background merge machinery becomes overhead rather than relief. This is precisely why hybrid transactional/analytical (HTAP) products increasingly run *two* storage engines behind one SQL interface rather than compromising in a single layout.
+
+## Real-World Engineering Context
+
+- **Snowflake** (documented in its 2016 SIGMOD paper) stores tables as immutable, compressed columnar micro-partitions on cloud object storage, with each partition holding tens of thousands of rows and carrying min/max metadata — the block-plus-statistics design above — and separates stateless compute into per-customer virtual warehouses.
+- **Google BigQuery** (descended from Dremel) pioneered columnar nested-record storage on Colossus, its shared filesystem; **Amazon Redshift** is a columnar, Parquet-on-S3 warehouse whose modern architecture decouples storage from provisioned compute.
+- **C-Store** (the research predecessor of **Vertica**) introduced both redundant sort orders and the write-buffer-plus-bulk-merge pattern, proving the design academically before it became the commercial norm.
+- **Parquet** (rooted in Google's Dremel paper) and **ORC** are open columnar file formats used across data lakes; **Apache Iceberg** and **Delta** layer table semantics — snapshots, schema evolution, time travel — over those files; **Trino**, **Presto**, **DataFusion**, and Spark all read the same Parquet data.
+- **DuckDB** brings columnar analytics to a single embedded process, and **Apache Pinot** and **Druid** apply columnar layouts to low-latency, user-facing analytics. Some time-series databases (InfluxDB IOx, TimescaleDB in its columnar mode) adopt the same layout.
+
+## Code: A Tiny Columnar Simulator
+
+The following Python sketches the core mechanics — columnar layout, bitmap predicates, and RLE — on a toy fact table. It is a teaching model, not a real engine: it ignores blocks, encodings beyond bitmaps, and memory layout.
+
+```python
+from itertools import groupby
+
+# Toy fact table: parallel columns, rows in the same order.
+columns = {
+    "product_sk": [31, 68, 69, 31, 68, 69],
+    "store_sk":   [3, 1, 1, 3, 3, 1],
+    "quantity":   [2, 1, 3, 1, 2, 1],
+}
+
+def bitmap(column, value):
+    """One bit per row: 1 if the row holds that value."""
+    return [1 if v == value else 0 for v in column]
+
+def bitwise_and(a, b):
+    """Pointwise AND: rows where both predicates hold."""
+    return [x & y for x, y in zip(a, b)]
+
+def matching_rows(mask):
+    return [i for i, bit in enumerate(mask) if bit]
+
+# WHERE product_sk = 31 AND store_sk = 3
+mask = bitwise_and(
+    bitmap(columns["product_sk"], 31),
+    bitmap(columns["store_sk"], 3),
+)
+print(matching_rows(mask))          # [0, 3] (rows 1 and 4)
+print([columns["quantity"][i] for i in matching_rows(mask)])  # [2, 1]
+
+def rle(bits):
+    """Run-length encode a bit sequence as (value, run_length) pairs."""
+    return [(v, len(list(g))) for v, g in groupby(bits)]
+
+print(rle([1, 0, 0, 1, 0, 0]))     # [(1, 1), (0, 2), (1, 1), (0, 2)]
+```
+
+Inputs are the six-row slice from earlier; the output confirms the AND-predicate selects rows 1 and 4, and that RLE describes six bits with four pairs. Real engines replace Python lists with packed 64-bit words so that one CPU instruction ANDs 64 rows at once — the bridge to the next lesson.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Confusing wide-column stores with column-oriented stores">
+Cassandra and HBase inherit a "column family" model from Bigtable, but the name is misleading: within a column family, all values of one row are stored together, and there is no column compression. Bigtable-style wide-column systems are row-oriented. A columnar database stores each column's values separately with rows kept in the same order across columns — that is what enables the scan savings and bitmap tricks in this lesson.
+</Warning>
+
+<Warning title="Choosing sort keys by guesswork or by cardinality alone">
+A high-cardinality first sort key (like a transaction ID) yields no compression runs and no useful range pruning. A first sort key that no query filters on wastes the strongest position in the layout. Pick the column that appears in almost every query's range predicate — usually a date — and put grouping columns after it.
+</Warning>
+
+<Warning title="Expecting OLTP-style point writes to be fast on a columnar store">
+Inserting one row into the middle of a sorted, compressed table means rewriting every column file from that position onward. If your workload includes frequent single-row writes and row-level reads, you need the in-memory buffer to be sized and flushed appropriately — or you need a row store, or an HTAP system with separate engines.
+</Warning>
+
+## Failure Scenarios
+
+1. **The small-files problem.** If flushes trigger too often (or micro-batch ingestion lands per minute), object storage fills with millions of tiny block files. Every query's planning time balloons as the catalog enumerates files, and per-file overhead dominates each scan. *Detection:* query compilation and file-listing time dwarfing actual scan time. *Recovery:* background compaction that merges small files into larger sorted ones, and tuning the flush threshold.
+2. **Stale sort keys after the workload drifts.** A table sorted by date serves date-range queries, until a new product team runs store-first queries and gets full scans. *Detection:* per-query bytes-scanned metrics trending up on a stable table. *Recovery:* re-sort (a one-time bulk rewrite), or maintain a second replica in a different sort order as C-Store suggested.
+3. **In-memory store overflow.** If writes outpace the background merge (for example, a burst of backfilled data), the in-memory row store grows until it spills or crashes. *Detection:* rising memory metrics and merge queue depth. *Recovery:* rate-limit ingestion, temporarily add compute for merges, or land bulk backfills as pre-sorted files rather than row-by-row writes.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A fact table has 100 columns and 1 billion rows. A dashboard query filters on one date column, joins one product column to a dimension, and sums one measure column. If average column width is uniform, roughly how much data does a columnar engine read compared to a row-oriented engine scanning the whole table (ignoring compression and block skipping)?"
+  options={[
+    "About 100 times less data, because it reads 3 of 100 columns",
+    "About 3 times less data, because it reads one column per predicate",
+    "The same amount, because the join forces it to read all columns",
+    "About 33 times less data, because the date filter removes two thirds of rows"
+  ]}
+  correctIndex={0}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: A.</strong> The query touches 3 of the 100 columns, so the columnar layout reads about <code>3 / 100</code> of the bytes a full row scan would read — a 100x reduction before compression. Answer B confuses the number of predicates with the number of columns read. Answer C is wrong: joins to a small dimension table do not force the fact table's other 97 columns to be read. Answer D invents row filtering that would only come from block pruning, which the question explicitly ignores.</p>
+    <p>In practice the win is bigger still: block-level min/max statistics skip blocks outside the date range, and compression shrinks the three scanned columns further — the lesson's worked example showed 40x from layout alone becoming about 400x with compression.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="You manage a 40-billion-row sales fact table. Analysts mostly run queries for the last 30 days, grouped by product and store. A new team wants to backfill two years of corrected historical data in one bulk job. How do you choose sort keys, and why is a bulk backfill the right kind of write for this store?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Sort keys:</strong> make <code>date_key</code> the first sort key so the 30-day window occupies a small contiguous tail of the table (and so the date column compresses to a few kilobytes via run-length encoding). Make <code>product_sk</code> the second sort key and <code>store_sk</code> the third so grouping and filtering within the recent window is localized. Do not put a high-cardinality key like transaction ID first — it destroys both range pruning and run-length compression.</p>
+    <p><strong>Why bulk fits:</strong> inserting rows in the middle of a sorted, compressed columnar table requires rewriting every column file from the insertion point onward. One-at-a-time writes would each pay that cost. A bulk job amortizes the rewrite across the whole batch — the engine merges the backfill into new immutable column files in one pass, exactly the log-structured pattern the in-memory write buffer exists to support.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A sorted date_key column contains 10 billion rows spanning 730 distinct dates, stored as (date_key, count) run-length pairs where date_key and count each take 8 bytes. Compute the encoded size, compare it with the raw size, and explain what property of the column makes this possible."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Encoded size:</strong> 730 runs x (8 + 8) bytes = 11,680 bytes, about 11.4 KB.</p>
+    <p><strong>Raw size:</strong> 10 billion rows x 8 bytes per date value = 80 GB.</p>
+    <p><strong>Why it works:</strong> the column was <em>sorted</em>, so equal values became consecutive, collapsing 10 billion values into just 730 runs — about 13.7 million rows per run on average (10 billion divided by 730). Run-length encoding only pays off when equal values repeat consecutively; on an unsorted date column the same scheme would produce billions of tiny runs and save nothing. This is why the first sort key should be a low-cardinality, frequently filtered column.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Columnar storage reads only the columns a query mentions, cutting analytics I/O by a factor of (total columns / referenced columns) — 40x in the worked example, roughly 400x after compression.
+- Because each column stores rows in the same order, predicates combine with cheap bitwise AND/OR over per-value bitmaps, and run-length encoding collapses sorted low-cardinality columns from gigabytes to kilobytes.
+- Sort keys make storage itself an index: the first sort key gets the best range pruning and the best run-length compression; C-Store/Vertica-style systems keep redundant copies in different sort orders.
+- Writes use the log-structured trick: an in-memory row store absorbs updates, and background bulk merges write new immutable column files — a natural fit for object storage and ETL-sized batch loads.
+- Cloud warehouses separate storage (cheap, elastic object storage of immutable columnar files) from stateless compute (per-workload elastic clusters), with the open lake stack split into query engines, storage formats (Parquet, ORC), table formats (Iceberg, Delta), and catalogs.
+</KeyTakeaways>

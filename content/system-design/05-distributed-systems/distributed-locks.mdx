@@ -1,0 +1,393 @@
+---
+title: "Distributed Locks: Redlock, Fencing Tokens, and the Pause Problem"
+description: "Understand why locks built on replicated stores like Redis are unsafe under GC pauses and clock drift, how the Kleppmann critique dismantles Redlock's assumptions, and why fencing tokens checked by the resource are the only complete fix."
+module: "05-distributed-systems"
+order: 6
+difficulty: "advanced"
+readingTime: 17
+prerequisites: ["consensus-fundamentals", "leader-election", "redis-and-memcached"]
+tags: ["distributed-systems", "distributed-locks", "redlock", "fencing-tokens", "leases", "redis", "zookeeper", "etcd"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain what a **distributed lock** must guarantee, and why a lock over a network is a fundamentally different object from a mutex in one process.
+- Implement the standard **Redis single-instance lock** (`SET NX PX` with an owner token) and describe how **Redlock** extends it across independent Redis nodes.
+- Walk through the **Kleppmann critique**: how a GC pause, clock drift, or network delay breaks mutual exclusion even when the lock service itself never fails.
+- Design **fencing tokens**—monotonically increasing tokens checked by the resource itself—and justify why they close the pause hole that no lock service can close alone.
+- Reason about **liveness vs. safety** in lock timeouts, and pick between Redis-based, ZooKeeper/etcd-based, and resource-native locking.
+
+## Introduction
+
+Single-machine locks are boring: an in-process mutex is enforced by the kernel scheduler, which can *stop* a thread that holds a lock. Distributed locks are philosophically different: the "scheduler" is a network, and a network cannot stop a process—it can only fail to deliver messages to it. A process that has acquired a distributed lock can freeze for ten seconds and then continue executing with total confidence, while the rest of the world has already decided it is dead and handed its lock to someone else. Every design question in this lesson flows from that one asymmetry.
+
+You will meet two families of distributed locks. **Locks over replicated stores**—Redis with its Redlock algorithm being the most famous—offer speed and convenience. **Consensus-backed locks**—ZooKeeper or etcd leases—offer linearizable safety at the cost of a quorum write. And the punchline of a decade of industry debate (the 2016 exchange between Martin Kleppmann and Redis author Salvatore Sanfilippo, "antirez") is that *neither family is sufficient by itself* for protecting a shared resource under arbitrary pauses: only **fencing tokens**—checked by the resource itself—complete the safety story. This lesson builds that argument from first principles, and it directly extends the lease mechanism from [Leader Election](/courses/system-design/05-distributed-systems/leader-election) and the term/epoch fencing introduced in [Consensus Fundamentals](/courses/system-design/05-distributed-systems/consensus-fundamentals).
+
+## The Problem Before the Solution
+
+A media pipeline runs nightly thumbnail-generation jobs across 30 worker instances. Exactly one worker may process each video at a time; two workers writing to the same output object produce corrupt output and double billing. The team implements a lock in Redis: before processing video `V-882`, a worker executes `SET lock:V-882 worker-17 NX PX 30000`—"set if not exists, expire in 30 seconds." Whoever wins the `SET` proceeds; everyone else skips.
+
+It works for months. Then the sequence in the diagram below happens: worker-17 acquires the lock at `t=0`, and at `t=1s` its JVM enters a 60-second garbage-collection pause. The lock's 30-second TTL lapses at `t=30s`. Worker-12 acquires the lock at `t=31s` and starts processing. At `t=60s`, worker-17 unfreezes—never having learned anything happened—and resumes mid-function, still convinced it holds the lock. Two workers are now processing `V-882` simultaneously. The lock service did exactly what it was configured to do; the failure happened *between* the lock service and the lock holder, in the one place no lock service can see: the holder's own runtime.
+
+The team's next instinct is to "just make it stronger": more Redis nodes, majority voting, shorter TTLs. As you will see, strengthening the lock service does not help here, because the problem is not that the lock was lost—it is that **nobody told the resource** which writer is current. The real fix points the opposite direction: the shared resource itself must reject writes from superseded lock holders.
+
+## First-Principles Explanation
+
+### What a Distributed Lock Must Guarantee
+
+A distributed lock serves two distinct purposes, with very different requirements:
+
+1. **Efficiency lock:** prevent duplicated work (recomputing a thumbnail, running a cron twice). If the lock fails occasionally, you waste money but corrupt nothing. *Any* lock mechanism, used best-effort, is acceptable.
+2. **Correctness lock:** enforce a hard invariant (one writer per object, one primary per shard, one debit per account). If the lock fails, data is corrupted or money is lost.
+
+For correctness locks, you need a **safety property**: if the lock service has granted lock `L` to client 1 and later grants `L` to client 2, then client 1 must have *finished* its protected writes before client 2 begins its own. The rest of this lesson is about how astonishingly hard that property is to achieve across a network, and how fencing tokens achieve it.
+
+### The Redis Single-Instance Lock
+
+The canonical Redis lock is one command:
+
+```text
+SET lock:V-882 <random-token> NX PX 30000
+```
+
+The pieces matter:
+
+- **`NX` (set-if-not-exists)** makes acquisition atomic—the check-and-set cannot interleave with another client.
+- **`PX 30000`** attaches a 30-second expiry, so a crashed holder cannot deadlock the lock forever. Expiry is the liveness mechanism.
+- **A random token** unique to this holder (not a fixed worker ID) identifies the holder on release, so a slow client cannot delete *someone else's* lock after its own expired. Release must be a compare-and-delete, done atomically in Lua: "delete the key only if its value still equals my token." Without the token check, the classic bug occurs: client 1 stalls past expiry, client 2 acquires, client 1 wakes and runs `DEL lock:V-882`—deleting client 2's lock and opening the door to client 3.
+
+The single-instance lock is efficient and—when the guarded operation is idempotent and cheap—an excellent efficiency lock. Its weaknesses: the Redis server is a single point of failure for the lock service, and the whole pause problem described above applies with full force.
+
+### Redlock: Majority Locks Across Independent Nodes
+
+**Redlock** extends the single-instance scheme to `N` independent, non-replicated Redis nodes (typically 5). The algorithm:
+
+1. Record the current time. Try to acquire the lock on all `N` nodes in parallel, one after another, with a short per-attempt timeout, using a random token and the same TTL on each.
+2. The lock is **acquired** if you succeeded on a majority (`floor(N/2) + 1` or more) and the total elapsed time is less than the TTL.
+3. If acquired, the lock's *validity* is `TTL - elapsed`—the remaining window in which it is safe to act.
+4. If you failed, release everywhere (best effort) and retry after a random delay.
+
+The majority math is familiar from [Consensus Fundamentals](/courses/system-design/05-distributed-systems/consensus-fundamentals): two majorities intersect, so two clients cannot both hold majorities at the same time. That much is sound. What Redlock notably **lacks** is a consensus protocol: the nodes are independent, share no terms or ballots, and the algorithm depends on *wall-clock time* on every client and every node to compute the validity window. That dependence is exactly where the critique strikes.
+
+### The Kleppmann Critique: Pauses and Clocks Break Mutual Exclusion
+
+Martin Kleppmann's 2016 analysis ("How to do distributed locking," based on his book *Designing Data-Intensive Applications*) attacks Redlock's correctness-lock use with two arguments.
+
+**Argument 1: process pauses (no clocks involved).** Even if the lock service is flawless, the *holder* can pause after acquiring—GC, VM live migration, network delay in delivering the response—and resume after its lock has expired and been granted to someone else. No lock service can prevent this, because the service cannot revoke computation already in flight inside a frozen process. The timeline:
+
+1. Client 1 acquires the lock.
+2. Client 1 stalls (GC pause) longer than the TTL.
+3. The lock expires; client 2 acquires and writes to the resource.
+4. Client 1 unfreezes and writes to the resource—believing it still holds the lock.
+
+Two writers. The same failure applies identically to ZooKeeper, etcd, and any lock service ever built. **The lock service's quality is irrelevant; the hole is in the holder.**
+
+**Argument 2: clock jumps break Redlock specifically.** Redlock's safety relies on each node's TTL expiring after roughly the same real-world duration, and on clients measuring elapsed time accurately. If a node's clock jumps forward (a bad NTP step, an operator's manual fix, a VM resuming from snapshot), its lock can expire *early* while other nodes' copies persist; two majorities can then exist in overlapping time windows. A system built on consensus (Raft, Paxos, Zab) avoids this class entirely by using logical terms instead of wall clocks—terms never jump. This is why the lesson in [Consensus Fundamentals](/courses/system-design/05-distributed-systems/consensus-fundamentals) hammered the point: terms are logical clocks; TTLs are wall clocks; safety should never ride on wall clocks.
+
+Kleppmann's conclusion is not "never use Redis locks." It is: *use locks for efficiency freely; for correctness, use a linearizable consensus store and—above all—add fencing.* The Redis author's rebuttal argued that realistic systems can bound pause/step behavior and that many resources tolerate the risk; the disagreement is really about which system model you can honestly assume.
+
+### Fencing Tokens: Making the Resource the Judge
+
+A **fencing token** is a number that **increases every time a lock is granted**—issued by the lock service along with the lock. The rule that saves the system lives at the *resource*, not the lock service:
+
+> The resource (storage, downstream service, database row) remembers the highest token it has seen and **rejects any request bearing a lower token**.
+
+Trace the pause scenario again with fencing:
+
+1. Client 1 acquires the lock, receiving token **33**.
+2. Client 1 stalls.
+3. The lock expires; client 2 acquires and receives token **34**, writes to the resource; the resource records "last seen token = 34."
+4. Client 1 unfreezes and writes with token **33**. The resource rejects it: `33 < 34`.
+
+The corruption window is closed—not because the pause was prevented, but because the *resource* could tell stale authority from current authority. Fencing is the same idea as the epoch terms of Raft and the epoch tokens in [Failover](/courses/system-design/05-distributed-systems/failover): monotonic numbers turn "who was leader/holder when I started" into "who is leader/holder *now*," answered at the point of mutation.
+
+<Callout type="important" title="The Catch: The Resource Must Check Tokens">
+Fencing requires cooperation from the resource. A plain filesystem, an external HTTP API you do not control, or an object store without conditional writes cannot check tokens—there, fencing is impossible and no lock construction is fully safe; you must fall back to idempotent, retry-safe designs (the [Idempotency](/courses/system-design/05-distributed-systems/idempotency) lesson) or per-resource atomic operations (conditional writes, transactions). Storage that *does* support it: databases with a token column and a conditional `UPDATE ... WHERE token &lt; :new`, HBase-style versioning, ZooKeeper's own version numbers, and etcd's mod-revision (its `concurrency` package issues fencing tokens based on a linearizable key revision, precisely for this purpose).
+</Callout>
+
+### Where Do Tokens Come From?
+
+For tokens to be trustworthy they must be **monotonically increasing and issued from a linearizable source**:
+
+- **A consensus store:** ZooKeeper transaction IDs (zxids) or etcd key revisions increase linearly with the store's serialization order—two lock grants can never receive tokens that disagree about which came first.
+- **A fenced database:** a sequence table bumped inside the same transaction as your state change.
+- **Not** five independent Redis nodes with unsynchronized clocks: Redlock has no linearizable token source, which is precisely why Kleppmann considers it unfixable for correctness locks.
+
+### Liveness vs. Safety in Timeout Design
+
+Every distributed lock tunes the same dial: the TTL.
+
+- **Short TTL:** fast recovery from dead holders (liveness), but high risk that legitimate-but-slow holders lose their lock mid-operation (safety).
+- **Long TTL:** safe from slow holders, but a crashed holder blocks everyone until expiry.
+- **Lease renewal (watchdog):** the holder renews the TTL in the background every few seconds (Redisson's watchdog does this, as does etcd's session lease) while still working, extending the lock only as long as the holder is demonstrably alive—converting a fixed guess into an adaptive lease. A renewal loop still cannot save an unresponsive holder; fencing still does.
+
+The deep principle: **timeouts buy liveness and spend safety**. Every millisecond of TTL is a bet that no holder will pause longer than the TTL; fencing removes the bet entirely by making staleness detectable at the resource.
+
+## Practical Worked Examples
+
+<Calculation title="Redlock Validity Window Math" summary="Validity shrinks by the acquisition elapsed time and clock-drift allowance">
+Redlock parameters: N = 5 Redis nodes, TTL = 10 seconds.
+Client acquires on 3 of 5 nodes.
+
+Timeline:
+  t = 0.000s   client starts acquisition attempts
+  t = 0.004s   node A acquired
+  t = 0.005s   node B acquired
+  t = 0.150s   node C acquired -> majority reached
+                 (nodes D and E timed out or errored)
+  elapsed = 0.150s
+
+Validity window (before drift allowance):
+  validity = TTL - elapsed = 10.000 - 0.150 = 9.850s
+
+Clock drift allowance (assuming up to 10% relative drift between
+node clocks over the TTL):
+  drift = TTL * 0.10 = 1.000s
+  safe validity = 9.850 - 1.000 = 8.850s
+
+Interpretation: the holder may act as lock owner for up to
+~8.85 seconds of its own measured time. Every long GC pause,
+VM freeze, or network stall in that window is a correctness
+risk that Redlock itself cannot detect -- only a fencing token
+at the resource closes it.
+</Calculation>
+
+<Calculation title="The Pause That Breaks an Unfenced Lock (Exact Timeline)" summary="A 60s GC pause against a 30s TTL produces two writers for 30 seconds">
+Lock: SET lock:V-882 token NX PX 30000 (TTL = 30s) at t = 0 on
+worker-17.
+
+t = 0s     worker-17 acquires lock, enters processing function
+t = 1s     worker-17's JVM enters a 60-second stop-the-world pause
+t = 30s    Redis expires the key (holder unreachable -> TTL lapses)
+t = 31s    worker-12 acquires the lock, starts writing to storage
+t = 60s    worker-17 unfreezes mid-function; continues writing to
+           storage under the (now long-expired) assumption of
+           ownership
+t = 31-60s OVERLAP: two active writers on the same object for
+           ~29 seconds. Total window of corruption risk: 29s,
+           invisible to the lock service, to Redis, and to the
+           logs of both workers.
+
+With fencing tokens (worker-17 holds token 33, worker-12 token 34):
+t = 31s    worker-12 writes with token 34; storage records 34
+t = 60s    worker-17 writes with token 33 -> storage REJECTS
+           (33 < 34). Corruption window: ZERO.
+</Calculation>
+
+<WorkedExample title="Choosing Between an Efficiency Lock and a Correctness Lock">
+A nightly cache-warming job (recompute popular recommendation vectors) runs on 12 workers: a duplicated run costs 40 wasted CPU-minutes but produces identical output—use a simple Redis `SET NX PX` lock with a modest TTL, no fencing, and move on. The same job writing bank account adjustment files: duplicated runs double-debit customers. There, spend the extra ~5–15 ms per acquisition on a ZooKeeper/etcd linearizable lock, add fencing tokens checked by the ledger's `UPDATE ... WHERE lock_token &lt; :new` guard, and treat any token-rejection log line as a page-worthy symptom of a paused holder—because it means the system just survived a corruption event automatically.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Design a correctness-grade lock for "at most one worker mutates object `X` at a time," step by step:
+
+1. **Classify the need:** duplicated work is unacceptable → correctness lock → consensus store plus fencing; the resource is our own PostgreSQL table, so it *can* check tokens.
+2. **Pick the lock service:** etcd (Raft-backed, linearizable). The worker creates an ephemeral session lease (TTL 15s, renewed every 5s—same TTL/3 rule as the lease math in [Leader Election](/courses/system-design/05-distributed-systems/leader-election)) and acquires `/locks/X` via a transaction that only succeeds if the key is absent. etcd returns the key's **revision**—a linearizable, monotonically increasing number—to serve as the fencing token.
+3. **Write path with fencing:** the guarded operation is a single conditional statement: `UPDATE objects SET data = :new, lock_token = :revision WHERE id = :X AND lock_token < :revision`. The database row itself refuses stale holders.
+4. **Operation length vs. lease:** the operation's worst-case duration (including retries and downstream calls) must fit inside the lease renewal loop; if renewal fails (network partition), the worker must stop writing immediately—before the lease expires—by its own clock, with the skew margin from the lease lesson.
+5. **Crash recovery:** if the worker dies, the session lease lapses within 15 seconds, etcd releases the key, and the revision counter ensures the next holder's token strictly exceeds the dead worker's—no manual cleanup.
+6. **What each layer bought you:** etcd gave you a linearizable, clock-independent grant point; the session lease gave bounded liveness; the revision token gave pause immunity at the row. Removing any one layer reintroduces its specific failure class.
+
+## Architecture Diagram
+
+The sequence diagram shows the unfenced failure and the fenced recovery for the identical pause scenario.
+
+<ArchitectureDiagram
+  title="GC Pause Breaks an Unfenced Lock; Fencing Tokens Close the Hole"
+  caption="Worker-17 stalls past the TTL, so the lock legally moves to worker-12. Without fencing, worker-17's post-pause writes corrupt the object; with a token-checked resource, the same write is rejected."
+>
+```mermaid
+sequenceDiagram
+  participant W17 as "Worker-17"
+  participant L as "Lock Service (Redis / etcd)"
+  participant W12 as "Worker-12"
+  participant R as "Resource (Storage / DB Row)"
+
+  W17->>L: "Acquire lock X (token 33)"
+  L-->>W17: "Granted, TTL 30s"
+  Note over W17: "60-second GC pause begins (t = 1s)"
+  L->>W12: "TTL lapsed (t = 30s): acquire granted, token 34"
+  W12->>R: "Write X with token 34"
+  R->>R: "last_token = 34"
+  Note over W17: "Worker-17 unfreezes (t = 60s)"
+  W17->>R: "Write X with token 33"
+  R-->>W17: "REJECT: stale token 33 (current 34)"
+  Note over R: "Unfenced resource would have ACCEPTED both writes"
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Lock service:** grants exclusive claims with monotonically increasing tokens; expires claims on TTL/lease lapse; never needs to know what the lock protects.
+- **Lock holder:** must renew its lease, embed its token in every resource request, and stop work the moment renewal fails or a rejection reveals it was superseded.
+- **Fenced resource:** the actual safety enforcement point—remembers the highest token accepted and refuses lower ones. This is the only component positioned to stop a paused-and-resumed writer.
+- **Scaling behavior:** lock throughput is bounded by the store (a single Raft group serializes grants); shard locks by key so distinct keys never contend for one another.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Distributed Locking Approaches Compared"
+  caption="Speed, safety, and who checks what: each approach fails differently under pauses."
+>
+
+| Approach | Acquisition Latency | Safe Under Holder Pauses | Clock Dependence | Requires Resource Cooperation | Best Fit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Redis single instance (`SET NX PX`)** | Sub-millisecond | No | TTL uses wall clocks | No (but recommended) | Efficiency locks, dedup of cheap work |
+| **Redlock (majority of N nodes)** | A few round-trips | No | High: wall clocks on every node and client | No (and no linearizable token source) | Availability-friendly efficiency locks |
+| **ZooKeeper / etcd ephemeral + revision token** | Quorum write: 5–20 ms typical | Yes, **if** the resource checks tokens | Lease expiry uses clocks; grants use logical terms | Yes | Correctness locks with token-aware resources |
+| **Database-native conditional writes** | One DB round-trip | Yes by construction | None | The resource *is* the lock | Single-database invariants, simple deployments |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified: the Redlock debate (2016).** Martin Kleppmann's blog post "How to do distributed locking" and Salvatore Sanfilippo's "Is Redlock safe?" exchange is the canonical reference for this lesson's argument. Kleppmann's position: Redlock's safety rests on timing assumptions that asynchronous systems do not guarantee; use consensus stores plus fencing for correctness.
+- **Verified: Google Chubby.** The Chubby lock service (Burrows, 2006) distributes *sequencing tokens* with its locks and documents exactly this lesson's failure mode—pauses making a holder act on a stale lock—and is the production ancestor of fencing-token design.
+- **Verified: etcd clientv3 concurrency.** etcd's official concurrency package implements mutexes over ephemeral keys whose fencing token is the key's revision within a linearizable store—the design used in this lesson's walkthrough. ZooKeeper's recipes likewise use zxid/version ordering.
+- **Verified: PostgreSQL advisory locks.** `pg_advisory_xact_lock` provides locks inside a single database where the lock manager and the data live together—the resource *is* the lock, which sidesteps the pause problem for writes committed through that database (the DB checks the lock at commit time).
+- **Hypothetical for contrast:** our thumbnail pipeline is a teaching architecture; a real deployment would likely use a message queue's per-message single-delivery (at-least-once plus idempotency, per the [Idempotency](/courses/system-design/05-distributed-systems/idempotency) lesson) rather than locks for work assignment, reserving locks for genuinely single-writer resources.
+
+## Code / Pseudocode Example
+
+A fenced write path in TypeScript: the lock service issues tokens; the resource enforces them. The Lua-free version is deliberate—the atomicity that matters lives in the database's conditional write.
+
+```ts
+interface LockService {
+  // Returns a monotonically increasing token (linearizable source).
+  acquire(key: string, leaseTtlMs: number): Promise<{ token: number } | null>;
+  release(key: string, token: number): Promise<void>;
+}
+
+interface FencedResource {
+  // Atomic conditional write: the row rejects stale tokens.
+  write(objectId: string, data: string, token: number): Promise<"accepted" | "stale">;
+}
+
+async function withFencedLock(
+  locks: LockService,
+  resource: FencedResource,
+  objectId: string,
+  data: string,
+): Promise<"ok" | "stale" | "busy"> {
+  const acquired = await locks.acquire(`locks/${objectId}`, 15_000);
+  if (!acquired) return "busy";
+
+  try {
+    // The ONLY safe write path: resource checks the token.
+    const result = await resource.write(objectId, data, acquired.token);
+    if (result === "stale") {
+      // We were paused and superseded. Stop immediately.
+      return "stale";
+    }
+    return "ok";
+  } finally {
+    await locks.release(`locks/${objectId}`, acquired.token);
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `withFencedLock` returns `"ok"` on success, `"busy"` if another holder holds the lock, and `"stale"`—the crucial third state—when the resource rejected us because a newer holder exists. The `"stale"` path is the pause scenario being caught at the last line of defense.
+- **Design rationale:** the `finally` block releases with the token so a superseded holder cannot release a successor's lock (the compare-and-delete rule from the Redis section).
+- **Limitations:** `resource.write` must be a single atomic conditional statement (`UPDATE ... WHERE lock_token < :token`)—if the guarded work spans multiple non-transactional writes (an HTTP call to a third party), fencing cannot cover them, and you need idempotent operations plus deduplication instead. The lock service must issue tokens from a linearizable counter; independent nodes with unsynchronized clocks do not qualify.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Believing a Stronger Lock Service Prevents the Pause Problem">
+Making the lock service more reliable (more nodes, consensus, majority voting) does not help against a holder that freezes and resumes: the service was correct the entire time, and two writers still overlapped. The only defenses for a paused holder are (a) fencing checked by the resource, or (b) making the guarded effect idempotent so duplicates are harmless.
+</Warning>
+
+<Warning title="Releasing a Distributed Lock Without a Token Check">
+A client that executes a plain `DEL` after a long pause can delete a successor's lock, opening the door to a third writer. Always release with a compare-and-delete (Lua in Redis, `DELETE` guarded by token in a transaction) so you can only ever remove your own claim.
+</Warning>
+
+- **Choosing Redlock for a correctness lock because of its majority math:** the majority gives you "two simultaneous majorities are unlikely," not linearizability—there are no terms, and the safety argument leans on wall-clock TTLs that can jump. Raft-based stores make the same majority argument *without* clocks, which is why they are the default recommendation.
+- **Extending TTLs to "cover" slow holders:** every TTL is a guess about the future worst case (GC pauses, VM migrations, retries). Lease renewal covers ordinary slowness; only fencing covers the cases the guess misses.
+- **Assuming ZooKeeper/etcd locks are safe with an uncooperative resource:** the consensus store makes the *grant* linearizable, not the *effect*. If the resource cannot check tokens, a paused holder still corrupts it. The store is half the design; the resource-side check is the other half.
+
+## Failure Scenarios
+
+1. **The 60-second GC pause (this lesson's core scenario):** unfenced lock → two writers → corrupt output or double-billing. **Detect:** fencing-rejection log lines (with fencing, this becomes an observable event rather than a silent corruption); lock-hold-duration histograms versus TTL. **Recover:** re-run the affected jobs idempotently; alert on any token rejection, since each one marks a would-be corruption that the design absorbed.
+2. **Clock jump on one Redis node:** a 30-second NTP step makes node A's key expire early; a second client acquires a majority while the first still holds one on the remaining nodes. **Detect:** NTP step logs on lock nodes; alert on any step larger than a second. **Recover:** prefer consensus stores with logical terms for correctness locks; keep lock nodes on monotonic (slew-mode) time discipline.
+3. **Renewal failure under a network partition:** the holder's watchdog cannot renew, but the holder does not notice until it tries to write. **Recover:** treat renewal failure as immediate loss of the lock—stop all protected work, then rely on the resource-side token check for any write already in flight (this is the belt-and-suspenders pairing of the lease rules in [Leader Election](/courses/system-design/05-distributed-systems/leader-election)).
+4. **Lock-service unavailability with fail-closed clients:** if every worker requires a lock to start work, a 5-minute Redis outage stalls the entire pipeline. **Recover:** for efficiency locks, fail open with jittered scheduling (accept rare duplicate work) or keep a degraded local mode; for correctness locks, failing open is never acceptable—fail closed and page.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A client acquires a Redlock on 5 Redis nodes (TTL 10s, acquisition took 0.2s), then executes a write to a storage service that does NOT check fencing tokens. The client's process pauses for 45 seconds mid-write. What is the honest characterization of what Redlock guaranteed here?"
+  options={[
+    "Redlock guaranteed mutual exclusion throughout, because a majority of nodes still held the client's lock during the pause",
+    "Redlock guaranteed nothing for the second half of the write: the claim lapsed during the pause, and the resource has no way to reject the stale writer",
+    "The write is safe because Redlock issues monotonically increasing fencing tokens that the storage checks",
+    "The write is safe only if the client renews its lease immediately after the pause ends",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Redlock's guarantee is bounded by the validity window (TTL minus elapsed time, minus clock-drift allowance—roughly 9 seconds here). Once the pause exceeds that window, the claim is legally gone; another client may already hold a majority. When the paused client resumes and continues writing, the resource cannot distinguish it from a current lock holder—because nothing in the request stream identifies which grant epoch the write belongs to.</p>
+    <p>Option A confuses 'the nodes still store my key for the first 10 seconds' with 'the world respects my claim forever'—the TTL is the boundary of the guarantee, full stop. Option C is factually wrong about Redlock: it has no linearizable token source (five independent nodes cannot agree on a monotonic counter without consensus). Option D is backwards: renewal after a 45-second pause certifies nothing about writes already committed during the pause—the overlap already happened.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain why a fencing token must come from a linearizable (consensus-backed) source, and what specifically goes wrong if five independent Redis nodes each hand out tokens using their own local clocks or counters."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Fencing works only if the resource can trust token ordering as a proxy for grant ordering: if grant A happened before grant B, then token(A) must be less than token(B). A linearizable store (etcd revisions, ZooKeeper zxids, a fenced database sequence) serializes all grants through one total order, so token comparisons at the resource faithfully reconstruct that order.</p>
+    <p>With five independent nodes, two problems appear. First, <strong>no total order exists</strong>: node 1 might issue token 33 for one client while node 2 issues token 33 to another, and neither is 'wrong' locally. Second, if tokens derive from local clocks, clock skew means node 2's 'later' grant can carry a <em>smaller</em> timestamp than node 1's earlier grant—the resource would then reject the newer holder and accept the older one, which is precisely inverted. The failure mode is worse than no fencing: the system actively refuses the correct writer. This is the same reason Raft uses logical terms rather than timestamps, as covered in Consensus Fundamentals.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You must ensure only one process at a time emails a given customer, and the email API is a third-party service you cannot modify. Locks alone are not fully safe here—what is your design?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Because the third-party email API cannot check fencing tokens, the pause scenario cannot be closed at the resource: a stalled sender could resume and email the customer twice, and no lock design prevents it. So the design must make the <em>effect</em> safe rather than the <em>authority</em>:</p>
+    <ul>
+      <li><strong>Serialize through your own linearizable state:</strong> record 'email sent for event E' in your own database with a conditional write (insert with a unique key on (customer, email_type, event)); only the winner of that insert calls the API. A stale sender resuming finds the row already present and skips.</li>
+      <li><strong>Make the API call idempotent:</strong> if the provider supports idempotency keys or subscriber/ID dedup, pass a deterministic key derived from the event, so even two racing callers produce one email (the approach detailed in the Idempotency lesson).</li>
+      <li><strong>Use the lock for efficiency:</strong> a Redis or etcd lock still reduces contention and wasted work; it is just not load-bearing for correctness.</li>
+    </ul>
+    <p>The general rule: when the resource cannot be fenced, move the safety to an effect you control—idempotency, deduplication, or conditional state transitions—and use locks as an optimization on top.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Given: lock TTL of 30 seconds, lease renewal every 10 seconds, and a job whose worst-case duration (including retries) is 55 seconds. Is the safety bet acceptable? What single change most improves it, and what still remains unguarded even after that change?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>The bet:</strong> renewal every 10s against a 30s TTL means three consecutive renewals must fail before the claim lapses—ordinary slowness is absorbed, and a 55-second job is fine <em>as long as the holder stays responsive enough to renew</em>. The TTL is no longer the binding constraint; renewal cadence is.</p>
+    <p><strong>Best single change:</strong> keep the lease renewal but add fencing tokens checked by the resource. Renewal handles the holder that is slow-but-alive; fencing handles the holder that is alive-but-wrong (paused, partitioned, resumed).</p>
+    <p><strong>What remains unguarded:</strong> a holder that stalls <em>mid-write</em> after its last renewal—specifically, effects on resources that cannot check tokens (third-party APIs, side effects like emails and payments). Those need idempotent designs, not locks, closing the loop with the Idempotency lesson.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Distributed locks differ from in-process mutexes because no network can stop a process: a holder can pause past its lock's expiry and resume writing with stale authority that no lock service can revoke.",
+    "The standard Redis lock is `SET key token NX PX ttl` with token-checked compare-and-delete release; Redlock extends it to a majority of independent nodes—but majority math without consensus still leans on wall clocks.",
+    "The Kleppmann critique: process pauses break every lock service (the hole is in the holder, not the service), and clock jumps break Redlock specifically because its validity window is computed from wall-clock TTLs.",
+    "Fencing tokens—monotonically increasing numbers issued by a linearizable source and checked by the resource—are the only complete fix for paused holders; Raft terms and failover epochs are the same mechanism.",
+    "Lock timeouts buy liveness and spend safety: every TTL is a bet on worst-case pauses; lease renewal covers slow holders, but only resource-side token checks cover stalled ones.",
+    "When the resource cannot check tokens (third-party APIs), move safety to the effect: idempotency keys, deduplication tables, and conditional state transitions—locks become an efficiency optimization, not a correctness mechanism.",
+  ]}
+/>

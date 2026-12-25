@@ -1,0 +1,461 @@
+---
+title: "Design Netflix"
+description: "Architect a global subscription streaming service: a small hot catalog split from a petabyte playback path, Open Connect-style CDN fill, adaptive bitrate with per-title encoding, membership-based A/B experimentation, and a two-stage recommendation pipeline."
+module: "09-case-studies"
+order: 14
+difficulty: "advanced"
+readingTime: 25
+prerequisites: ["content-delivery-networks", "cdn-caching", "blob-storage", "kafka-and-rabbitmq"]
+tags: ["case-study", "netflix", "streaming", "cdn", "open-connect", "adaptive-bitrate", "ab-testing", "recommendations"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Design a global subscription streaming platform comparable to **Netflix**: 250+ million members stream hours of video every evening across thousands of device types, while the content catalog is *curated and small* — a few thousand licensed and original titles per region rather than the billions of user uploads that a platform like [YouTube](/courses/system-design/09-case-studies/youtube) must ingest.
+
+That contrast drives everything. A curated catalog lets Netflix flip the CDN model on its head: instead of reactively pulling content as viewers discover it, Netflix can **proactively push** known titles into caches embedded inside thousands of Internet Service Providers (their Open Connect network — a publicly documented, verified fact), so that the evening's playback almost never touches origin datacenters. Meanwhile the *metadata and decision plane* — browse rows, artwork, A/B experiments, recommendations — is small in bytes but enormous in request volume and product velocity: hundreds of A/B cells run simultaneously, and the recommendation pipeline continuously re-ranks the catalog per member.
+
+The core goal is a clean **separation of the control plane** (catalog metadata, personalization, experimentation, playback authorization) **from the data plane** (video segments on CDN edges), connected by a thin, signed playback response.
+
+## 2. Clarifying Assumptions
+
+- **Members:** `260 million` paid accounts; roughly `80 million` households stream during the evening peak hour in the biggest regions, averaging `1.5` concurrent streams per household at peak.
+- **Catalog:** `10,000` titles per region (originals + licensed), `6` bitrate rungs per title (240p to 4K), `4-second` segments. Catalog refreshes weekly — a trickle, not a firehose.
+- **Viewing:** `500 million` hours streamed per day globally.
+- **Decision plane:** every play and browse event is a candidate experiment signal; `200` concurrent A/B experiments with membership-level assignment; personalization for `~1,800` taste communities (Netflix has publicly described clustering members into about two thousand taste communities).
+- **Out of scope:** live sports with ultra-low latency, ad-serving auctions, offline downloads, and content licensing workflow.
+
+## 3. Functional Requirements
+
+1. **Browse and discover:** members see personalized rows (Continue Watching, Top 10, Because You Watched...) in under `500 ms`, with region-aware title availability.
+2. **Playback authorization and manifest delivery:** pressing play returns, within `500 ms`, a signed manifest listing CDN URLs for the title's bitrate rungs.
+3. **Adaptive bitrate streaming:** players switch rungs up and down with changing bandwidth; start-up within `2 s`, minimal rebuffers.
+4. **A/B experimentation:** any surface (row layout, artwork, ranking model, encoding parameter) can be assigned per member into cells with independent metrics and guardrails, without code forks.
+5. **Recommendation pipeline:** two-stage personalization — candidate generation over the full catalog, then ranking of the shortlist per member, refreshed continuously from viewing events.
+6. **Playback telemetry and QoE:** stream start time, rebuffers, bitrate rung switches, and play duration flow back to drive both experiments and re-encoding decisions.
+
+## 4. Non-Functional Requirements
+
+- **Availability (`99.99%` for playback):** members must never see a dead play button; browse can degrade to cached rows but playback must be multi-region resilient.
+- **Egress economics:** serve more than `95%` of bytes from ISP-embedded or nearby edge caches; origin datacenters must survive losing any single region.
+- **Start fast, stay smooth:** p95 stream start under `2 s`; rebuffer ratio below `0.5%`; rung switching within one `4 s` segment.
+- **Experiment velocity:** launching a new experiment or model must not require re-deploying the playback path — the data plane changes rarely, the control plane hourly.
+- **Durability of assets:** studio masters are irreplaceable; asset storage needs `11 nines` durability and a clear disaster-recovery story (Netflix rebuilt in a second AWS region after the 2011 single-region failure — publicly documented).
+
+## 5. Capacity Estimation
+
+<Calculation title="Streaming Egress, Segment QPS, Catalog Size, and Decision-Plane Load" summary="675 PB/day egress (62.5 Tbps avg, ~125 Tbps peak) · ~5.4M segment GETs/s peak · entire catalog fits in ~2.6 PB · browse plane 90k req/s">
+1. Playback egress:
+   - 500 million hours/day = 500e6 × 3,600 = 1.8 trillion seconds of playback/day.
+   - Weighted average streaming bitrate 3.0 Mbps (0.375 MB/s) across the ladder (most viewing is HD, some 4K).
+   - Daily egress = 1.8e12 s × 0.375 MB/s = 675 PB/day.
+   - Average bandwidth = 675e15 × 8 ÷ 86,400 ≈ 62.5 Tbps; evening peak (2x regional skew) ≈ 125 Tbps.
+2. Segment request rate:
+   - At 4-second segments, a streaming session fetches 0.25 segments/s.
+   - Peak concurrent streams: 80 million households × 1.5 streams = 120 million.
+   - Peak segment GETs = 120e6 × 0.25 = 30 million req/s globally — spread across thousands of embedded ISP caches, each serving its own neighborhood.
+3. Catalog storage (the striking number):
+   - Per title: avg 120 min = 7,200 s of playback × 3.0 Mbps combined ladder = 21,600 Mb = 2.7 GB of segments per title.
+   - 10,000 titles × 2.7 GB ≈ 27 TB for one codec, one audio track, one region.
+   - Multi-language audio, dual codecs (H.264 + VP9/AV1), and trailers multiply by ~10x → ~270 TB for a full regional catalog.
+   - THE ENTIRE CATALOG IS SMALLER THAN ONE DAY OF EGRESS — a mere ~270 TB can be proactively pushed to every major edge, versus YouTube's exabyte-scale reactive problem.
+4. Decision plane (browse/play API):
+   - 260M members × ~20 app opens/day = 5.2 billion browse sessions/day ≈ 60,000 req/s average, ~90,000 peak; responses are 100-300 KB of row metadata — gigabytes per second of JSON at peak, far cheaper than video but latency-critical.
+5. Event telemetry:
+   - 120M concurrent streams × 1 QoE beacon per 10 s ≈ 12 million events/s at peak into Kafka-style pipelines for experimentation, QoE, and personalization.
+</Calculation>
+
+## 6. Core Entities
+
+- **Title (Show/Film):** canonical catalog entry (`title_id`, type, run time, maturity rating, availability windows per region).
+- **Asset:** an encodable media unit — a single episode or film master, plus its derived encodings.
+- **EncodingRung:** one (codec, resolution, bitrate) rendition of an asset, segmented into 4-second chunks.
+- **PlayContext:** a member's authorized playback session (signed token: member, device, title, rung list, expiry).
+- **Row / Collection:** an ordered, personalized list of title cards rendered on a browse page, produced by a recipe that may be under A/B test.
+- **ExperimentAssignment:** per-member cell membership for an experiment (`member_id`, `experiment_id`, `cell`).
+- **ViewingEvent:** play, pause, 30-seconds-watched, completion — the fuel for recommendations and experiment metrics.
+
+## 7. Database Schema Design
+
+The decision plane is metadata-heavy and read-dominated; a multi-model split keeps each store in its comfort zone.
+
+```sql
+-- Catalog core (strongly consistent, small, read-through cache in front)
+CREATE TABLE titles (
+  title_id        VARCHAR(20) PRIMARY KEY,
+  title_type      SMALLINT NOT NULL,           -- 1 film, 2 series
+  runtime_min     INT NULL,
+  maturity_rating VARCHAR(12) NOT NULL,
+  original_lang   CHAR(2) NOT NULL,
+  status          VARCHAR(16) NOT NULL         -- IN_PROD, PUBLISHED, EXPIRED
+);
+
+CREATE TABLE title_availability (
+  title_id     VARCHAR(20) NOT NULL REFERENCES titles,
+  region_code  CHAR(2) NOT NULL,
+  available_at TIMESTAMPTZ NOT NULL,
+  expires_at   TIMESTAMPTZ NULL,
+  PRIMARY KEY (title_id, region_code)
+);
+
+-- Per-title ladder: which rungs exist and where
+CREATE TABLE encoding_rungs (
+  rung_id      VARCHAR(40) PRIMARY KEY,       -- title:codec:res:bitrate
+  title_id     VARCHAR(20) NOT NULL,
+  codec        VARCHAR(8) NOT NULL,
+  resolution   SMALLINT NOT NULL,
+  bitrate_kbps INT NOT NULL,
+  manifest_uri TEXT NOT NULL,
+  encoded_at   TIMESTAMPTZ NOT NULL
+);
+```
+
+```sql
+-- Experiment assignment: the experimentation backbone
+CREATE TABLE experiment_cells (
+  experiment_id  VARCHAR(40) NOT NULL,
+  member_id      VARCHAR(40) NOT NULL,
+  cell           SMALLINT NOT NULL,
+  assigned_at    TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (experiment_id, member_id)
+);
+
+-- Materialized personalization: precomputed ranked lists per (member, row)
+CREATE TABLE member_rows (
+  member_id  VARCHAR(40) NOT NULL,
+  row_key    VARCHAR(60) NOT NULL,     -- e.g. 'top10:region:US:day:2026-01-01'
+  ranked     TEXT NOT NULL,            -- ordered title list, fast path
+  computed_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (member_id, row_key)
+);
+```
+
+High-volume, mutable-per-member data (viewing history, in-progress points, experiment metrics inputs) lives in a wide-column store (Cassandra-style) partitioned by `member_id`; the event firehose itself never lands in relational tables raw — it feeds stream processors.
+
+## 8. API Design
+
+### Browse the home page (`GET /v1/pages/home`)
+
+```json
+// Response (200 OK, 180 ms)
+{
+  "page_version": "home:2026-01-01:v7",
+  "exposures": [
+    { "experiment_id": "artwork_ranking_v41", "cell": 1 },
+    { "experiment_id": "row_order_model_v9", "cell": 0 }
+  ],
+  "rows": [
+    {
+      "row_id": "continue_watching",
+      "titles": [
+        { "title_id": "T8001", "card_art": "art/T8001/v9", "progress_pct": 62 },
+        { "title_id": "T8042", "card_art": "art/T8042/v3", "progress_pct": 12 }
+      ]
+    },
+    {
+      "row_id": "top10_US",
+      "titles": [
+        { "title_id": "T7300", "card_art": "art/T7300/v1" }
+      ]
+    }
+  ]
+}
+```
+
+Note the `exposures` — the client logs these with every subsequent event so experiment metrics can attribute outcomes to cells.
+
+### Request playback (`GET /v1/playback/T8001`)
+
+```json
+// Response (200 OK)
+{
+  "title_id": "T8001",
+  "playback_token": "eyJhbGciOiJFZERTQSJ9...",   // signed: member, device, expiry
+  "manifests": {
+    "dash": "https://cdn-isp45.example.net/T8001/v4/manifest.mpd",
+    "hls": "https://cdn-isp45.example.net/T8001/v4/master.m3u8"
+  },
+  "rungs_kbps": [400, 1000, 2500, 5000, 8000, 16000],
+  "audio_tracks": ["en", "es", "fr"]
+}
+```
+
+This response is the *only* handshake between the control plane and the data plane. The token is verified at the CDN edge; the bytes then flow entirely inside the ISP network.
+
+### Log a viewing event (`POST /v1/events`)
+
+```json
+{
+  "session_id": "pl_9931",
+  "event_type": "PLAY_30S",
+  "title_id": "T8001",
+  "rung_kbps": 5000,
+  "playhead_sec": 31,
+  "exposures": [
+    { "experiment_id": "artwork_ranking_v41", "cell": 1 }
+  ]
+}
+```
+
+Events are acknowledged in milliseconds (queued, not synchronously processed) and stream into the analytics pipelines.
+
+## 9. Initial Naive Architecture
+
+A day-one prototype runs one cloud region: a monolithic API in front of a single database serves browse, personalization, and playback URLs, and video is served from cloud object storage directly with no CDN.
+
+<ArchitectureDiagram
+  title="Initial Naive Netflix Prototype"
+  caption="One region, one database, and video bytes pulled from a single cloud storage bucket - a 125 Tbps evening that instantly saturates transit links."
+>
+```mermaid
+flowchart LR
+  TV["Smart TV / Phone"] -->|"Browse + Play + Video bytes (all same region)"| LB["Load Balancer"]
+  LB --> Mono["Monolithic Catalog + Personalization + Playback API"]
+  Mono --> DB[("Single Postgres: catalog, history, experiments")]
+  Mono -->|"Progressive MP4 GET, no CDN"| S3[("Cloud object storage")]
+```
+</ArchitectureDiagram>
+
+## 10. End-to-End Request Flow (Naive Design)
+
+1. Evening arrives; 120 million streams each pull `3 Mbps` of MP4 bytes straight from one cloud region — `125 Tbps` crossing paid transit links into consumer ISPs, whose peering points congest precisely when everyone comes home.
+2. Every browse and play request hits the monolith and its single database; personalization computes similarity on the fly with SQL joins over viewing history — 1,000x more expensive than serving a precomputed row.
+3. A network device hiccup in the single region takes down browse *and* playback *and* new signups at once — the 2011-style regional outage.
+4. Product cannot A/B test artwork: any change deploys globally, so feature velocity slows to release-train speed.
+
+## 11. Bottlenecks in the Initial Design
+
+1. **Transit economics and peering congestion:** ISPs and the platform both lose when peak bytes cross settlement links; only caching *inside* the ISP removes that cost.
+2. **Fixed-bitrate progressive download:** viewers on 5 Mbps links stall on 6 Mbps files; viewers on fiber waste nothing but mobile users on 4K burn data caps for a phone screen.
+3. **Monolithic decision plane:** browse latency scales with catalog joins; experimentation requires code forks; a slow query on experiments blocks play buttons.
+4. **Single region:** any regional failure is a global outage; there is no route-around.
+5. **On-demand compute of recommendations:** per-request ranking over 10,000 titles is a latency and cost tax on every page load.
+
+## 12. Incremental Architectural Evolution
+
+### Stage 1 — Split the planes and put cacheable encodings behind a CDN
+
+First, cut the video path away from the API: assets are transcoded ahead of time (the catalog is small — encode *before* publishing, the opposite of YouTube's post-upload race) into a ladder of `4-second` segments, and players get a manifest instead of a file. A CDN in front of segment storage absorbs playback; API latency stops being hostage to byte-throughput.
+
+Second, make bitrate *adaptive*: the player's ABR controller samples download throughput and switches rungs at segment boundaries — a 240p start within 2 seconds, climbing as bandwidth proves itself. (The mechanics of HLS/DASH ABR are covered in depth in the [YouTube case study](/courses/system-design/09-case-studies/youtube); this lesson's focus is where the segments live.)
+
+<ArchitectureDiagram
+  title="Stage 1: Control Plane Split and Manifest-Based ABR Playback"
+  caption="A signed playback response is the only bridge from the API world to the segment world; players adapt rungs from the manifest on the client side."
+>
+```mermaid
+flowchart LR
+  Device["Player"] -->|"GET /pages/home"| Browse["Browse API (cached rows)"]
+  Device -->|"GET /playback/T8001"| PlaySvc["Playback Service"]
+  PlaySvc -->|"signed manifests"| Device
+  Device -->|"segment GETs (ABR)"| CDN["CDN Edge"]
+  CDN -->|"miss: fill"| Origin["Origin / Object storage (encoded ladder)"]
+  PlaySvc --> Auth["Entitlements: region, account standing"]
+```
+</ArchitectureDiagram>
+
+### Stage 2 — Open Connect-style embedded caches and proactive fill
+
+Because the catalog is tiny relative to daily egress, the CDN strategy becomes **proactive, not reactive**:
+
+1. **Embedded ISP caches:** place storage-heavy, compute-light cache appliances *inside* thousands of ISP datacenters (Netflix's Open Connect servers are a verified, publicly documented deployment; our teaching architecture uses generic appliances). Peak traffic then rides the ISP's internal network — often hundreds of gigabits per appliance — and never touches transit.
+2. **Off-peak proactive fill:** overnight (when consumer networks are idle), new encodings, new episodes, and predicted-demand titles are pushed to appliances. There is no thundering herd on release night: the bytes were already in the neighborhood.
+3. **Mid-tier caches per region** back the appliances for misses (a niche documentary suddenly trending), and origin object storage multi-region-replicated stands behind those.
+4. **Cache admission is easy:** with ~270 TB per region of catalog, an appliance holding 200 TB covers most demand — Zipf's long tail that torments UGC platforms simply does not apply at this catalog size.
+
+### Stage 3 — The experimentation platform and the recommendation pipeline
+
+The control plane becomes a product machine:
+
+- **Assignment service:** every member is deterministically hashed into cells per experiment (`experiment_cells`), with a small percentage holdout baseline. Assignment is sticky — a member stays in their cell for the experiment's duration, or experiment metrics are meaningless.
+- **Exposure logging:** API responses embed `exposures`; the client attaches them to every event, so the stream-processed metrics pipeline can compute per-cell play rates, retention, engagement, and guardrail metrics (play start failures, cancel rates).
+- **Two-stage recommendations:** a **candidate generation** stage (collaborative-filtering embeddings over ~1,800 taste communities) cuts 10,000 titles to a few hundred per member; a **ranking** stage (a scored model using viewing events, freshness, availability, artwork-variant winners) orders the final rows. Rows are precomputed offline and materialized into `member_rows`, served from cache with sub-10 ms reads, and refreshed within minutes of new viewing events.
+- **Artwork personalization** (verified Netflix practice): each title carries multiple card images; the experimentation system shows different artwork per cell, and winning variants roll out per taste community.
+
+<WorkedExample title="Why candidate generation and ranking are separate stages">
+Ranking all 10,000 titles with the heavyweight model per member would cost roughly 10,000 × 0.5 ms = 5 seconds of model scoring — impossible at browse latency. Splitting it: candidate generation (approximate nearest-neighbor over embeddings) reduces 10,000 to ~300 in ~10 ms; the ranker then scores 300 candidates in ~100 ms. And because rows are precomputed offline per member daily (plus near-real-time updates for Continue Watching), the online path is a cache read. Two stages buy a 30x smaller online model cost and let the teams iterate on ranking quality without re-architecting candidate retrieval.
+</WorkedExample>
+
+## 13. Caching Strategy
+
+- **Browse pages:** precomputed rows in `member_rows` behind a read-through cache (Redis/EVCache-style); TTL of minutes plus event-driven invalidation when viewing history changes (Continue Watching).
+- **Manifests and segments:** immutable once published — `Cache-Control: max-age=31536000, immutable` at appliance edges; versioned URIs (v4 manifest paths) rotate cleanly when encodings change.
+- **Playback authorization:** signed tokens verified at the edge or a lightweight auth service — short expiry keeps abuse contained without an origin round trip per play.
+- **Catalog metadata:** read-through global cache; the working set is tiny and changes trickle in weekly, so cache hit ratios exceed 99%.
+- **Do not cache what must be fresh:** in-progress playback positions and experiment assignments are fetched per session; stale Continue Watching is tolerable, stale assignment breaks experiment integrity.
+
+## 14. Asynchronous Processing & Queues
+
+- **QoE and viewing event firehose:** ~12 million events/s peak into Kafka-style topics partitioned by member; consumers feed (a) experiment metrics windows, (b) the personalization feature store, (c) QoE dashboards (rebuffer ratios by ISP/region catch CDN problems early).
+- **Ingest-to-publish encoding pipeline:** studio masters flow through mezzanine ingest, per-title encoding analysis (verified Netflix concept: complex action titles get more bits, static cartoons fewer — "per-title encoding"), multi-rung encoding, packaging, manifest publication, and *scheduled proactive fill* of ISP caches before release hour.
+- **Row materialization jobs:** nightly batch (Spark-style) regenerates candidate lists per taste community; incremental stream jobs update hot rows (Top 10, Continue Watching) within minutes.
+- **Backpressure:** the event pipeline sheds gracefully — losing telemetry for an hour degrades experiments' confidence intervals, never playback.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Encoding assets:** erasure-coded object storage, multi-region replicated (11-nines durability for irreplaceable masters, which live in cold archival tier with versioned retention).
+- **Member data (history, positions, assignments):** wide-column store partitioned by `member_id` — every request touches exactly one partition; multi-region replicated for read locality.
+- **Event pipeline:** partitioned by member id to preserve per-member ordering where events are compared (play → 30s → complete sequences).
+- **Appliances:** each ISP cache is an independent failure domain; loss of one appliance shifts that ISP's traffic to the regional mid-tier, never to origin directly.
+- **Regions:** active-active multi-region deployment (Netflix has publicly documented its active-active AWS multi-region strategy after its 2011 single-region outage); Route-53-style DNS failover moves the decision plane while data plane traffic continues from ISP caches unaffected.
+
+## 16. Consistency Model
+
+- **Catalog publication:** strongly consistent — a title is either published with all rungs or not visible; partial ladders would strand players on missing rungs. Rungs publish only after the manifest is complete.
+- **Experiment assignment:** sticky and strongly consistent per member for the experiment's life; reassignment mid-experiment is a metrics corruption bug.
+- **Personalization:** explicitly eventual — rows refresh within minutes; nobody expects Continue Watching to update the instant another device stops playback, but multi-device convergence within ~30 s is the polish bar.
+- **Playback authorization:** strongly consistent at grant time (entitlements checked once, encoded into the signed token); token expiry bounds the window of any entitlement change.
+
+<Callout type="info" title="Consistency is budgeted per plane">
+The interesting lesson from this design is that the three planes choose different points on the CAP spectrum deliberately: catalog = CP (never show a half-published title), personalization = AP (always show something, possibly stale), and playback entitlements = CP at grant, AP at refresh (the signed token honors the world as it was for 4 hours). Deciding consistency per plane, not per system, is the transferable skill.
+
+</Callout>
+
+## 17. Failure Handling and Recovery
+
+- **Regional cloud outage:** DNS fails the decision plane over to the surviving region in minutes; playback itself is unaffected for streams served by ISP appliances (they keep serving signed-token segments without the control plane). This is the quiet payoff of splitting the planes.
+- **Appliance failure inside an ISP:** traffic escalates to regional mid-tier caches — a bandwidth cost event, not an outage; monitoring tracks fill ratios and escalations by appliance.
+- **Encoding poison pill:** a malformed master crashes a transcode worker; per-title jobs are isolated, retried with a dead-letter path, and never block the pipeline (see [dead-letter queues](/courses/system-design/06-event-driven-architecture/dead-letter-queues)).
+- **Experiment misfire:** guardrail metrics (cancellations, play failures) with automated alarms can pause an experiment's assignment, reverting members to baseline cells within minutes — experimentation infrastructure must itself be fault-tolerant.
+- **Cache misses avalanche on a viral new release:** proactive overnight fill covers the predictable; for the surprise hit, mid-tier caches plus request collapsing at the appliance (one origin fetch per segment serves thousands of waiting players) absorb the spike.
+
+## 18. Security Considerations
+
+- **Signed playback tokens:** bind member + device + title + expiry, verified at the edge; no long-lived bearer URLs that leak to piracy forums.
+- **Entitlement checks at grant:** region rights windows, account standing, and parental controls are evaluated once and baked into the token — the data plane stays dumb and fast.
+- **Content protection:** DRM (Widevine/PlayReady/FairPlay-style license servers) with segmented AES encryption keys delivered per session — a verified industry-wide pattern for premium licensed content, and a hard requirement from studios.
+- **Abuse:** credential-stuffing on accounts is the top threat for subscription services; per-account anomaly detection (impossible travel, parallel stream counts) plus standard [API security](/courses/system-design/07-security-reliability/api-security) controls apply.
+- **Experiment integrity:** assignment endpoints resist manipulation; a member who can choose their cell poisons the experiment's causal structure.
+
+## 19. Observability
+
+- **QoE golden signals:** stream start p95, rebuffer ratio (target below 0.5%), average bitrate served, rung switch frequency — sliced by ISP, region, device class, and experiment cell (QoE itself is an A/B guardrail: never ship a model that boosts click-through but degrades playback).
+- **CDN plane health:** appliance fill success, cache hit ratio (target above 95% of bytes), mid-tier escalation rate, transit egress (the cost metric).
+- **Decision plane:** browse latency p95 by region, personalization refresh lag, experiment exposure logging completeness (missing exposures = broken metrics).
+- **Pipeline SLAs:** encode-to-published latency for new episodes; row materialization freshness; event pipeline end-to-end lag.
+- **Invariant audits:** every `encoding_rungs.manifest_uri` must resolve before `titles.status` flips to PUBLISHED; every published manifest's segments must exist in at least two storage regions.
+
+## 20. Trade-offs and Alternatives
+
+<TradeOffTable
+  title="Netflix-Style Streaming Trade-offs"
+  caption="A small curated catalog buys proactive distribution and precomputed personalization that user-generated platforms cannot afford."
+>
+
+| Design Choice | Selected Solution | Alternative Rejected | Trade-off & Justification |
+| :--- | :--- | :--- | :--- |
+| **CDN strategy** | Proactive fill of ISP-embedded caches | Reactive origin-pull CDN | Pushing ~270 TB/region overnight eliminates transit costs and release-night herds; only viable because the catalog is small — UGC platforms cannot do this. |
+| **Encoding timing** | Pre-publish full ladder | Encode on first view | Members expect instant 4K; pre-encoding trades batch compute cost for zero-ingest-latency playback. |
+| **Experimentation** | Sticky per-member cells + exposure logging | Server-side global flag flips | Cells give causal metrics at member grain; cost is assignment infrastructure and log completeness discipline. |
+| **Recommendations** | Two-stage candidate gen + ranker, precomputed rows | On-demand ranking over full catalog | Precomputation makes browse a cache read; cost: minutes of staleness and nightly batch infrastructure. |
+| **Multi-region** | Active-active control plane | Active-passive failover | Active-active halves recovery time and turns regional loss into a latency blip; cost: everything must be region-replicated and conflict-tolerant. |
+| **Consistency** | Per-plane choices (CP catalog, AP rows, token-scoped entitlements) | One global consistency policy | Uniform CP would make personalization collapse during partitions; uniform AP would allow half-published titles. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Netflix-Style Architecture"
+  caption="A multi-region control plane (catalog, experimentation, personalization) hands players signed manifests into an appliance-based data plane whose bytes are already inside the viewer's ISP."
+>
+```mermaid
+flowchart TB
+  Players["Members: TVs, Phones, Web"] --> DNS["Global DNS / failover"]
+  DNS --> APIGW["Multi-region API gateway"]
+  APIGW --> BrowseSvc["Browse + Playback services"]
+  BrowseSvc --> Cache[("Read-through cache: member rows, catalog")]
+  BrowseSvc --> MemberDB[("Wide-column store: history, positions, assignments (partitioned by member)")]
+  BrowseSvc --> Assign["Experiment assignment service"]
+  BrowseSvc --> PlaySvc["Playback service: entitlements + signed manifests"]
+
+  KafkaEv["Viewing + QoE event bus"] --> ExpMetrics["Experiment metrics windows"]
+  KafkaEv --> Featurize["Personalization feature store"]
+  Featurize --> BatchRank["Two-stage candidate gen + ranker (nightly + incremental)"]
+  BatchRank --> Cache
+
+  Ingest["Studio master ingest"] --> Encode["Per-title encode: ladder + DRM + manifests"]
+  Encode --> Origin[("Multi-region erasure-coded origin storage")]
+  Origin --> MidTier["Regional mid-tier caches"]
+  MidTier --> OC["ISP-embedded cache appliances (overnight proactive fill)"]
+  Players -->|"ABR segment GETs + signed token"| OC
+```
+</ArchitectureDiagram>
+
+**Verified vs. teaching:** verified, publicly documented Netflix facts include the Open Connect embedded-ISP CDN with proactive off-peak fill, the multi-region active-active AWS rebuild after the 2011 outage (and the chaos-engineering culture that grew from it), per-title encoding optimization, taste communities (~1,800) used in recommendations, and pervasive A/B experimentation with per-member cells. The store names, table shapes, and exact service decomposition here are a teaching reconstruction in that shape.
+
+## 22. Requirement Verification
+
+- **Sub-500 ms browse:** precomputed rows served from read-through caches; experimentation adds a hash lookup, not a model call.
+- **95%+ bytes off origin:** a catalog of ~270 TB per region proactively filled into ISP appliances; measured by per-appliance hit ratio dashboards.
+- **Smooth playback:** ABR ladders with per-title bit allocation, immutable cached segments, and request collapsing for surprise hits.
+- **Experimentation at product velocity:** new experiments are configuration, not deployments; guardrail metrics protect QoE and revenue.
+- **Regional failure resilience:** control plane fails over between active regions; playback continues from ISP caches throughout.
+
+## 23. Interview Follow-Up Questions
+
+1. **Why can Netflix proactively push content to ISP caches when YouTube cannot?**
+   - *Reasoning:* Catalog size. A curated regional catalog (~270 TB of encodings) is smaller than one day of its own egress (675 PB); YouTube's billions of UGC uploads make proactive push of everything impossible and pointless. Proactive fill only pays when catalog bytes are tiny relative to playback bytes — the ratio here is ~1:2500 per day.
+2. **How does the signed playback token design survive a full control-plane region outage?**
+   - *Reasoning:* Tokens are minted before the outage and live for hours; appliances verify tokens at the edge (public-key verification, no control-plane round trip), so every stream started before the outage plays to completion, and DNS failover restores new-play grants within minutes. Splitting planes converts a global outage into a degraded-new-starts event.
+3. **A new experiment increases clicks on artwork variant B by 8% but shows a 0.3% rise in rebuffer ratio. Ship it?**
+   - *Reasoning:* QoE is a guardrail: rebuffers correlate strongly with cancel risk, and a 0.3% rebuffer increase at 500M hours/day dwarfs the engagement gain in expected-value terms. The correct move is to diagnose why a click-through change affects playback (larger images on the same CDN path? different device classes?) before rollout — guardrails exist to block exactly this trade.
+4. **Why are recommendations precomputed nightly instead of generated per request?**
+   - *Reasoning:* Cost and latency: per-request ranking over 10,000 titles is 5+ seconds of scoring; nightly two-stage materialization makes browse a cache read. Freshness loss is minutes, and hot rows (Continue Watching, Top 10) get incremental stream updates — the compromise is infrastructure (batch + stream jobs) rather than user-visible lag.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="What property of Netflix's catalog makes proactive overnight push into ISP-embedded caches economical, while the same strategy is impossible for a user-generated video platform?"
+  options={[
+    "Licensed content cannot legally be served reactively",
+    "The full regional catalog of encodings (~hundreds of TB) is minuscule next to daily egress (~hundreds of PB), so pushing it all is cheap",
+    "Embedded appliances do not support pull-based caching",
+    "ISPs only peer with subscription services",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Proactive push costs roughly one catalog's worth of bytes (270 TB) per fill; reactive origin-pull costs are dominated by long-tail misses. For UGC platforms with billions of items, the "catalog" is exabytes and 90%+ of it is nearly unwatched — pushing it all would waste petabits of WAN bandwidth, so they must cache reactively with admission filters (see the [YouTube case study](/courses/system-design/09-case-studies/youtube)).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="At 8 PM local, rebuffer ratios spike to 2% for members on one large ISP while every other ISP stays at 0.3%. Playback segments are served by embedded appliances. Walk through your diagnosis."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Step 1 — localize:</strong> The spike is scoped to one ISP, so this is not an encoding or manifest problem (those would hit all ISPs) — it is that ISP's appliances or its internal network.</p>
+    <p><strong>Step 2 — check appliance telemetry:</strong> Pull cache hit ratio, fill success, and disk health for that ISP's appliances. A failed appliance shifts its neighborhood to the mid-tier over the ISP's congested transit; a stalled fill job means a new hit title has no local copy.</p>
+    <p><strong>Step 3 — check escalation and collapsing:</strong> If mid-tier escalation rate jumped, miss traffic is crossing links that are saturated at evening peak — the mid-tier cannot rescue peak-hour misses; the fix is re-prioritized fill of the trending title into the affected appliances, and request collapsing at the appliance to stop per-player origin fetches.</p>
+    <p><strong>Step 4 — close the loop with the player:</strong> QoE-driven ABR should already have downgraded many viewers to lower rungs (fewer bytes per segment), softening the spike; if it did not, investigate rung-switch latency on the affected device classes.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A member is assigned to cell 1 of experiment 'row_order_model_v9' (10% of members). The member generates 40 viewing events in a day. Using section 5's peak event volume (12 million events/s), estimate how many events per second flow into the metrics pipeline tagged for any single experiment, and why must exposure logs be complete for those events?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Per-experiment event volume:</strong> At 12M events/s peak with, say, 200 concurrent experiments each exposing most members, roughly every event carries a handful of exposure tags — so a 10%-cell experiment ingests on the order of <code>12M × 0.10 = 1.2M tagged events/s</code> at peak (plus baseline-cell events for comparison).</p>
+    <p><strong>Why completeness matters:</strong> Per-cell metrics divide outcomes by exposure counts; missing exposure logs shrink the denominator non-randomly (device classes with weak telemetry drop out), biasing the comparison. An experiment with 95% exposure coverage is not 95% as good — it is untrustworthy, because the missing 5% differs systematically from the logged 95%. Stream counters must therefore track <em>exposure coverage</em> as a first-class pipeline metric, not just event counts.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways points={[
+  "Split the control plane from the data plane: a signed playback manifest is the only bridge, and its token keeps streams alive even when the entire API region fails.",
+  "Small curated catalogs flip CDN economics from reactive pull to proactive overnight push into ISP-embedded caches — impossible for UGC-scale platforms.",
+  "Adaptive bitrate plus per-title encoding serves quality without waste: complex titles get more bits, cartoons get fewer, players switch rungs per segment.",
+  "Experimentation is infrastructure: sticky per-member cells, exposure logging on every event, and guardrail metrics that can pause a rollout automatically.",
+  "Two-stage recommendations (candidate generation then ranking, precomputed into materialized rows) turn personalized browse into a cache read.",
+  "Budget consistency per plane: CP for catalog publication, AP for personalization rows, token-scoped consistency for entitlements.",
+]} />

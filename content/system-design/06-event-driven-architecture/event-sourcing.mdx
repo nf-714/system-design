@@ -1,0 +1,452 @@
+---
+title: "Event Sourcing"
+description: "Store an append-only log of domain events as the system of record; rebuild state by replay and projections, bound replay cost with snapshots, evolve event schemas across years, and pair the log with CQRS read models."
+module: "06-event-driven-architecture"
+order: 11
+difficulty: "advanced"
+readingTime: 18
+prerequisites: ["event-driven-architecture", "cqrs", "transactions-and-acid", "delivery-guarantees"]
+tags: ["event-sourcing", "event-store", "projections", "replay", "snapshots", "schema-evolution", "cqrs"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Contrast **mutable state storage** with an **append-only event log**, and explain why the log — not the `balance` column — becomes the system of record.
+- Rebuild entity state by **replaying events** and build read models with **deterministic, idempotent projections**, connecting directly to the CQRS machinery from the previous lesson.
+- Use **snapshots** to bound replay cost, and explain why a snapshot is a disposable cache rather than a second source of truth.
+- Evolve event schemas safely with **versioned event types, upcasters, and tolerant readers** — a stricter discipline than broker schema evolution because the log lives forever.
+- Decide when event sourcing pays for itself and when a CRUD table plus an audit trail is the better engineering choice.
+
+## Introduction
+
+Every application you have built so far stores the *present*: a row with `balance = 842`, `status = 'SHIPPED'`, `last_updated = yesterday`. The moment an update commits, the previous value is destroyed. The row tells you what is true now and nothing about how it came to be true.
+
+**Event sourcing** inverts that model. Instead of storing current state and treating changes as incidental, it stores the *changes* — **events**, business facts like `FeeDebited` and `RefundIssued` — in an **append-only log**, and treats current state as something you *derive* by replaying the log. The log is the system of record; every table, cache, and search index in the system is a disposable projection of it.
+
+The [Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/event-driven-architecture) lesson placed event sourcing at one end of a spectrum — beyond event notification and event-carried state transfer — where the event log *is* the primary database of record. This lesson goes deep on that end of the spectrum: the mechanics of replay, the performance machinery (snapshots), the long-term burden (schema evolution), and the natural pairing with [CQRS](/courses/system-design/06-event-driven-architecture/cqrs).
+
+## The Problem Before the Solution
+
+Return to the hypothetical wallet service, this time with real operational history. The schema is the obvious one:
+
+```sql
+CREATE TABLE accounts (
+  id            UUID PRIMARY KEY,
+  owner         TEXT NOT NULL,
+  balance_cents BIGINT NOT NULL CHECK (balance_cents >= 0),
+  status        TEXT NOT NULL DEFAULT 'ACTIVE',
+  updated_at    TIMESTAMPTZ NOT NULL
+);
+```
+
+Four incidents, all real archetypes:
+
+1. **The silent bug.** A deployed fee calculation double-applied a monthly service fee to 40,000 accounts over two weeks before anyone noticed. The fix to the code takes minutes. The fix to the *data* is impossible: the table holds `balance = 842` and nothing else. Which accounts were overcharged, and by how much? The overdrafts that cascaded from them? Nobody knows, because the `UPDATE` destroyed the evidence.
+2. **The auditor's question.** "Show this customer's balance as of March 3, and every movement since." A mutable row cannot answer a temporal question. You would need a time-travel feature or a forensic reconstruction from backups.
+3. **The missing feature.** Product wants a new "average daily balance" metric for every account. With only current state, the feature requires months of new data collection before it works.
+4. **The regret.** The team adds a `accounts_history` audit table going forward — and immediately faces dual-write drift between `accounts` and `accounts_history` (the exact dual-write problem from [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees)), plus the fact that the pre-audit-table era remains permanently opaque.
+
+The common thread: a mutable state row stores the **answer** and discards the **derivation**. Whenever the business needs to ask new questions of the past, re-derive state with corrected logic, or prove what happened, the answer-only schema fails. The solution is not "state plus a log" — it is making the log itself the record and state a computed result.
+
+## First-Principles Explanation
+
+### Events Are Immutable Business Facts
+
+An event is a small, immutable record of something that **happened**, named in past tense with business meaning: `FeeDebited`, `RefundIssued`, `AccountUpgraded`. Three properties follow from "fact":
+
+- **Immutable:** you never edit or delete an event. If an event was wrong, you append a **compensating event** (`FeeReversed`), just as an accounting ledger never erases a line — it books a correcting entry. This is also what makes audit possible.
+- **Past tense, not imperative:** a **command** (`DebitAccount`) is a request that can be rejected; an **event** is a fact that cannot. Validation happens when converting a validated command into events, before the append.
+- **Intent-carrying:** the event records *why* state changed (`reason: 'monthly_service_fee'`), not just the delta. This is the difference between a fact and a CRUD delta — `RowUpdated(new_state = ...)` events collapse history back into "the answer."
+
+The unit of consistency is the **aggregate**: an entity (like an account) whose events are totally ordered and whose invariants (like `balance >= 0`) are enforced at append time. Each event carries both a **global sequence number** (total order across the log) and an **(aggregate_id, aggregate_seq)** pair, giving per-aggregate ordering that parallelizes cleanly.
+
+### The Log Is the System of Record
+
+The event store enforces one write path — **append** — and one consistency rule: no two events for the same aggregate may claim the same sequence number.
+
+```sql
+CREATE TABLE events (
+  global_seq  BIGSERIAL PRIMARY KEY,
+  aggregate_id UUID   NOT NULL,
+  seq         BIGINT  NOT NULL,
+  type        TEXT    NOT NULL,
+  payload     JSONB   NOT NULL,
+  occurred_at TIMESTAMPTZ NOT NULL,
+  UNIQUE (aggregate_id, seq)
+);
+```
+
+That `UNIQUE` constraint is the whole concurrency model. When a command handler loads an aggregate at version 41 and appends its new event as sequence 42, the database rejects a *concurrent* append of another sequence-42 event for the same aggregate — **optimistic concurrency** without locks, exactly the conditional-update discipline you met in [Transactions and ACID](/courses/system-design/03-databases/transactions-and-acid) and [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees). The losing handler reloads, re-validates, and retries.
+
+This is also where an event *store* differs from a log *broker* like Kafka. Kafka ([Kafka and RabbitMQ](/courses/system-design/06-event-driven-architecture/kafka-and-rabbitmq)) is a distributed append-only log with superb distribution and retention measured in days; an event store is a database whose appends are strongly consistent per aggregate, whose retention is forever, and whose query pattern is "give me all events for `account_42`." Many real systems use both: the event store as the source of truth, a broker as the distribution fan-out for projections.
+
+### Rebuilding State: Replay and Projections
+
+If events are the record, state is a **fold** over them:
+
+```ts
+const balanceOf = (events: Event[]) =>
+  events.reduce((balance, e) => {
+    switch (e.type) {
+      case "AccountCredited": return balance + e.payload.amountCents;
+      case "FeeDebited":
+      case "PaymentSent":     return balance - e.payload.amountCents;
+      case "FeeReversed":     return balance + e.payload.amountCents;
+      default:               return balance;
+    }
+  }, 0);
+```
+
+Replay is this fold applied over an aggregate's history. The same primitive scales to whole systems: a **projection** is a program that subscribes to the global log (in sequence order) and folds events into a query-optimized read model — a balances table, a statement search index, a fraud analytics warehouse. If you completed the [CQRS](/courses/system-design/06-event-driven-architecture/cqrs) lesson, you already know these projections: event sourcing is the pattern that makes CQRS projectors trivially correct and rebuildable, because **the write side guarantees the complete history exists**. A projection is:
+
+- **Deterministic:** same events in, same read model out — no clocks, no randomness.
+- **Idempotent and offset-tracking:** replaying events twice must not double-apply (the same deduplication discipline as any at-least-once consumer from [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees)).
+- **Disposable:** you can drop and rebuild a read model at any time, which converts "we shipped a bug in the projection" from a data-repair disaster into a re-run.
+
+This disposability is the operational superpower of the pattern: the fraud model above is built by pointing a new projector at the same log and replaying years of history — incident 3 solved retroactively.
+
+### Snapshots: Bounding the Cost of Replay
+
+Replay cost grows linearly with event count. A busy aggregate after four years might carry thousands of events, and loading `state = fold(1400 events)` on *every command* is wasteful when only the recent events matter. A **snapshot** is a persisted serialization of the fold's intermediate result: "at sequence 1200, balance = 4,100; version = 1200."
+
+- Loading state becomes: read the snapshot, fold only the tail events after it. Worst-case replay drops from "all events" to "one snapshot interval."
+- A snapshot is **derived data, never truth.** If the fold logic changes (a bug fix in fee handling), snapshots computed by the old logic are invalid — and because the events remain, you delete the snapshots and rebuild. A team that starts treating snapshots as authoritative has silently regressed to mutable state.
+- Snapshot **schema versioning** matters as much as event versioning: a snapshot records the aggregate-code version that produced it, and mismatches trigger a rebuild from events rather than a best-effort deserialization.
+
+### Schema Evolution: Events Live Forever
+
+Here is the long-term tax. Broker-delivered events from [Event-Driven Architecture](/courses/system-design/06-event-driven-architecture/event-driven-architecture) expire in days, so a schema mistake ages out. An event log written in 2024 must still be processible by code deployed in 2034, because every replay and every new projection reads the whole log. The discipline, in increasing order of machinery:
+
+1. **Additive changes:** new fields are optional with defaults; old fields are never repurposed. JSON payloads with `type` discriminators tolerate this naturally.
+2. **Versioned event types and upcasters:** when the meaning genuinely changes, define `FeeDebitedV2` and register an **upcaster** — a small, pure function that transforms V1 payloads into V2 at read time. Replay machinery runs the upcaster chain, so the stored bytes stay immutable while handlers see modern shapes.
+3. **Tolerant readers:** projectors ignore unknown event types and unknown fields, so deploying read-side code before write-side code (or vice versa) never breaks the pipeline — the same forward/backward compatibility rules as broker schema registries, but with a retention window of *forever*.
+4. **Never delete or edit:** renaming a field, "fixing" a bad event with an `UPDATE`, or purging rows breaks determinism for every projection and audit claim. The only legitimate edits to history are compensating events.
+
+<Callout type="info" title="Deleting Data in an Immutable Log">
+Regimes such as GDPR's right-to-erasure seem to collide with an append-only log. The standard technique is **crypto-shredding**: encrypt each subject's events (or their PII fields) under a per-subject key, store the key alongside, and delete the key to make the events permanently unreadable. The event count and sequence remain intact — determinism and ordering survive — while the personal data becomes unrecoverable.
+</Callout>
+
+### Relation to CQRS
+
+The [CQRS](/courses/system-design/06-event-driven-architecture/cqrs) lesson was emphatic that CQRS does not require event sourcing, and most production CQRS systems project from ordinary relational tables. The reverse is closer to true: **an event-sourced write side almost always needs CQRS**, because querying the raw log for every read (fold thousands of events to answer "what is this balance?") is hopeless. The natural architecture is the pairing: commands append validated events to the log; projectors fold the log into purpose-built read models; queries hit only the read models; projection lag and read-your-own-writes mitigations are exactly those of the CQRS lesson. Event sourcing answers "what happened and why"; CQRS answers "what is the fastest way to serve this query." Together they cover both.
+
+## Practical Worked Examples
+
+Quantify the replay costs that motivate snapshots and the storage overhead that motivates honest capacity planning, using the wallet service.
+
+<Calculation title="Log Storage, Replay Time, and Snapshot Economics" summary="3 TB of events vs 2.6 GB of state; a full projection rebuild takes 66.7 hours single-threaded but 2.1 hours across 32 shards; snapshots cut hot-path loads by 7x">
+
+Storage:
+- 5 million accounts generating 8.2 million events per day
+- After 4 years: 8.2 million x 365 x 4 = 11,972 million events, call it 12 billion
+- Average event row (payload plus metadata plus index): 250 bytes
+- Total log storage: 12 billion x 250 bytes = 3,000 GB = 3 TB
+- Equivalent mutable state table: 5 million rows x 512 bytes = 2.56 GB
+- The log is roughly 1,170 times larger than the state it replaces. Event sourcing buys history with storage.
+
+Full projection rebuild (new fraud model over all history):
+- Single projector throughput: 50,000 events per second
+- Time: 12 billion / 50,000 = 240,000 seconds = 66.7 hours single-threaded
+- Partitioned by aggregate across 32 projector shards: 66.7 / 32 = 2.08 hours, about 2 hours 5 minutes
+
+Aggregate load cost with and without snapshots (hot merchant account):
+- Events for the aggregate: 1,400; apply cost: 40 microseconds per event
+- Full replay per load: 1,400 x 40 microseconds = 56 ms
+- Snapshot interval: every 200 events; worst-case tail after snapshot: 200 events
+- Snapshot load: 200 x 40 microseconds = 8 ms per load (plus one snapshot read)
+- Fleet of hot aggregates serving 200 command loads per second:
+  without snapshots: 200 x 56 ms = 11.2 CPU-seconds per second, about 12 cores
+  with snapshots: 200 x 8 ms = 1.6 CPU-seconds per second, about 2 cores
+- Snapshot write amplification: 1 snapshot per 200 events = +0.5 percent write volume — negligible.
+
+</Calculation>
+
+<WorkedExample title="Recovering From the Double-Fee Bug With and Without the Log">
+Compare the two schema models against incident 1. With the mutable `accounts` table, the overcharge is unrecoverable from the database: the team must reconstruct affected accounts from billing exports and email receipts, estimate cascading overdrafts, and issue manual credits backed by a spreadsheet. With the event log, recovery is mechanical: write an upcaster-free detection projector that folds every account's events computing the *corrected* fee schedule, diff its output against the live balance projection to enumerate every overcharged account with the exact excess, then append one `FeeReversed` compensating event per affected account. The balances projection updates within seconds, the reversal is itself auditable, and the total elapsed time is dominated by how long it takes a human to approve the list — the same "rebuild projection from corrected logic" playbook as the CQRS lesson, but applied to the write model's history itself.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Design the event-sourced wallet command path, end to end:
+
+1. **Command intake.** `POST /accounts/acc_42/debit` with amount and reason. The API layer does no state mutation — it hands a `DebitAccount` command to the aggregate handler.
+2. **Load the aggregate.** The handler fetches the newest snapshot for `acc_42` (`version = 1,200, balance = 4,100`) plus all events with `seq > 1200` (say 12 events), folds them, and reconstructs state: `balance = 3,950, version = 1,212`. Total read: one snapshot row plus a 12-row tail, not 1,212 rows.
+3. **Validate.** Debit of 700 keeps balance non-negative, the account is `ACTIVE`, and the reason is a known fee type. Validation runs against *reconstructed* state — invariants are enforced at append time, which is what keeps every projected read model consistent by construction.
+4. **Append.** The handler inserts one `FeeDebited` event with `seq = 1,213`, `amountCents = 700`, `reason = 'monthly_service_fee'`, inside a transaction that expects `seq` to be unused. A concurrent command that also appends at `1,213` loses the race below and retries from step 2.
+5. **Acknowledge.** The append commits; the command handler returns success. It does **not** update any read model — that would reintroduce the dual-write problem from [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees).
+6. **Project.** The balances projector, subscribed at global sequence N, receives the new event within its poll/CDC window and applies `balance -= 700` to the read model row for `acc_42`. The statement projector appends a line; the notifications projector writes an outbox row. Projection lag and read-your-own-writes handling are exactly the CQRS lesson's problem set.
+7. **Query.** The dashboard reads the balance projection; the auditor reads the log.
+
+The optimistic-concurrency race between two concurrent commands:
+
+```mermaid
+sequenceDiagram
+  participant A as Handler A (load at v41)
+  participant E as Event Store
+  participant B as Handler B (load at v41)
+  A->>E: append event at aggregate seq 42
+  E-->>A: committed (UNIQUE ok)
+  B->>E: append event at aggregate seq 42
+  E--xB: rejected, sequence 42 already used
+  B->>E: reload aggregate (now v42), re-validate
+  B->>E: append event at aggregate seq 43
+  E-->>B: committed
+```
+
+No locks were held; the invariant check ("balance cannot go negative") was re-evaluated against fresh state on retry, so both commands apply correctly or one is rejected on business grounds.
+
+## Architecture Diagram
+
+The topology below shows the separation of concerns: one append-only write path, many disposable read paths.
+
+<ArchitectureDiagram
+  title="Event-Sourced Wallet with CQRS Projections"
+  caption="Commands append immutable events to the log; snapshots accelerate aggregate loading; deterministic projectors fold the log into disposable read models, and the broker fans events out to other services."
+>
+```mermaid
+flowchart LR
+  Client["Client / Dashboard"] -->|"1. command"| API["Command API"]
+  API -->|"2. load snapshot + tail"| Store[("Event Store (append-only, system of record)")]
+  Store -->|"3. events"| API
+  API -->|"4. append new events (UNIQUE aggregate, seq)"| Store
+  Store -->|"snapshot every N events"| Snap[("Snapshot Store (derived cache)")]
+  Store -->|"5. subscription, at-least-once"| P1["Balance Projector"]
+  Store --> P2["Statement Projector"]
+  Store --> P3["Fraud Analytics Projector"]
+  P1 --> RM1[("Balance read model")]
+  P2 --> RM2[("Statement search index")]
+  P3 --> RM3[("Analytics warehouse")]
+  Store -->|"fan-out to other services"| Broker["Message Broker"]
+  Client -->|"6. queries"| RM1
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Command API and aggregate handlers:** the only writers. They reconstruct state (snapshot plus tail), enforce invariants, and append. They never touch read models.
+- **Event Store:** enforces per-aggregate ordering and optimistic concurrency; retains the complete history; serves replay by sequence range.
+- **Snapshot store:** derived cache keyed by `(aggregate_id, version)`; rebuilt from events whenever fold logic or code versions change.
+- **Projectors:** deterministic, idempotent consumers that own their read models end to end, including their rebuild tooling.
+- **Read models:** schema-per-query-shape stores (relational, search, analytics) that any team can drop and rebuild without touching the log.
+
+### Failure Behavior
+
+- **Projector crash mid-stream:** it resumes from its last committed offset; idempotent apply means redeliveries fold to the same result.
+- **Corrupt or poisoned event during replay:** quarantine the aggregate's stream, alert, and route through an upcaster or manual review rather than failing the whole rebuild.
+- **Storage node loss:** the event store is replicated like any system of record; losing the log loses the system, which is why the log — not the read models — receives the strongest durability guarantees.
+- **Read model divergence:** detected with periodic checksum rebuilds comparing fold-from-scratch against the live projection; the fix is always "rebuild the projection," never "patch the rows."
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="Event sourcing is a strong default only where history, audit, or retroactive re-derivation carry direct business value; otherwise CRUD plus an outbox wins on simplicity."
+  headers={["Dimension", "Mutable CRUD store", "CRUD plus audit trail table", "Event-sourced log plus CQRS reads"]}
+  rows={[
+    ["Audit and temporal queries", "None; the past is destroyed on every update", "Partial; depends on disciplined logging, drifts without enforcement", "Native; every state is derivable at any time"],
+    ["Bug recovery in derived data", "Manual data repair scripts", "Manual repair with the trail as reference", "Fix the fold logic and replay; read models are disposable"],
+    ["Retroactive features", "Impossible without new data collection", "Limited to what the trail records", "Point a new projector at the log"],
+    ["Write path", "Simple UPDATE", "Two writes, dual-write drift risk", "Append-only with optimistic concurrency; no in-place mutation"],
+    ["Read path", "Direct queries on the write schema", "Direct queries", "Fast but eventually consistent projections; read-your-own-writes work"],
+    ["Schema change discipline", "Migrations, but old data ages out", "Moderate", "Strict forever: upcasters, tolerant readers, versioned events"],
+    ["Storage", "One row per entity", "Roughly double", "Roughly 1,000x per the worked example; retention is forever"],
+    ["Regulatory erasure", "DELETE the row", "DELETE both copies", "Crypto-shredding; structure remains"],
+    ["Team and ops cost", "Lowest", "Low", "Highest: event store, projectors, replay tooling, versioning discipline"]
+  ]}
+/>
+
+The honest summary: event sourcing converts data bugs from disasters into re-runs, and converts ordinary feature work into a discipline problem. Every event type you append becomes a public API that must remain readable forever; teams that skip the versioning discipline (or skip snapshot tooling until replay is slow) pay for it during their first post-year-one rebuild. The pattern earns its keep in ledgers, payments, inventory, betting, and anywhere an auditor or a re-derivation may arrive — and it is overkill for a cacheable CRUD entity nobody will ever interrogate.
+
+## Real-World Engineering Context
+
+- **Verified — purpose-built event stores:** Event Store (rebranded KurrentDB by its vendor, Kurrent) is a database designed for event sourcing, with per-stream ordering, built-in projections, and **snapshots** as first-class features; Axon Framework (Java) provides event-sourced aggregates, snapshotting, and replay as framework primitives.
+- **Verified — Kafka Streams state stores:** Kafka Streams materializes stateful processors from **compacted changelog topics**; when a processor restarts, its state is rebuilt by replaying the changelog — event-sourced state reconstruction as an internal mechanism, independent of whether the application domain models events.
+- **Verified — QLDB's journal:** Amazon QLDB exposed an immutable, hash-chained **journal** as the source of truth with derived tables as views — a direct architectural echo of event sourcing (AWS has since announced the service's deprecation, which is a useful reminder that pattern and product are separable).
+- **Verified — the canonical literature:** Martin Fowler's 2005 "Event Sourcing" article and Greg Young's talks defined the modern practice, including the explicit warning that event sourcing and CQRS are separable and usually combined.
+- **Verified — a familiar example:** Git is an event-sourced version control system: commits are immutable facts, branches are pointers, and your working tree is a projection of history — you can rebuild any state at any time, which is precisely the property the wallet incidents needed.
+- **Teaching simplification:** the wallet service, its bug, and its numbers are hypothetical but sized realistically; real payment ledgers commonly run append-only double-entry designs for exactly the audit and recovery reasons worked through above.
+
+## Code / Pseudocode Example
+
+A minimal event-sourced aggregate in TypeScript: reconstruct from snapshot plus tail, append with optimistic concurrency, and an upcaster chain for schema evolution.
+
+```ts
+type DomainEvent = { type: string; payload: Record<string, unknown> };
+
+interface StoredEvent {
+  seq: number;
+  type: string;
+  payload: unknown;
+  schemaVersion: number;
+}
+
+// Upcasters transform old payload versions into the current shape at read time.
+const upcasters: Record<string, (p: any) => any> = {
+  // v1 FeeDebited lacked a reason; v2 consumers expect one.
+  FeeDebited_v1: (p) => ({ ...p, reason: p.reason ?? "legacy_unknown" }),
+};
+
+function upcast(e: StoredEvent): DomainEvent {
+  const fn = upcasters[`${e.type}_v${e.schemaVersion}`];
+  return { type: e.type, payload: fn ? fn(e.payload) : e.payload };
+}
+
+interface AccountState {
+  balanceCents: number;
+  version: number; // equals highest applied seq
+}
+
+function fold(state: AccountState, e: DomainEvent): AccountState {
+  const p = e.payload as { amountCents?: number };
+  switch (e.type) {
+    case "AccountCredited":
+    case "FeeReversed":
+      return { balanceCents: state.balanceCents + (p.amountCents ?? 0), version: state.version };
+    case "FeeDebited":
+    case "PaymentSent":
+      return { balanceCents: state.balanceCents - (p.amountCents ?? 0), version: state.version };
+    default:
+      return state; // tolerant reader: unknown types cannot break the fold
+  }
+}
+
+export async function debitAccount(
+  store: {
+    loadSnapshot(id: string): Promise<{ state: AccountState } | null>;
+    loadTail(id: string, afterSeq: number): Promise<StoredEvent[]>;
+    append(id: string, seq: number, event: DomainEvent): Promise<void>; // throws on UNIQUE violation
+    saveSnapshot(id: string, state: AccountState): Promise<void>;
+    SNAPSHOT_EVERY: number;
+  },
+  accountId: string,
+  amountCents: number,
+  reason: string,
+): Promise<"ok" | "insufficient_funds" | "concurrency_retry_needed"> {
+  const snap = await store.loadSnapshot(accountId);
+  const tail = await store.loadTail(accountId, snap ? snap.state.version : 0);
+
+  let state: AccountState =
+    snap?.state ?? { balanceCents: 0, version: 0 };
+  for (const e of tail) {
+    state = { ...fold(state, upcast(e)), version: e.seq };
+  }
+
+  if (state.balanceCents < amountCents) return "insufficient_funds";
+
+  const nextSeq = state.version + 1;
+  try {
+    await store.append(accountId, nextSeq, {
+      type: "FeeDebited",
+      payload: { amountCents, reason },
+    });
+  } catch {
+    return "concurrency_retry_needed"; // UNIQUE (aggregate_id, seq) lost the race
+  }
+
+  if (nextSeq % store.SNAPSHOT_EVERY === 0) {
+    await store.saveSnapshot(accountId, { balanceCents: state.balanceCents - amountCents, version: nextSeq });
+  }
+  return "ok";
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `debitAccount` reconstructs state from a snapshot plus event tail, enforces the non-negative-balance invariant, and appends a single `FeeDebited` event at the expected sequence. It returns `concurrency_retry_needed` when a competing command won the sequence race, letting the caller retry the whole load-validate-append cycle.
+- **Design rationale:** the upcaster chain keeps stored bytes immutable while handlers always see the current schema; the tolerant `default` branch in `fold` keeps unknown event types from breaking replay; and the snapshot write is fire-and-forget because a lost snapshot costs only performance, never correctness.
+- **Limitations:** error handling distinguishes the UNIQUE violation from other database failures only via a comment in real life (inspect the constraint name); there is no outbox integration here — publishing to a broker for other services requires the transactional outbox from [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees); and `loadTail` plus `loadSnapshot` must run consistently (a snapshot newer than the tail start is harmless because the fold is version-aware in production implementations).
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Storing CRUD Deltas Instead of Business Facts">
+An "event log" of `RowUpdated` events that each carry the complete new row is not event sourcing — it is a changelog with the same information loss as mutable state, because applying events in order collapses to "the last write wins" and the *reason* for every change is gone. Events must capture intent (`FeeDebited` with a reason), or the log cannot answer the audit and re-derivation questions that justified it in the first place.
+</Warning>
+
+- **Updating or deleting events to fix mistakes:** a single `UPDATE` to the log silently invalidates every projection ever built from it and destroys the audit property that motivated the design. Corrections are always new events.
+- **Keeping a "convenient" mutable shadow table in sync:** the moment code reads the shadow table to make decisions, the log has stopped being the source of truth and you now own dual-write drift on top of an event store. State the API serves must come from projections, openly declared as projections.
+- **Treating snapshots as authoritative:** snapshots are cached folds. After any change to fold logic (including bug fixes), old snapshots are wrong; they must be versioned and rebuildable from events, or they become unversioned mutable state with none of the audit benefits.
+- **Assuming CQRS requires event sourcing, or vice versa:** the CQRS lesson showed most CQRS runs on relational tables; conversely, a raw event log cannot serve queries. Choose each pattern on its own merits and expect to pair them when you choose the log.
+- **Deferring schema evolution discipline:** "we will add upcasters when we need them" fails at year two, when a new projection tries to replay event types whose producers are long gone. Version events and build the upcaster chain from the first month.
+- **Ignoring projection idempotency:** projectors receive at-least-once delivery; without deduplication or monotonic offset guards (the CQRS lesson's projector rules), a redelivered event double-applies and read models drift from the log.
+
+## Failure Scenarios
+
+1. **Projection drift from a non-idempotent projector:** a redelivered `AccountCredited` double-applies; the read model now disagrees with the log. **Detection:** periodic checksum jobs that fold aggregates from the log and compare against the projection. **Recovery:** never patch rows — fix the projector's idempotency and rebuild the affected projection from the log.
+2. **Poison event from an old schema version during a full replay:** a 2024-era event fails deserialization in 2030-era code and halts the rebuild. **Detection:** replay tooling reports the exact sequence number and payload. **Recovery:** add the missing upcaster, quarantine the aggregate if the payload is genuinely corrupt, and resume the replay from the last committed offset.
+3. **Hot-aggregate optimistic concurrency storms:** a flagship product with millions of events per day sees commands constantly losing sequence races, retrying, and losing again. **Detection:** command retry-rate metrics per aggregate. **Recovery:** batch related changes into single commands, consider a single-writer serialization for that aggregate, and keep snapshot intervals tight so each retry is cheap.
+4. **GDPR erasure request against an immutable log:** a user demands deletion; the log forbids deletes. **Recovery:** crypto-shredding — per-subject encryption keys destroyed on request — plus projections designed to exclude shredded subjects. The structure and sequence integrity remain; the personal data becomes unreadable.
+5. **Snapshot version mismatch after a fold-logic change:** snapshots produced by the buggy fee logic report balances that differ from the corrected fold. **Detection:** snapshot headers carry the aggregate code version; mismatches are flagged at load. **Recovery:** drop the generation of snapshots and rebuild from events — cheap, because the events are still the system of record.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A deployed projector applied a wrong fee formula to the balance read model for two weeks before anyone noticed. The formula fix is deployed. What is the correct recovery action in an event-sourced system?"
+  options={[
+    "Write a database migration that UPDATEs the wrong balance rows to corrected values",
+    "Drop and rebuild the balance read model by replaying the event log through the corrected projector",
+    "Restore the event store from a two-week-old backup to remove the corrupted period",
+    "Append compensating events that reverse the incorrect balances"
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — rebuild the read model by replaying the log through the corrected projector.</strong></p>
+    <p>Read models are <strong>disposable projections</strong>: the log is the system of record, and the defining property of a projection is that it can be dropped and regenerated deterministically from events. Rebuilding with fixed logic fixes every affected row — including ones you have not found yet — with no drift risk.</p>
+    <p><strong>A</strong> is the CRUD instinct: hand-patched rows are unauditable, error-prone, and miss cascading effects. <strong>C</strong> would destroy two weeks of legitimate history — the log is append-only for a reason. <strong>D</strong> confuses write-model corrections with read-model bugs: compensating events are for events that were wrong, but here the <em>events</em> (FeeDebited with the debited amount) were correct; only the projection logic misread them. Appending reversals would corrupt the audit history to fix a projection bug.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="A developer notices a fee event was appended with the wrong amount and runs: UPDATE events SET payload = ... WHERE global_seq = 88412. Why is this operation categorically wrong in an event-sourced system, even though it fixes the visible data?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The log's value rests on two properties this <code>UPDATE</code> destroys. First, <strong>immutability as an audit guarantee</strong>: any party that previously read sequence 88412 (projections, exports, auditors, other services) now holds a record that contradicts the store — and there is no record that an edit ever happened, which is exactly the fraud-enabling property event sourcing exists to prevent. Second, <strong>determinism of replay</strong>: every projection, snapshot, and checksum assumes the same events always fold to the same state. Editing history invalidates snapshots and previously-computed projections silently.</p>
+    <p>The event-sourced correction is to <strong>append a compensating event</strong> (<code>FeeReversed</code> for the bad amount, then a correct <code>FeeDebited</code>): the wrong fee remains visible as a fact, the reversal is visible as a fact, and every downstream model re-derives correctly — the same discipline as a financial ledger, where you never erase a line, you book a correcting entry.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your event-sourced platform stores seven years of customer activity events, including names and addresses, and legal now requires honoring GDPR right-to-erasure requests within 30 days. The log is append-only and every projection replays from it. How do you implement erasure without giving up event sourcing?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Approach: crypto-shredding.</strong> Encrypt each subject's PII fields (or entire events) under a per-subject key stored in a separate key table. Erasure means <strong>deleting the key</strong>: the event rows remain — sequence numbers, event counts, and ordering are untouched, so determinism, replay, and aggregate versioning all survive — but the personal data becomes mathematically unrecoverable. Record the erasure itself as an event (a <code>SubjectErasureRequested</code> fact on a non-PII stream) for compliance evidence.</p>
+    <p>Three follow-throughs matter: (1) <strong>read models must exclude shredded subjects</strong> or erase their projected rows on the erasure event; (2) <strong>backups</strong> containing the old keys must expire within the compliance window, or the erasure is not real; (3) design events to <strong>separate PII from facts</strong> going forward (store a subject reference rather than inline names and addresses), which shrinks what shredding must cover.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="advanced"
+  prompt="A 4-year event log holds about 12 billion events at 250 bytes each, with 5 million aggregates. A new fraud projection must be built over all history, and a single projector sustains 50,000 events per second. Compute: (a) total log storage, (b) single-threaded rebuild time, (c) rebuild time across 32 shards partitioned by aggregate, and (d) the per-command load cost for a hot aggregate with 1,400 events at 40 microseconds per event apply, versus the same aggregate with snapshots taken every 200 events (worst-case tail)."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>(a) Storage:</strong> <code>12 billion x 250 bytes = 3,000 GB</code>, about <strong>3 TB</strong> of event log (versus roughly 2.6 GB if only the 5 million current-state rows were stored).</p>
+    <p><strong>(b) Single-threaded rebuild:</strong> <code>12,000,000,000 / 50,000 = 240,000 seconds</code>, and <code>240,000 / 3,600 = 66.7 hours</code> — nearly three days of continuous replay.</p>
+    <p><strong>(c) Sharded rebuild:</strong> <code>66.7 / 32 = 2.08 hours</code>, about <strong>2 hours 5 minutes</strong>, which is why projector partitioning by aggregate (preserving per-aggregate order) is the standard rebuild topology.</p>
+    <p><strong>(d) Load cost:</strong> without snapshots, <code>1,400 events x 40 microseconds = 56 ms</code> per command. With snapshots every 200 events, the worst-case tail is 200 events: <code>200 x 40 = 8 ms</code>, plus one snapshot read — a <strong>7x reduction</strong> on the hot path, at the cost of one snapshot write per 200 events (a 0.5 percent write amplification). At 200 command loads per second on hot aggregates, that is the difference between roughly 12 CPU cores and 2 CPU cores spent purely on reconstruction.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways title="Core Summary">
+- Event sourcing stores **immutable, intent-carrying business facts** in an append-only log as the system of record; current state, read models, and snapshots are all **disposable derivations** you can rebuild at any time.
+- Per-aggregate sequence numbers with a `UNIQUE` constraint give you **lock-free optimistic concurrency**; compensating events — never `UPDATE` or `DELETE` — are the only legitimate correction to history.
+- **Replay plus deterministic, idempotent projections** turns data bugs into re-runs: fix the fold logic and rebuild, retroactively answering questions the original schema never anticipated.
+- **Snapshots bound replay cost** (a 1,400-event aggregate folds in 8 ms instead of 56 ms) but are versioned caches — the events remain the only truth, and GDPR erasure is solved with **crypto-shredding**, not deletion.
+- Events live forever, so **schema evolution discipline starts on day one**: additive-only changes, versioned event types, upcasters, and tolerant readers — a stricter contract than broker topics whose data expires in days.
+- Event sourcing pairs naturally with [CQRS](/courses/system-design/06-event-driven-architecture/cqrs) (the log answers "what happened," projections answer "how do we serve this query") but neither requires the other — choose the log where audit, temporal queries, or re-derivation carry real business value.
+</KeyTakeaways>

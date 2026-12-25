@@ -1,0 +1,330 @@
+---
+title: "Aiming for Correctness: The End-to-End Argument"
+description: "Why TCP, database transactions, and stream processors' exactly-once guarantees cannot make an application correct by themselves; enforcing constraints end to end with request identifiers and log-based consumers; timeliness versus integrity; and trust-but-verify practices such as audits, dead-letter handling, and reprocessing."
+module: "12-designing-data-systems"
+order: 3
+difficulty: "advanced"
+readingTime: 17
+prerequisites: ["unbundling-databases", "stream-fault-tolerance-and-exactly-once", "write-skew-and-phantoms"]
+tags: ["end-to-end-argument", "idempotence", "exactly-once", "uniqueness", "timeliness", "integrity", "auditability", "dataflow"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- State the **end-to-end argument** and apply it to data systems: correctness functions (duplicate suppression, integrity checking, encryption) can be completely and correctly implemented only with the knowledge and help of the application at the endpoints — lower-layer versions are performance enhancements, not substitutes.
+- Trace exactly why TCP's duplicate suppression, database transactions, and stream processors' exactly-once semantics each fail to prevent a user's double-submit, and design the fix: a client-generated request identifier carried through every hop and enforced by a uniqueness constraint.
+- Enforce uniqueness and other constraints in log-based dataflow: shard by the value that must be unique, process sequentially, and decide conflicts deterministically — including multi-shard payment flows that achieve atomic-like effects without an atomic commit protocol.
+- Separate **timeliness** (users observe up-to-date state) from **integrity** (absence of corruption), explain why exactly-once semantics is fundamentally about integrity, and why violations of the two have radically different recovery stories.
+- Evaluate when "loosely interpreted" constraints and compensating transactions (apologies) beat strict, coordinated ones, and describe coordination-avoiding data systems.
+- Apply trust-but-verify engineering: end-to-end audits and integrity checks, backup-restore drills, dead-letter handling for poison messages, and designing dataflows to be auditable and reproducible.
+
+## Introduction
+
+The previous two lessons dismantled the cozy world in which a single database's transaction manager handles correctness. Once writes flow through CDC streams, stream processors, and derived stores across technology boundaries, the guarantees must be rebuilt deliberately. This lesson is about how to rebuild them — and, more fundamentally, about a 1984 principle from operating systems research that tells you *where* correctness mechanisms must live: at the endpoints, in the application, not in the lower layers.
+
+The uncomfortable starting point: our correctness foundations are weaker than they look. [Weak isolation levels](/courses/data-intensive-applications/07-transactions-and-isolation/weak-isolation-and-read-committed) are notoriously misunderstood; the Jepsen experiments have repeatedly exposed gaps between databases' claimed safety guarantees and their actual behavior under network faults; and application code has far more bugs per line than database code, often failing to use even the integrity features databases offer. Meanwhile, in [unbundled dataflow systems](/courses/data-intensive-applications/12-designing-data-systems/unbundling-databases) we deliberately moved writes across system boundaries without atomic commits.
+
+And yet stateful systems demand more care than stateless ones, not less: a stateless service that misbehaves can be fixed and restarted, and the world returns to normal. A database — or a derived dataset — is designed to remember things *forever*, so if something goes wrong, the damage also lasts forever. This lesson builds the machinery that keeps that from happening: end-to-end duplicate suppression, log-based constraint enforcement, the timeliness/integrity split, and a verification culture that assumes rare faults will eventually happen.
+
+## The Problem Before the Solution
+
+Consider a payment form on a mobile web app. The user taps "Pay $11" on a weak cellular connection. The browser sends the HTTP POST; the server receives it, and the database commits a transfer of $11 from the payer's account to the payee's. But the response never makes it back — the signal drops. The user sees a spinner, then an error, and taps "Pay" again. The browser warns "Are you sure you want to submit this form again?" and the user says yes, because they want the payment to happen.
+
+Now count the deduplication mechanisms that *could* have stopped this, and why each fails:
+
+1. **TCP sequence numbers.** The retry happens on a *new* TCP connection (the old one timed out), so TCP's duplicate suppression — which only works within a single connection — sees two independent byte streams. From the network's perspective these are two different requests.
+2. **The database transaction.** From the server's perspective the retry is a separate HTTP request, and from the database's perspective it is a separate transaction. Nothing ties it to the first one.
+3. **A stream processor's exactly-once semantics.** If the write flows through a log, the *stream processor* guarantees to apply each message once — but two messages arrived. Exactly-once delivery of each message does not suppress a message that was genuinely sent twice.
+
+The customer is charged $22 for an $11 payment. Every layer worked exactly as designed; the user still got robbed. This is not an exotic scenario — it happens on every flaky mobile network — and it generalizes: any retry at any layer that crosses a connection, session, or system boundary can duplicate an operation. The rest of this lesson is about the principled fix and its many extensions.
+
+## First-Principles Explanation
+
+### The End-to-End Argument
+
+In 1984, Saltzer, Reed, and Clark articulated a principle from experience building networked systems:
+
+> The function in question can completely and correctly be implemented only with the knowledge and help of the application standing at the endpoints of the communication system. Therefore, providing that function as a feature of the communication system itself is not possible. (Sometimes an incomplete version of the function provided by the communication system may be useful as a performance enhancement.)
+
+The argument applies to duplicate suppression, as above. It applies to integrity checking: checksums in Ethernet, TCP, and TLS catch corruption *on the wire*, but not corruption from software bugs at the endpoints or on the disks where data is stored — only end-to-end checksums cover every stage. It applies to encryption: your WiFi password protects against neighbors snooping the radio link, TLS protects against network attackers, but only end-to-end encryption protects against a compromised server. The principle even explains why the lower-level mechanisms are still worth having — HTTP would be mangled constantly without TCP reordering packets — while being insufficient on their own.
+
+For data systems, the lesson is this: **using a data system with strong safety properties does not make your application correct.** Serializable transactions do not save you from an application bug that writes bad data; exactly-once stream processing does not save you from a duplicated request arriving at the log. The application must take its own end-to-end measures, and the next two sections build the standard toolkit for doing so.
+
+### Enforcing Constraints End to End: The Request Identifier
+
+The fix for the double payment is the end-to-end version of [idempotence](/courses/system-design/05-distributed-systems/idempotency): give the operation a client-generated unique identifier, and enforce that it executes only once, no matter how many times the request travels.
+
+1. When the user first opens the payment form, the client generates a request ID (a UUID, or a hash of the form fields) and embeds it in the request.
+2. Every retry of the same payment carries the *same* ID — the user's intent, "transfer $11 to account B," has one identity across all attempts.
+3. At the write boundary, a uniqueness constraint on the request ID rejects duplicates: the first attempt inserts a row keyed by the request ID; the second attempt's insert fails, and the transaction aborts before any balance changes take effect.
+
+The SQL pattern (adapted, not copied verbatim from the source material):
+
+```sql
+-- The requests table is both a deduplication guard and an event log
+ALTER TABLE payment_requests ADD UNIQUE (request_id);
+
+BEGIN;
+  INSERT INTO payment_requests
+    (request_id, from_account, to_account, amount)
+    VALUES ('0286FDB8-D7E1-423F-B40B-792B3608036C', 4321, 1234, 11.00);
+  UPDATE accounts SET balance = balance + 11.00 WHERE account_id = 1234;
+  UPDATE accounts SET balance = balance - 11.00 WHERE account_id = 4321;
+COMMIT;
+```
+
+If the browser resubmits, the second `INSERT` violates the unique constraint and the whole transaction aborts — the second $11 transfer never happens. Two properties make this robust. First, relational databases enforce unique constraints correctly even at [weak isolation levels](/courses/data-intensive-applications/07-transactions-and-isolation/snapshot-isolation-and-mvcc), whereas an application-level check-then-insert can race under nonserializable isolation (the same write-skew family of bugs from [write skew and phantoms](/courses/data-intensive-applications/07-transactions-and-isolation/write-skew-and-phantoms)). Second, the request ID travels end to end — from the human's finger on the phone screen, through the API, to the database — so it deduplicates across every boundary, which is precisely what no lower layer could do.
+
+Notice what the requests table really is: an **event log**. The balance updates are a derived view of it. In an [unbundled](/courses/data-intensive-applications/12-designing-data-systems/unbundling-databases) pipeline, the balances need not be updated in the same transaction at all — a downstream consumer can derive them from the request event, deduplicating by request ID, and the end-to-end guarantee survives the decomposition.
+
+### Uniqueness, Consensus, and Log-Based Enforcement
+
+A uniqueness constraint in a distributed system is a consensus problem: when two concurrent requests claim the same value, the system must decide which wins. The common solution — funnel all decisions through a single leader node — works until the leader's throughput or failure handling becomes the bottleneck, at which point you are back at [consensus algorithms](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-algorithms).
+
+Uniqueness can be *scaled out* by sharding on the value that must be unique: all requests with the same request ID (or the same username, or the same seat) route to the same shard, where sequential processing decides the winner deterministically. In log-based dataflow, the same construction appears without a leader in the classical sense:
+
+1. Every request is encoded as a message appended to the log shard chosen by hashing the value that must be unique.
+2. A stream processor consumes its shard sequentially on a single thread, keeping local state of which values are taken. For each request it deterministically emits a *success* or *rejection* event to an output stream.
+3. The client watches the output stream for the result corresponding to its request.
+
+Because the log guarantees total order within a shard, and the processor is deterministic, conflicting requests are decided the same way every time — this is exactly the shared-log construction of consensus, scaled by adding shards. The principle generalizes beyond uniqueness: **any writes that may conflict are routed to the same shard and processed sequentially**; the "conflict" definition is application logic, which the stream operator is free to implement arbitrarily.
+
+### Multi-Shard Payments Without Atomic Commit
+
+The payment example above is hiding a distributed-transaction temptation. If the payer and payee accounts live on different shards, the traditional answer is an [atomic commit across shards](/courses/data-intensive-applications/09-consistency-and-consensus/distributed-transactions-and-two-phase-commit) — which forces cross-shard coordination and serializes unrelated traffic. Equivalent end-to-end correctness is achievable with sharded logs and the request ID:
+
+1. The client-generated request is appended as a single message to the log shard for the payer's account. A single-message append is atomic in every system: the request either is in the log or is not.
+2. A stream processor for the payer's account reads the request, checks the payer's balance in its local (log-derived) state, and — if funds suffice — reserves the amount and emits three events carrying the original request ID: an outgoing-payment event to its own shard, an incoming-payment event to the payee's shard, and an incoming-fee event to the fees shard.
+3. Each destination shard has its own processor, which applies the payment to local state and **deduplicates by request ID**.
+
+Atomicity comes from the atomicity of the *initial* append: once the request event is durably in the log, the downstream events will eventually be emitted — possibly after crashes, possibly duplicated, but deterministically reproducible and hence deduplicable. If the payer processor crashes mid-flight, at-least-once delivery re-feeds the same request; determinism re-produces the same outputs; the request IDs make the duplicates harmless. Every payment is applied exactly once to both accounts, faults included, with **no atomic commit protocol anywhere**.
+
+### Timeliness and Integrity: The Real Axes of "Consistency"
+
+The word *consistency* quietly conflates two requirements with completely different failure and recovery stories:
+
+- **Timeliness** means users observe the system in an up-to-date state. Reading a stale replica is a timeliness violation: annoying, confusing, but *temporary* — it resolves by waiting and trying again. Linearizability is the strongest way to achieve timeliness; [read-after-write](/courses/data-intensive-applications/05-replication/replication-lag-and-consistency-guarantees) is a useful weaker one.
+- **Integrity** means absence of corruption: no data loss, no contradictory or false data, and correct derivations — an index that reflects its table, credits that match debits. An integrity violation is *permanent*: waiting will not fix a corrupted index; only explicit checking and repair will.
+
+In slogan form: violations of timeliness are eventual consistency; violations of integrity are perpetual inconsistency. ACID transactions blur the distinction because they typically provide both at once (linearizable freshness plus atomic commit). Event-based dataflow systems *decouple* them: asynchronous consumers provide no timeliness by default — but integrity is their core competency. Fault-tolerant delivery, deterministic replay, and idempotent, exactly-once application of events are all **integrity mechanisms**. "Exactly-once" is not really about timing at all; it is the statement that no event is lost and no event takes effect twice — integrity, by definition.
+
+Which matters more? Usually integrity, by a wide margin. On a credit card statement, a transaction missing for the last 24 hours is normal (banks settle asynchronously — a timeliness gap). A statement balance that does not equal the sum of its transactions, or a charge that never reached the merchant — those are catastrophic. The practical design rule: never compromise integrity to improve timeliness, and treat timeliness requirements as explicit, bounded staleness budgets rather than vague aspirations.
+
+### Loose Constraints, Apologies, and Coordination Avoidance
+
+Strict uniqueness requires coordination, but many businesses deliberately run *looser* constraints and repair violations after the fact, because the repair machinery already exists:
+
+- Airlines overbook flights on purpose; hotels overbook rooms; when demand exceeds supply, compensation processes (refunds, upgrades) handle it. Those same processes are needed anyway for weather cancellations and strikes — the apology workflow is already a business process.
+- A warehouse that oversells can order more stock, apologize, and offer a discount — the same response required if a forklift destroys inventory. Enforcing a hard stock constraint would not have eliminated the apology workflow.
+- A bank that permits an overdraft charges a fee and bounds its risk with daily withdrawal limits.
+
+A corrective follow-up action of this kind is a **compensating transaction** (the same idea as the [saga pattern](/courses/system-design/05-distributed-systems/saga-patterns) in the system-design course). Whether an apology is acceptable is a business decision — you cannot unsend an email, but you can send a correction; a double charge can be refunded; cash from an ATM is harder to claw back.
+
+The two observations of this lesson combine into a design stance:
+
+1. Dataflow systems maintain integrity without atomic commit, linearizability, or synchronous coordination.
+2. Many applications can tolerate temporarily violated constraints, provided integrity is preserved throughout.
+
+Together they define **coordination-avoiding data systems**: multi-datacenter deployments, asynchronous cross-region replication, each region operating independently, weak timeliness but strong integrity — with small-scope serializable transactions and targeted synchronous coordination introduced only where the business genuinely cannot afford the apology (before actions from which recovery is impossible). Coordination and constraints reduce consistency apologies but reduce availability and performance, increasing *outage* apologies; you cannot get to zero, so you tune for the sweet spot.
+
+### Trust, but Verify
+
+Everything so far assumed a system model: some things can go wrong (crashes, network faults), others cannot (disks after fsync, memory, correct CPU arithmetic). In reality these are probabilities, not absolutes, and at large enough scale even very unlikely things happen — including bit flips in memory, silent disk corruption that evades checksums, and, above all, **software bugs** in the systems you trust: database products themselves have shipped versions that failed to maintain unique constraints or exhibited write-skew anomalies at claimed isolation levels, and application code is far buggier than database code. Since corruption is eventually inevitable, the mature posture is to assume it and build detection:
+
+- **Read your data back.** Large-scale storage systems such as HDFS and Amazon S3 do not fully trust disks: background scrubbers continually read files, compare replicas, and move data off drives showing corruption. If you want to know your data is still there, you have to read it.
+- **Restore your backups.** A backup that has never been restored is a hypothesis. Scheduled restore drills are the only way to learn your backup is broken while it is still cheap to fix.
+- **Audit end to end.** The more systems an integrity check spans, the fewer places corruption can hide: checking an entire derived pipeline end to end implicitly covers every disk, network, service, and algorithm along the path. Immutable event logs plus deterministic derivations make this check natural — rerun the derivations on the log and compare, or run a redundant derivation in parallel and diff.
+- **Design for auditability.** A transaction that mutated several tables is hard to interpret later: the inserts, updates, and deletes do not explain *why*, and the application logic that decided them is gone. An event-sourced system represents each user intent as one immutable event, with all state changes derived from it deterministically — the derivation can be replayed, explained, and debugged time-travel style. Hashes over the log (Merkle trees, as used by certificate transparency) can prove the log itself was not tampered with.
+
+**When message acknowledgments lose data.** A final, very concrete trust-but-verify trap from the messaging world: a consumer that acknowledges a message *before* durably applying its effect loses the message if it crashes in between; a broker that removes a message on acknowledgment has nothing to redeliver. Conversely, at-least-once redelivery can reorder messages in brokers that lack stable per-key ordering, which breaks derived views that must apply events in order (the [unbundling lesson](/courses/data-intensive-applications/12-designing-data-systems/unbundling-databases) required exactly this ordering). The end-to-end answer is the same as ever: acknowledge only after durable, idempotent application; make application idempotent by request ID; and when a message *cannot* be processed — malformed, poison, or hitting a persistent bug — do not silently drop it or crash-loop: divert it to a **dead-letter queue** with full context, alert, and treat it as an integrity incident to reconcile, not a hiccup to ignore. (The system-design course treats the mechanics in its [dead-letter queues](/courses/system-design/06-event-driven-architecture/dead-letter-queues) lesson.)
+
+## Practical Worked Examples
+
+### Worked Example: The Cost of Missing End-to-End Deduplication
+
+<Calculation title="Annual Exposure from Duplicate Submissions" summary="A 0.05% duplicate rate is negligible per request and material at scale">
+Scenario: a payment service processing 2 million payments per day,
+average value $25. Mobile-network retries duplicate roughly 1 in 2,000
+payment submissions (0.05%) that are not deduplicated end to end.
+
+1) Duplicate payments per day:
+   2,000,000 x 0.0005 = 1,000 duplicated payments/day
+
+2) Mis-charged value per day:
+   1,000 x $25 = $25,000/day
+
+3) Per year: $25,000 x 365 = $9,125,000 in duplicate charges
+
+4) Refund overhead: at 15 minutes of support and reconciliation
+   work per incident at $30/hour fully loaded, each duplicate also
+   costs $7.50 in labor:
+   1,000 x $7.50 = $7,500/day, or about $2.7M/year in labor alone
+
+5) The fix - a client-generated request ID and one unique index -
+   is roughly a day of engineering work and a single index on the
+   requests table.
+
+Conclusion: the ratio of exposure to fix cost is absurd - about
+$12M per year of exposure against about a day of work - and yet
+real systems ship without the request ID because every individual
+layer (TCP, the app framework, the database) looks like it should
+already handle retries. That intuition is exactly what the
+end-to-end argument warns against.
+</Calculation>
+
+### Worked Example: Username Claims via a Log Shard
+
+<WorkedExample title="Two Users Race for the Same Username">
+Alice in Tokyo and Bob in London simultaneously try to claim username `nasrifan`. Both API servers append a claim message to the log — the broker routes each message to the shard chosen by `hash('nasrifan')`, so both claims land on the *same* shard, in a definite order. The shard's stream processor reads them sequentially: the first claim finds the name unregistered in its local state, marks it taken, and emits a success event referencing Alice's request ID; the second claim finds it taken and emits a rejection event referencing Bob's request ID. Each client watches the output stream for the event matching its own request ID.
+
+No cross-region lock, no linearizable global consensus on usernames — just deterministic sequential processing on the shard that owns the name. If the processor crashes and replays, it reaches the same decisions and emits the same events; the request-ID-bearing success and rejection events deduplicate on re-delivery. Alice gets the name, Bob gets an actionable rejection within the output-stream latency, and the system's uniqueness guarantee is the integrity property — the decision is never ambiguous, whatever the delays.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Let us make the end-to-end argument concrete by tracing one payment through a dataflow architecture with every failure mode switched on.
+
+<ArchitectureDiagram
+  title="End-to-End Duplicate Suppression Across System Boundaries"
+  caption="A request ID minted on the user's device survives the app server, the log, and both account processors; every hop can retry safely because every hop deduplicates by the same ID."
+>
+```mermaid
+sequenceDiagram
+  participant U as User device
+  participant API as API server
+  participant L as Request log shard
+  participant PA as Payer account processor
+  participant PB as Payee account processor
+  U->>API: POST payment req_id = R1
+  API->>L: append payment request R1
+  Note over API: response lost - user retries
+  U->>API: POST payment req_id = R1 again
+  API->>L: append payment request R1 (duplicate)
+  L->>PA: deliver request R1 (at least once)
+  Note over PA: reserves funds, emits events tagged R1
+  PA->>PB: incoming payment event, req_id R1
+  PA->>PA: outgoing + fee events, req_id R1
+  Note over PB: applies credit, dedup by req_id R1
+  L--xPA: redelivery after crash - replays R1
+  Note over PA: deterministic re-decision, same outputs, duplicates ignored downstream
+  PB-->>U: payment visible - charged exactly once
+```
+</ArchitectureDiagram>
+
+1. **Mint the identity at the human.** The request ID is generated on the device when the payment form is created, before any network hop — so retries at every layer (browser, app server, consumer restart) carry the same identity.
+2. **Append once, atomically.** The write boundary is a single-message log append; the request either is durably in the log or is not. This single atomicity point replaces the atomic commit.
+3. **Decide deterministically.** The payer processor consumes in shard order, checks funds against log-derived local state, and emits outgoing, incoming, and fee events — all tagged with the request ID.
+4. **Deduplicate everywhere.** Every downstream consumer applies events idempotently by request ID. At-least-once redelivery after any crash re-emits the same deterministic outputs, which downstream ignores.
+5. **Separate notification from effect.** If the user wants synchronous confirmation, they can wait for the outcome event on the output stream — but the *correctness* of the payment never depended on the waiting. Timeliness of the notification, integrity of the transfer: decoupled by design.
+6. **Verify after the fact.** A scheduled audit recomputes account balances by replaying the request log through the same derivation code and comparing with the served state; any mismatch pages a human and triggers repair from the log. Backups are periodically restored into a scratch environment to prove they work.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Where correctness mechanisms live, and what each placement costs."
+  headers={["Dimension", "Lower-Layer Mechanisms Only", "Distributed Transactions", "End-to-End Dataflow (Request IDs + Logs)"]}
+  rows={[
+    ["Duplicate suppression", "Per-connection or per-system only - breaks at every boundary", "Atomic within participants, but a retried request is still a new transaction", "Client-minted ID enforced at the write boundary - survives all hops"],
+    ["Freshness (timeliness)", "Varies by layer", "Immediate on commit", "Asynchronous by default; explicit waits only where the user needs them"],
+    ["Integrity", "Partial - silent gaps between layers", "Strong within scope, fragile in practice (XA fault handling)", "Strong via idempotence, determinism, replay, and audits"],
+    ["Failure behavior", "Divergent, hard to detect", "Aborts propagate - local faults become systemic", "Log buffers and replay contains faults"],
+    ["Cross-technology feasibility", "N/A", "Needs protocol support in every system - rare in practice", "Needs only a log and idempotent consumers"],
+    ["Complexity", "Low but inadequate", "Coordinator plus in-doubt transaction operations", "Request ID plumbing, dedup logic, and audit jobs owned by the application"]
+  ]}
+/>
+
+The middle column remains the right choice inside a single system — transactions are a superb abstraction where they fit. The rightmost column is not a rejection of transactions but a scoping decision: transactions within components, end-to-end identifiers and logs between them.
+
+## Real-World Engineering Context
+
+- **Verified — the end-to-end argument:** Saltzer, Reed, and Clark's 1984 ACM paper "End-to-End Arguments in System Design" is the canonical statement; the duplicate-suppression and encryption applications in this lesson follow it directly.
+- **Verified — storage scrubbing:** HDFS datanodes run disk checkers and block scanners that continually read back data and verify checksums; Amazon S3's durability design relies on active redundancy checks rather than trusting disks. Regular restore-from-backup drills are standard mature-operations practice.
+- **Verified — deterministic dataflow:** the multistage payment construction in this lesson is the design published as "Online Event Processing" (Kleppmann, Beresford, and Svingen, CACM 2019): consistency where distributed transactions have failed, via exactly-once event processing and request IDs.
+- **Verified — coordination avoidance:** the "Coordination Avoidance in Database Systems" line of research (Bailis et al.) formalized when integrity can be preserved without coordination and inspired the coordination-avoiding systems framing used here.
+- **Verified — auditability tooling:** certificate transparency uses Merkle trees over append-only logs to make TLS certificate issuance auditable; blockchains generalize the same integrity-checking idea with Byzantine fault tolerance, at costs too high for most applications.
+- **Hypothetical teaching example:** the duplicate-payment cost model and the username race are invented to make the arithmetic and mechanics concrete.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Exactly-once stream processing is not end-to-end deduplication">
+A stream processor's exactly-once guarantee means each *message* affects its state and output once — an integrity property of the processor. It says nothing about a user submitting the same operation twice, because those are two messages, and the processor will rightly apply both. Confusing the two levels is the most common correctness error in event-driven architectures: the pipeline is flawless and the customer is still charged twice.
+</Warning>
+
+<Warning title="Acknowledging messages before the effect is durable">
+A consumer that acks a message and then applies its effect loses the effect if it crashes in between — the broker has already deleted the message. Ack-after-durable-apply is the only safe default; combine it with request-ID idempotence so redelivery after a crash is harmless. And when a message can never be processed, do not drop or crash-loop it: dead-letter it with context, alert, and reconcile.
+</Warning>
+
+- **Building deduplication with a check-then-insert in application code.** `SELECT ... WHERE request_id = X`, see nothing, insert — races under nonserializable isolation. A database-enforced unique constraint is correct even at weak isolation levels; application-level checks are not.
+- **Treating eventual consistency as an excuse to skip integrity.** "Eventually consistent" should mean timeliness is bounded and integrity is absolute. If your design tolerates lost or duplicated events, you do not have eventual consistency — you have corruption with good latency.
+- **Assuming the invoice-level guarantee is the user-level guarantee.** Each layer's guarantee (TCP delivery, broker durability, transaction atomicity, processor exactly-once) is real, and none of them composes into "the user's operation happened exactly once." That guarantee is minted only at the endpoints.
+- **Skipping restore drills.** Backups that have never been restored are unverifiable hypotheses; discovering a broken backup during an incident is a data-loss event, not a backup event.
+
+## Failure Scenarios
+
+1. **Double charge after a network timeout.** A mobile user's payment POST succeeds server-side but the response is lost; the retry creates a second transaction; the customer is charged twice. *Detection:* reconciliation job comparing payment requests by (user, amount, time window) for suspicious near-identical pairs. *Recovery:* refund; then fix properly — client-minted request IDs with a unique constraint, so the retry aborts harmlessly.
+2. **Lost message via early acknowledgment.** A consumer acks an event, crashes before writing the derived update, and the broker has already moved on: the search index is now permanently missing a document. *Detection:* end-to-end audit that recomputes the derived view from the log and diffs. *Recovery:* replay the log section to rebuild the affected range; switch the consumer to ack-after-durable-apply.
+3. **Poison message wedges the pipeline.** A malformed event with a bad timestamp makes the consumer throw, crash, restart, and re-encounter the same message — an infinite crash loop that stalls the shard while the log buffers and lag grows. *Detection:* consumer lag and restart-rate alarms. *Recovery:* divert the message to a dead-letter queue with its offset and error context, let the shard proceed, fix the parser or the producer, and replay the dead-lettered events deliberately once the fix is deployed.
+4. **Silent index divergence after a restore-from-backup.** A search node is restored from a two-week-old snapshot and quietly rejoins the cluster serving stale results for rarely-updated documents. *Detection:* periodic full-log replay audit that compares derived state against freshly derived state; version-staleness metadata on the node. *Recovery:* re-derive the affected documents from the log tail; require restored nodes to complete catch-up before serving.
+5. **Duplicate charge introduced by a failover.** A processor emits payment events, crashes before committing its output offsets, and its successor reprocesses the same events — emitting the outputs twice. Downstream consumers that dedup by request ID ignore the duplicates; a downstream *without* request-ID dedup double-credits the payee. *Detection:* balance audits comparing credits and debits per request ID. *Recovery:* reverse the duplicate credits; mandate request-ID dedup at every consumer as a code-review invariant.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A user on a flaky connection submits a payment twice. The request travels over TCP, through an HTTP API, and into a stream processing pipeline whose documentation promises exactly-once semantics. The customer is still charged twice. Why?"
+  options={[
+    "The exactly-once guarantee was misconfigured in the stream processor",
+    "Exactly-once applies per message, and two submissions are two messages - no layer saw them as the same operation because no client-minted request ID tied them together",
+    "TCP should have suppressed the duplicate packets; the network is at fault",
+    "The database was not running serializable isolation",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Each layer's guarantee is scoped to that layer. TCP dedupes packets within one connection — the retry used a new connection. The stream processor applies each message exactly once — but the user genuinely sent two messages. The missing piece is the end-to-end identity: a request ID generated on the device when the form was created, carried by both submissions, and enforced by a uniqueness constraint at the write boundary. With that, the second submission aborts; without it, no layer can know the two requests represent one intent.</p>
+    <p>Answers A, C, and D all assume some lower layer was supposed to catch it — precisely the belief the end-to-end argument dismantles.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Define timeliness and integrity, explain why exactly-once semantics belongs to one of them and not the other, and describe the different recovery stories for violating each."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Timeliness</strong> means users observe up-to-date state — reads reflect recent writes. Violations are temporary: a stale replica read resolves by waiting and retrying, which is why eventual consistency is an acceptable timeliness posture for many systems. Linearizability is the strongest timeliness guarantee; read-after-write is a useful weaker one.</p>
+    <p><strong>Integrity</strong> means absence of corruption — no lost data, no duplicated effects, no contradictions between credits and debits, and derived data that correctly reflects its source. Violations are permanent: a corrupted index or a double charge never heals with time; it requires explicit detection and repair.</p>
+    <p><strong>Exactly-once is integrity.</strong> "No event lost, no event applied twice" says nothing about *when* events become visible — a system can deliver every event exactly once with minutes of delay (weak timeliness, perfect integrity). That is why asynchronous dataflow systems can offer strong correctness despite weak freshness: they decouple the two axes that ACID transactions bundle together.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You run a hotel booking platform. Today, seat availability is enforced with a linearizable check that synchronously coordinates across all booking shards before confirming, and it is your largest latency and availability bottleneck. The business confirms that an overbooked room costs the company a $150 compensation voucher plus an apology, and that vouchers are already part of existing cancellation workflows. Propose a redesign, and state explicitly what you must keep strict."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Redesign:</strong> treat "one guest per room" as a loosely interpreted constraint. Bookings proceed optimistically without synchronous cross-shard coordination: each booking is an event with a request ID, appended atomically to the room's log shard; a sequential per-shard consumer tracks occupancy and emits an overbooking event when the room is full. Overbookings trigger the compensating transaction the business already runs for cancellations — rebook at a neighboring hotel, refund, or voucher — accepting roughly $150 per incident in exchange for removing the coordination bottleneck and its availability cost. The correct mental model is the apology budget: coordination reduces consistency apologies but increases outage apologies; the business just told you the consistency apology is cheap.</p>
+    <p><strong>What stays strict — integrity:</strong> no booking may be lost, applied twice, or charged without a matching room record; every booking takes effect exactly once via request-ID deduplication. A constraint may be violated temporarily and repaired with an apology. Integrity violations — a lost reservation, a double charge — are permanent corruption and are never acceptable.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "The end-to-end argument (Saltzer, Reed, Clark, 1984): correctness functions such as duplicate suppression, integrity checking, and encryption can only be completely and correctly implemented by the application at the endpoints - lower-layer versions are performance enhancements, never substitutes.",
+    "Using a data system with strong safety guarantees does not make your application correct: TCP dedupes per connection, transactions dedupe per transaction, and exactly-once stream processing dedupes per message - a resubmitted user request defeats all of them.",
+    "The fix for duplicate operations is a client-generated request identifier carried through every hop and enforced by a uniqueness constraint (or a deterministic, sequentially processed log shard) at the write boundary - and the requests table doubles as an event log for downstream derivation.",
+    "Conflicting writes can be decided without global coordination: route anything that may conflict (same username, same account, same request ID) to the same log shard and process sequentially; multi-shard payments achieve atomic-like effects from the atomicity of a single log append plus request-ID deduplication downstream.",
+    "Timeliness (users see up-to-date state - violations are temporary) and integrity (no corruption - violations are permanent) are the real axes behind the vague word consistency; exactly-once semantics is an integrity property, and integrity almost always matters more than timeliness.",
+    "Many businesses deliberately run loose constraints - overbooking, overselling, overdrafts - and repair violations with compensating transactions (apologies); coordination-avoiding systems pair this stance with strong integrity to remove synchronous coordination from the hot path.",
+    "Trust, but verify: corruption by hardware, disks, and software bugs is eventually inevitable at scale - so scrub storage like HDFS and S3 do, restore backups before you need them, run end-to-end audits that replay logs through deterministic derivations, and treat dead-lettered messages as integrity incidents to reconcile, never as noise to drop."
+  ]}
+/>

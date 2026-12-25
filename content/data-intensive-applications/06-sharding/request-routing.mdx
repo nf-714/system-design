@@ -1,0 +1,265 @@
+---
+title: "Request Routing: Finding the Right Node"
+description: "How a client learns which shard holds a key: any-node forwarding, a dedicated routing tier, or shard-aware clients—plus service discovery, consensus-based cluster metadata with ZooKeeper and etcd, and gossip-based alternatives."
+module: "06-sharding"
+order: 3
+difficulty: "intermediate"
+readingTime: 14
+prerequisites: ["sharding-techniques", "rebalancing-partitions", "dataflow-through-services-rest-and-rpc"]
+tags: ["request-routing", "service-discovery", "zookeeper", "etcd", "sharding", "consensus"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain the **request routing problem** for sharded databases and how it differs from ordinary load-balanced service discovery.
+- Compare the three routing architectures: **any-node forwarding**, a **dedicated routing tier**, and **shard-aware clients**.
+- Explain why the shard-to-node mapping must be **consistent everywhere** and why that consistency requirement leads to **consensus-based coordination** (ZooKeeper, etcd, Raft).
+- Describe the **gossip protocol** alternative used by Cassandra and Riak, and articulate the consistency it deliberately gives up.
+- Choose a routing architecture from a comparison of latency, operational complexity, and failure modes.
+
+## Introduction
+
+The previous two lessons built the machinery: [Sharding Techniques](/courses/data-intensive-applications/06-sharding/sharding-techniques) decides which shard owns a key, and [Rebalancing Partitions](/courses/data-intensive-applications/06-sharding/rebalancing-partitions) moves shards between nodes as the cluster grows. This lesson confronts the last mile: a client holding a key wants to read or write it. Which IP address and port does it connect to?
+
+This looks like a solved problem—DNS and load balancers do this for web servers all day. But stateless services can answer a request on *any* instance; a sharded database can answer a key request on only the node (or a replica of the shard) that owns that key. Routing is therefore stateful discovery: the router must know the **key → shard** mapping (static, from the sharding scheme) and the **shard → node** mapping (dynamic, changing with every rebalance). Getting it wrong does not produce a 404; it produces a request sent to a node that does not have the data.
+
+## The Problem Before the Solution
+
+You operate a 12-node, 1,000-shard cluster. At 03:00, node 5 dies; its 83 shards are re-dealt to the other nodes, and the cluster's metadata changes. Consider what every participant now needs:
+
+- The **routing tier** (or each node, or each client) must learn the new shard-to-node mapping within seconds—otherwise requests for node 5's shards are routed to a machine that no longer owns them.
+- Exactly **one** component must *decide* the new assignment. If two different components both believe they are the coordinator, they can make contradictory assignments—two nodes each convinced they own shard 417—and the cluster splits its brain.
+- While shards are streaming to new owners (as designed in [Rebalancing Partitions](/courses/data-intensive-applications/06-sharding/rebalancing-partitions)), there is a cutover window in which requests for a transferring shard may be in flight to the old owner. Somebody must define which answer counts.
+
+So the routing problem is really two problems: *where* the routing decision is computed, and *how the whole system agrees* on the metadata that decision depends on.
+
+## First-Principles Explanation
+
+### Three places to compute the routing decision
+
+There are exactly three architectures, distinguished by which component knows the shard-to-node mapping:
+
+**Approach 1: any node can receive anything.** Clients send requests to any node (typically through a plain round-robin load balancer). If that node happens to own the relevant shard, it answers directly. Otherwise, it forwards the request to the correct node, relays the reply, and acts as an accidental intermediary. The mapping lives in every node—nodes must know the full cluster layout anyway to forward. Cassandra and Riak work this way.
+
+**Approach 2: a dedicated routing tier.** All client traffic first hits a separate tier of stateless routers—shard-aware load balancers that consult the cluster metadata and forward each request to the right node. The routing tier stores no data and answers no queries itself. MongoDB's `mongos` daemons and Couchbase's `moxi` proxy are the canonical examples; LinkedIn's Espresso routed through Helix-managed tiers.
+
+**Approach 3: shard-aware clients.** The client library itself embeds the sharding scheme and the current shard-to-node mapping, connecting directly to the right node with no intermediary at all. This is what Cassandra's smart client drivers do, and it eliminates an entire network hop.
+
+### The metadata problem: who decides, and who agrees?
+
+Whichever component routes—node, tier, or client—the same hard question remains: how does it learn the *authoritative* shard-to-node mapping, and how does it stay current as rebalances happen? Naive answers fail in characteristic ways:
+
+- **A single coordinator process** is simple, but it is a single point of failure, and a failover to a second coordinator invites split-brain: two coordinators assigning the same shards to different nodes.
+- **Each node deciding for itself** avoids the coordinator but risks different nodes holding different opinions about who owns shard 417—requests get lost or duplicated.
+
+The production answer is a **consensus-based coordination service**. Systems like **ZooKeeper** and **etcd** run a small consensus cluster (using Zab or Raft—covered in [Module 9](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-algorithms)) that maintains the authoritative mapping with two guarantees that matter here:
+
+1. **No split-brain:** even if the coordinator role fails over, the consensus protocol guarantees that at any moment at most one authoritative mapping exists.
+2. **Watch notifications:** nodes, routing tiers, and smart clients subscribe to the mapping. When a shard changes ownership—because of a rebalance or a node failure—ZooKeeper pushes a notification, and every router updates within moments.
+
+The pattern is: each database node registers itself in the coordination service; the service maintains the shard-to-node table; routers watch it. This is exactly how HBase and SolrCloud route (both on ZooKeeper), how Kafka historically tracked partition assignment, and how MongoDB's architecture works with its own config-server implementation (backed by consensus) feeding `mongos` routers. Newer systems internalize the consensus instead: Kafka, YugabyteDB, TiDB, and ScyllaDB run their own Raft-based metadata replication, and Kubernetes keeps its service registry in etcd. For a systems-level treatment of coordination services themselves, see [Consensus in Practice](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-in-practice).
+
+### The gossip alternative
+
+Cassandra and Riak deliberately avoid the external coordinator: nodes run a **gossip protocol**, periodically exchanging their views of cluster state with random peers until knowledge diffuses through the cluster. Any node can accept any request and forward it to the node it believes owns the shard.
+
+The trade is explicit: gossip convergence is **eventually consistent metadata**. During a membership change, different parts of the cluster can briefly hold *different* shard-to-node mappings—a small, bounded split-brain. A request may land on a node that just gave up a shard, or miss a node that just acquired one. Leaderless databases tolerate this because they already serve weakly consistent reads and writes with quorums and read-repair, as covered in [Leaderless Replication and Quorums](/courses/data-intensive-applications/05-replication/leaderless-replication-and-quorums): an extra transient routing error is handled by the same machinery (retry, another replica, read repair). The payoff is operational autonomy—no ZooKeeper ensemble to run, secure, and upgrade.
+
+### Service discovery, and the outermost layer
+
+Request routing is a specialized instance of **service discovery**: any networked software needs to answer "which IP serves this request?" For stateless services a plain load balancer suffices precisely because instance choice does not affect correctness. Two consequences follow for databases:
+
+- The shard-to-node mapping is *faster-moving* than node IP addresses, so the design separates concerns: consensus-managed metadata for shard assignment, and plain **DNS** for finding the addresses of the coordination service, the routing tier, or any node in the first place. DNS changes slowly; ZooKeeper watchers fire in milliseconds.
+- Where the routing tier is stateless (approach 2), it can scale and restart freely—the correctness-bearing state all lives in the coordination service.
+
+## Practical Worked Examples
+
+<Calculation title="The Cost of a Routing Miss" summary="Quantifying extra hops per architecture for a 1,000-shard cluster">
+Cluster: 12 nodes, 1,000 shards, single-leader replication with 2 followers per shard.
+
+Approach 1 (any node + forwarding):
+  Probability a random node owns the requested shard: 1 / 12, about 8.3%.
+  Probability of forwarding (1 extra hop): 11 / 12, about 91.7%.
+  Average network hops per request: 1 (client to node) + 0.917 (forward) = 1.92.
+
+Approach 2 (routing tier):
+  Hops: client -> router -> owning node = 2 always.
+  The router itself adds about 1 ms and must be scaled as a tier.
+
+Approach 3 (shard-aware client):
+  Client computes the shard and picks the right node from cached metadata.
+  Hops: 1. Zero intermediaries; metadata cache refreshed by watch notifications.
+
+Latency note: approach 3 wins on the hot path, but its metadata cache can be
+stale right after a cutover—so clients need a fallback: on 'not my shard' style
+error, refresh metadata and retry.
+</Calculation>
+
+<WorkedExample title="A Node Failure Seen Through the ZooKeeper Lens">
+Node 5 crashes at 03:00. Its ZooKeeper ephemeral registration (`/db/nodes/node5`) disappears automatically—ephemeral znodes are deleted when their session dies. The cluster's controller process (itself elected via ZooKeeper) computes a new assignment: node 5's 83 shards are spread over the 11 survivors. The controller writes the new shard-to-node table to `/db/assignment` in ZooKeeper. ZooKeeper's watch mechanism pushes the change to all subscribers: every routing-tier instance and every shard-aware client updates its local cache. Total time from crash to full routing correctness is typically a few seconds—while the actual shard *data* may still be catching up from replicas for longer.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Let's route a single request, `GET user:42`, through the standard consensus-backed architecture:
+
+1. **Bootstrap.** The client (or routing tier) looks up the coordination service via DNS and fetches the current shard-to-node mapping once, registering a watch for changes.
+2. **Compute the shard.** The sharding scheme—say, `hash(user:42) mod 1000 = shard 417`—maps the key to a shard. This part never consults the network.
+3. **Consult the cached mapping.** Shard 417 currently lives on node 7 (leader) with followers on nodes 2 and 9. The client connects straight to node 7.
+4. **The failure detour.** Suppose node 7 dies between steps 3 and 4. The client's request fails or times out; ZooKeeper has already notified it that shard 417's leadership moved to node 2. The client retries against the new leader.
+5. **Rebalance cutover.** Later, shard 417 is transferred to node 11 during a rebalance. During the copy, node 7 remains authoritative; at cutover, the controller updates the mapping, watchers fire, and subsequent requests go to node 11. In-flight requests to node 7 are answered or forwarded by the old owner during a short grace window.
+
+<ArchitectureDiagram
+  title="Consensus-backed request routing with ZooKeeper"
+  caption="Nodes register in ZooKeeper; the authoritative shard-to-node table lives there; routers and clients subscribe via watches and route directly to owning nodes."
+  chart={`
+flowchart LR
+  DNS["DNS: bootstrap addresses"] --> ZK["ZooKeeper / etcd: authoritative shard-to-node table"]
+  N1["Node A"] -->|"registers, keeps ephemeral session"| ZK
+  N2["Node B"] -->|"registers"| ZK
+  N3["Node C"] -->|"registers"| ZK
+  C["Shard-aware client"] -->|"watch notification on change"| ZK
+  C -->|"GET user:42 - shard 417 - route directly"| N2
+  RT["Routing tier (mongos-style)"] -->|"subscribes to mapping"| ZK
+  C2["Naive client"] --> RT
+  RT -->|"forwards to owning node"| N3
+`}
+/>
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="Where the routing decision lives determines latency, failure modes, and operational burden."
+  headers={["Approach", "Pros", "Cons", "Real users"]}
+  rows={[
+    ["Any node + forwarding", "Simple clients; no extra tier; cluster self-sufficient", "Extra hop on most requests; every node needs full cluster knowledge; metadata in every node", "Cassandra, Riak (with gossip)"],
+    ["Dedicated routing tier", "Smart routing with dumb clients; tier is stateless and freely scalable; client upgrades decoupled", "Extra hop and tier to operate; routers can become a throughput bottleneck", "MongoDB (mongos), Couchbase (moxi), LinkedIn Espresso (Helix)"],
+    ["Shard-aware client", "Fewest hops and lowest latency; fewer moving parts per request", "Every language needs a smart driver; metadata cache can go stale at cutover; client upgrades roll with app deploys", "Cassandra drivers, memcached clients (Ketama)"],
+    ["Gossip (metadata distribution)", "No external coordination service to run; nodes are peers; survives coordinator loss", "Eventually consistent metadata: transient routing errors and bounded split-brain during membership changes; only safe for weakly consistent data stores", "Cassandra, Riak"],
+  ]}
+/>
+
+The comparison hides a deeper principle: **routing correctness is only as strong as the metadata consistency you can afford**. Consensus-based metadata (ZooKeeper, etcd, Raft) gives you a single authoritative mapping and is effectively mandatory for strongly consistent, single-leader systems, where serving a shard from two nodes simultaneously would corrupt data. Gossip is only acceptable when the data store itself already handles conflicting, divergent states gracefully—which is precisely why the leaderless Dynamo-style systems chose it.
+
+## Real-World Engineering Context
+
+- **ZooKeeper-routed (verified):** HBase and SolrCloud track shard and partition assignment in ZooKeeper; Kafka historically used ZooKeeper for partition metadata before moving metadata into its own Raft-based quorum (KRaft).
+- **Config-server + routing tier (verified):** MongoDB's sharded clusters run config servers (a consensus-backed replica set) that hold the chunk-to-shard mapping, with `mongos` daemons as the stateless routing tier.
+- **Built-in Raft (verified):** Kafka (KRaft), YugabyteDB, TiDB, and ScyllaDB (which moved topology and schema changes onto Raft in 2024) replicate their cluster metadata with their own consensus implementations instead of an external service.
+- **Gossip (verified):** Cassandra and Riak disseminate cluster state via gossip protocols and accept transient inconsistency in the mapping—consistent with their leaderless, quorum-based data model.
+- **etcd beyond databases (verified):** Kubernetes keeps its service registry in etcd; a containerized service is discoverable because etcd—via Raft—holds the authoritative record of which instance runs where.
+
+## Code Example
+
+A shard-aware client skeleton with a watch-refreshed metadata cache:
+
+```ts
+// Routing metadata: shard id -> current owning leader. In production this
+// cache is refreshed by a ZooKeeper/etcd watch, not by polling.
+interface RoutingTable {
+  shardToLeader: Map<number, string>; // shard id -> "host:port"
+  version: number;                    // bumped on every rebalance
+}
+
+async function get(
+  key: string,
+  hash: (k: string) => number,     // stable hash, e.g. Murmur3
+  numShards: number,               // fixed shard count from rebalancing design
+  meta: RoutingTable,              // kept fresh by watch notifications
+  fetcher: (addr: string, key: string) => Promise<string>,
+): Promise<string> {
+  const shard = hash(key) % numShards;
+  const leader = meta.shardToLeader.get(shard);
+  if (!leader) throw new Error(`no routing entry for shard ${shard}`);
+
+  try {
+    return await fetcher(leader, key);
+  } catch (err) {
+    // Stale cache (cutover just happened): force a metadata refresh and
+    // retry once against the new owner. Real drivers also track each
+    // shard's replicas to fail over without waiting for the watch.
+    await refreshRoutingTable(meta); // re-read from the coordination service
+    const retryLeader = meta.shardToLeader.get(shard);
+    if (!retryLeader || retryLeader === leader) throw err;
+    return await fetcher(retryLeader, key);
+  }
+}
+```
+
+Inputs are the key, the sharding parameters, and a watch-maintained routing table; the output is the value from the owning node. Limitations: single retry policy, no replica fallback, and `refreshRoutingTable` stands in for what a real driver implements with ZooKeeper watchers or gossip.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Split-brain coordinators">
+If the component assigning shards to nodes fails over without consensus, two coordinators can briefly coexist, each publishing a different 'authoritative' mapping. Two nodes then believe they own the same shard, and writes to both corrupt the data. This is why the mapping lives in ZooKeeper/etcd/Raft rather than in a plain, replicated config file—the consensus layer is what guarantees a single truth.
+</Warning>
+
+- **Treating routing like stateless load balancing.** A round-robin balancer in front of nodes is fine as an entry point, but it cannot make a shard request land on the owning node; it only changes who does the forwarding. Correctness-bearing routing needs the shard-to-node mapping.
+- **Polling metadata instead of watching it.** A router that re-reads the mapping every 30 seconds serves wrong answers for up to 30 seconds after every rebalance. Watch mechanisms (ZooKeeper watchers, etcd watches) push changes in milliseconds—use them.
+- **Forgetting the bootstrap problem.** Shard-aware clients still need to find the coordination service and first contact addresses; that outermost layer is what DNS is for, precisely because it changes slowly.
+
+## Failure Scenarios
+
+1. **The stale cache cutover.** During a rebalance, shard 417 flips to node 11; a client with an old cache keeps hitting node 7 for another two seconds. If the old owner forwards during a grace window, users see nothing; if it rejects, users see transient errors. Detection: client-side metrics on 'stale mapping' retries. Recovery: always implement forwarding or explicit 'redirect/moved' responses at cutover, plus a single metadata refresh and retry.
+2. **The coordinator outage.** ZooKeeper itself loses quorum (two of five members down). No new assignments can be committed, but the last committed mapping keeps working: routing continues against the frozen metadata. Detection: coordination service health checks. Recovery: keep serving on the frozen mapping while restoring quorum—design nodes to keep serving with last-known-good metadata rather than failing closed.
+3. **The gossip lag storm.** A Cassandra-style cluster replaces a node; gossip takes seconds to converge and different nodes briefly disagree about token ownership. Requests may hit the wrong owner and get routed again, adding load during an already busy membership change. Recovery: rate-limit topology changes, and rely on the leaderless replication machinery (retry on a different replica) to absorb transient misrouting.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Why do HBase, SolrCloud, and MongoDB (via its config servers) keep the shard-to-node assignment in a consensus-based coordination layer rather than simply on the database nodes themselves?"
+  options={[
+    "Because the coordination service is faster at forwarding requests than database nodes",
+    "Because consensus guarantees a single authoritative mapping even during coordinator failover, preventing two nodes from being assigned the same shard simultaneously",
+    "Because ZooKeeper stores shard data replicas for faster recovery",
+    "Because nodes cannot be trusted to store their own metadata reliably",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>The dangerous failure mode in routing metadata is split-brain: two components each believing a different assignment of shards to nodes, and consequently two nodes both accepting writes for the same shard. A consensus-backed store (ZooKeeper with Zab, etcd or Raft) guarantees that even when the coordinator role fails over, at most one authoritative mapping exists at any time. Speed of forwarding (A) is not a coordination concern; ZooKeeper never holds shard <em>data</em> (C), only the mapping; and nodes are perfectly capable of storing metadata (D)—the problem is agreement, not storage.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You are choosing a routing architecture for two systems: (1) a strongly consistent, single-leader financial ledger database; (2) a leaderless, Dynamo-style product catalog with quorum reads. For each, choose between consensus-backed routing metadata and gossip-based metadata, and justify the difference."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Ledger (consensus-backed):</strong> a single-leader system must never have two nodes both acting as owner/leader of a shard—divergent writes would corrupt financial data. The shard-to-node (and leader) mapping must be linearizable during failover, which is exactly what ZooKeeper/etcd/Raft provide. A gossip window with two competing opinions about who owns shard 417 is unacceptable.</p>
+    <p><strong>Catalog (gossip acceptable):</strong> the leaderless model already tolerates transient divergence: quorum reads, read repair, and last-write-win merge handle replicas that briefly disagree. A short-lived routing inconsistency during membership changes produces an occasional extra hop, a retry, or a stale read—absorbed by the same machinery. Gossip buys operational simplicity (no coordination ensemble) at a price this system can already afford, which is precisely why Cassandra and Riak chose it.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="A teammate proposes eliminating the routing tier: 'We will embed the shard-to-node mapping in every client library and have clients connect directly to owning nodes.' Give two arguments for the proposal and two risks it creates."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Arguments for:</strong> (1) Latency—requests take one network hop instead of two, removing both the routing-tier hop and its queueing. (2) Operational simplicity—no routing tier to scale, deploy, or babysit; fewer stateless components to secure.</p>
+    <p><strong>Risks:</strong> (1) Client sprawl—every language and framework needs a smart driver, and metadata logic (watch subscriptions, cutover retry, replica fallback) must be reimplemented and version-tested everywhere, with upgrades tied to application deploy cycles. (2) Staleness at cutover—clients hold caches, and a rebalance can leave them briefly routing to the wrong node; without graceful forwarding or an aggressive watch-and-retry policy, users see errors the routing tier would have hidden.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Request routing for sharded databases is stateful service discovery: unlike stateless services, only the node owning the requested shard can answer, so the router must know both the key-to-shard mapping (static) and the shard-to-node mapping (dynamic).",
+    "Three architectures: any node with forwarding, a dedicated stateless routing tier (mongos, moxi), or shard-aware clients connecting directly—trading latency against client complexity and operational footprint.",
+    "The hard problem is agreement on the mapping: a single coordinator invites split-brain during failover, so production systems store the authoritative shard-to-node table in a consensus layer (ZooKeeper, etcd, or built-in Raft) and push changes to routers via watches.",
+    "Gossip-based metadata (Cassandra, Riak) trades transient, bounded split-brain for operational autonomy—it is viable only where the data store itself already tolerates divergence, as leaderless quorum systems do.",
+    "Bootstrap addresses change slowly and belong in DNS; shard assignments change fast and belong behind watch notifications—separating the two layers keeps each mechanism simple.",
+    "Design for stale caches: at every cutover, some router is momentarily out of date, so the system needs forwarding, explicit redirect responses, or refresh-and-retry to make staleness invisible rather than fatal.",
+  ]}
+/>

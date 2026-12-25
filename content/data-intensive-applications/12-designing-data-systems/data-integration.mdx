@@ -1,0 +1,305 @@
+---
+title: "Data Integration: Combining Specialized Tools with Derived Data"
+description: "Why no single data system serves every access pattern, how a system of record plus change data capture keeps many derived representations consistent, where total ordering breaks down at scale, and how the lambda and kappa architectures combine batch and stream processing."
+module: "12-designing-data-systems"
+order: 1
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["batch-processing-foundations", "databases-and-streams", "stream-processing-fundamentals"]
+tags: ["data-integration", "derived-data", "lambda-architecture", "kappa-architecture", "change-data-capture", "dataflow"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why complex applications inevitably combine several specialized data systems, and why a single "general-purpose" product cannot serve every access pattern well.
+- Distinguish a **system of record** from **derived data**, and design a dataflow in which every derived representation (search index, cache, warehouse, model) is updated from a single ordered log rather than by application dual writes.
+- Compare log-based derived data with distributed transactions as two approaches to keeping systems consistent, and articulate the trade-off in timeliness guarantees.
+- Describe the limits of total ordering at scale (single-leader throughput, multi-datacenter deployments, microservices, offline clients) and the causality problems that arise when ordering is lost.
+- Analyze the lambda architecture — its batch layer, speed layer, and serving layer — why it fell out of favor, and the three features a stream-only (kappa) system needs to replace it.
+- Treat organizational dataflow as a data-management problem: keeping systems in sync is a dataflow question, not a team-by-team integration project.
+
+## Introduction
+
+A recurring theme of this course is that for any given data problem there are several viable solutions, each tuned for different circumstances. [Log-structured storage engines](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines), [B-trees](/courses/data-intensive-applications/03-storage-and-retrieval/b-trees), and [column stores](/courses/data-intensive-applications/03-storage-and-retrieval/column-oriented-storage) each win on different workloads; single-leader, multi-leader, and leaderless replication each shine in different deployments. A software product must pick one approach and optimize it. This is not laziness on the vendors' part — it is genuinely hard to make even one code path robust and fast, and a product that tries to satisfy every use case ends up doing none of them well.
+
+Real applications, however, rarely have a single access pattern. The same product data needs transactional writes, keyword search, analytical aggregation, caching for the UI, and input to a recommendation model. No one product serves all of those well, so you inevitably end up cobbling together several pieces of software — and a new problem appears: getting data into all the right places, in the right forms, and keeping the copies consistent when faults happen. That problem is **data integration**, and it is the subject of this lesson.
+
+The lesson builds on the machinery of [change data capture and event logs](/courses/data-intensive-applications/11-stream-processing/databases-and-streams) and on the [batch](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations) and [stream](/courses/data-intensive-applications/11-stream-processing/stream-processing-fundamentals) processing models. Its central claim: designate one system as the system of record, funnel all writes through it, derive every other representation from the resulting log — and treat the whole organization's dataflow as one large, loosely coupled derivation pipeline.
+
+## The Problem Before the Solution
+
+Imagine an e-commerce product catalog. The catalog data must support at least five access patterns:
+
+1. **Transactional updates** — merchants editing titles, prices, and stock levels (an OLTP workload, well served by a row store).
+2. **Keyword search** — customers typing free-text queries like "waterproof hiking boots" (an information-retrieval workload, well served by an inverted index such as Elasticsearch).
+3. **Analytics** — the merchandising team computing weekly sales rollups (a column-oriented warehouse workload).
+4. **Personalized recommendations** — a machine learning model trained on purchase history.
+5. **A read-through cache** in front of the product page for tail-latency protection.
+
+A tempting shortcut is to have the application write to whichever systems are involved, at the moment of change. The product service updates PostgreSQL, then calls the Elasticsearch indexing API, then invalidates the cache. This is the **dual write** pattern, and it is a well-known source of permanent inconsistency. Suppose two clients concurrently rename the same product: client A sends `name = "Trail Shoe v2"` and client B sends `name = "Trail Runner v2"`. The database may apply A-then-B, while the search index — because the two writes traveled over independent network paths with independent retry logic — applies B-then-A. Now the database says one thing and the search index says another, and *nothing in either system can detect the disagreement*. The database is not "in charge" of the ordering, and neither is the index; each made its own arbitrary decision about concurrent events.
+
+Worse, if the application writes to the database and then crashes before writing to the index, the index is silently missing a change with no record that anything went wrong. As the number of representations grows — database, index, cache, warehouse, model, notification feeds — the number of pairwise synchronization paths grows quadratically, each one a custom code path with its own partial-failure behavior. The rest of this lesson is about replacing this tangle with a single ordered flow of data.
+
+## First-Principles Explanation
+
+### Systems of Record and Derived Data
+
+The first move is to be explicit about inputs and outputs. Ask of every copy of the data: **where is this written first, and which representations are derived from which sources?**
+
+- A **system of record** (also called a source of truth) is where data is written first, by user intent. It holds the authoritative version.
+- **Derived data** is everything recomputable from the system of record: search indexes, caches, materialized views, denormalized tables, trained models, rollup metrics. If a derived dataset is lost, you can rebuild it by reprocessing the source; losing the system of record is unrecoverable.
+
+Derived data is not a new idea — a [secondary index](/courses/data-intensive-applications/03-storage-and-retrieval/secondary-and-multicolumn-indexes) inside a database is derived data, maintained by the database itself. Data integration is about maintaining the *same kinds of derived views* across *different* products.
+
+### One Ordered Log, Many Derived Views
+
+The fix for the dual-write problem is structural: allow writes to enter through **exactly one system**, and let every other representation be derived from the changes that system emits. Concretely, with change data capture:
+
+1. All product edits are written to PostgreSQL, the system of record.
+2. The database's commit log is captured (via CDC) into an ordered event stream.
+3. Each consumer — the Elasticsearch indexer, the cache invalidator, the warehouse loader, the recommendation trainer — applies the events **in the same order**.
+
+Because every consumer processes the same events in the same order, they make the same decisions about concurrent writes; they cannot drift into the contradictory states of the dual-write world. And because the update is deterministic and idempotent (applying the same event twice has no additional effect — see [idempotent fault tolerance](/courses/data-intensive-applications/11-stream-processing/stream-fault-tolerance-and-exactly-once)), recovery from faults is easy: rewind and replay. This is an application of the state machine replication idea behind [consensus](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-algorithms): agree on an operation order once, and deterministic processing makes every replica converge.
+
+Whether the log comes from CDC over an existing database or from event sourcing is a secondary choice. What matters is the principle: **decide on a total order of writes in one place, and derive everything downstream from it.**
+
+### Derived Data versus Distributed Transactions
+
+The textbook alternative for keeping multiple systems consistent is a [distributed transaction](/courses/data-intensive-applications/09-consistency-and-consensus/distributed-transactions-and-two-phase-commit): update the database and the search index atomically, or not at all. The two approaches reach for similar goals by different means:
+
+- **Distributed transactions** order writes with locks and guarantee atomic commit across participants. When they commit, you can immediately read your own writes.
+- **Log-based derived data** orders writes with a log and guarantees eventual consistency through deterministic retry and idempotence. Derived systems update *asynchronously*, so a read immediately after a write may return stale data.
+
+XA-style distributed transactions have poor fault-tolerance and performance characteristics — a fault in any participant aborts the whole transaction, which *spreads* failures rather than containing them. In the absence of a widely adopted, well-engineered cross-system transaction protocol, log-based derivation is the most practical integration mechanism — but be honest about the cost: you give up the read-your-writes guarantee on the derived systems unless you build compensating mechanisms (the next lesson in this module, [aiming for correctness](/courses/data-intensive-applications/12-designing-data-systems/aiming-for-correctness), returns to this).
+
+### The Limits of Total Ordering
+
+A single totally ordered log is feasible while the whole event stream fits through one leader node — which is exactly what [single-leader replication](/courses/data-intensive-applications/05-replication/single-leader-replication) does. As systems grow, the assumption breaks:
+
+- **Throughput beyond one node** forces you to shard the log; the relative order of events in two shards is undefined.
+- **Multi-region deployments** place a leader in each datacenter to avoid synchronous cross-continent coordination, so events originating in two datacenters have no defined order (the multi-leader problem from [replication lag](/courses/data-intensive-applications/05-replication/replication-lag-and-consistency-guarantees)).
+- **Microservice architectures** give each service its own durable state; events originating in different services have no shared order.
+- **Offline-capable clients** update local state immediately and sync later, so client and server routinely see events in different orders.
+
+Total order broadcast is formally equivalent to consensus, and consensus algorithms are built for a single leader's throughput. When you cannot have a total order, you need at least to capture **causality** — which events depend on which. Consider a social network where a user unfriends someone and then posts a message complaining about the ex-partner. The user's intent is causal: the complaint was sent *after* the unfriend, so the ex should not be notified of the message. But friendship state lives in one service and messages in another; if the notification service processes the message event before the unfriend event, the ex gets notified. Partial mitigations exist — logical timestamps that order events without coordination, or recording "the state the user saw" as an identifiable event that later events can reference — but there is no complete, simple answer yet, and the question of how to capture causality across services remains an open design problem.
+
+### Batch and Stream Processing as the Integration Tools
+
+Given a system of record and a log, batch and stream processors are the workhorses that derive everything else. Their outputs are the derived datasets listed earlier: search indexes, materialized views, recommendation models, aggregate metrics. The two models share a functional flavor — deterministic operators over immutable inputs, with append-only outputs — and differ in one fundamental way: stream inputs are unbounded, batch inputs are finite.
+
+The two models complement each other for **maintaining derived state**:
+
+- **Stream processing** reflects input changes in derived views with low delay — the index updates seconds after the database commit.
+- **Batch processing** reprocesses accumulated history to derive *new* views — or to rebuild a view after the derivation logic changes.
+
+Reprocessing is the underrated superpower. Without it, schema evolution is limited to additive changes (a new optional field, a new record type). With it, you can restructure a dataset into a completely different model: build the new view alongside the old one as two independently derived projections of the same source, shift a small percentage of traffic to the new view, validate performance and correctness, ramp up gradually, and finally drop the old view. Every stage is reversible — you always have a working system to fall back to, which is precisely what makes aggressive evolution safe. (Nineteenth-century railways performed the same trick physically: after England standardized the rail gauge in 1846, lines were converted to dual-gauge track so both old and new trains could run during the years-long migration — reprocessing the fleet one track at a time.)
+
+### The Lambda Architecture
+
+If streams handle recent events and batches reprocess history, how do you combine them? The **lambda architecture** was an influential early answer, and it deserves study both for what it got right and for why it has fallen out of use.
+
+The core idea: record all incoming data as immutable events in an ever-growing dataset. From these events, derive read-optimized views using **two parallel systems**:
+
+- A **speed layer** (a stream processor such as Storm) consumes events as they arrive and quickly produces an *approximate* update to the view.
+- A **batch layer** (a batch processor such as MapReduce) periodically consumes the same events and produces a *corrected* version of the view, on the theory that batch processing is simpler and therefore less bug-prone than stream processing.
+- A **serving layer** merges the batch view with the stream increments when answering user queries.
+
+The lambda architecture popularized exactly the right primitives — immutable events, derived views, reprocessing on demand — and shaped a generation of data systems. But it has serious practical problems:
+
+1. **Two codebases.** The same business logic must be implemented and maintained in both a batch framework and a stream framework. Libraries such as Summingbird papered over the difference, but debugging, tuning, and operating two different systems remained permanent overhead.
+2. **Merging is hard.** Reconciling batch and stream outputs is easy for a simple aggregation over a fixed window, and genuinely difficult for views built from joins, sessionization, or anything that is not a tidy time series.
+3. **Incrementalization defeats simplicity.** Reprocessing the full history every time is too expensive on large datasets, so the batch layer is set up to process hourly increments — which reintroduces stragglers, window-boundary problems, and all the complexity the batch layer was supposed to avoid.
+
+### The Kappa Architecture: Stream-Only
+
+The **kappa architecture** is the realization that you can get the benefits of the lambda architecture without running two systems, provided the stream processing system itself can do the batch system's job. Recent stream processors can, and the recipe is:
+
+1. **Replayability.** The system can reprocess historical events through the same engine that handles live events. Log-based message brokers retain messages and replay them on demand; some stream processors can also read input directly from a distributed filesystem or object store.
+2. **Exactly-once semantics.** Even when faults occur, the output is the same as if they had not — the mechanism covered in [stream fault tolerance](/courses/data-intensive-applications/11-stream-processing/stream-fault-tolerance-and-exactly-once), including discarding the partial outputs of failed tasks.
+3. **Event-time windowing.** Windows are defined by when events happened, not when the processor sees them — processing time is meaningless when replaying history. Frameworks like Apache Beam expose exactly this model, runnable on engines such as Flink or Google Cloud Dataflow.
+
+With those three features, "reprocess the historical dataset" becomes "replay the log from the beginning through the same code," and the batch layer disappears. The philosophy generalizes to how a whole organization should treat data: one log of record, deterministic derivations from it, and the freedom to re-derive at will. (The system-design course covers the message-delivery side of these guarantees in its [delivery guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees) and [Kafka and RabbitMQ](/courses/system-design/06-event-driven-architecture/kafka-and-rabbitmq) lessons.)
+
+### Keeping Systems in Sync as an Organizational Dataflow Problem
+
+Zoom out to a whole engineering organization and the same picture appears at company scale: dozens of services, each owning some state, each needing data from the others. The integration question — who writes what, where, and in what order — is a *dataflow* question, not a question of team organization. Concretely:
+
+- Treating each team's export as a derived view of a designated system of record makes cross-team dependencies explicit and testable: the consumer's data is only as fresh as its position in the log.
+- Asynchronous event streams contain faults locally. If one team's consumer is slow or broken, the log buffers; producers and other consumers continue, and the faulty consumer catches up after it is fixed. A web of synchronous cross-service writes does the opposite: one participant's failure blocks everyone, exactly as distributed transactions do.
+- Event logs give teams a stable, well-defined interface that is powerful enough to carry ordering and durability guarantees yet generic enough to apply to almost any data. Different teams can develop, deploy, and evolve their consumers independently — the human-level version of loose coupling.
+
+This is the organizational payoff of everything in this lesson: *synchronization between systems stops being an application feature and becomes a property of the dataflow architecture.*
+
+## Practical Worked Examples
+
+### Worked Example: Cost of Rebuilding a Derived View
+
+<Calculation title="Reprocessing a Search Index from 90 Days of Events" summary="Replay cost arithmetic for deriving a new view over an existing log">
+Source event rate: 50,000 events per second, sustained.
+Retention of the event log: 90 days of events.
+
+1) Total events to replay:
+   90 days x 86,400 seconds/day = 7,776,000 seconds
+   7,776,000 s x 50,000 events/s = 388,800,000,000 events (about 389 billion)
+
+2) Replay throughput per stream processor worker: 20,000 events/s.
+   With 100 workers: 100 x 20,000 = 2,000,000 events/s.
+
+3) Wall-clock time to rebuild the view:
+   388,800,000,000 / 2,000,000 = 194,400 seconds
+   194,400 s / 3,600 = 54 hours (about 2.25 days)
+
+4) Conclusion: with replayable logs and a deterministic
+   derivation, a completely restructured search index is a
+   54-hour batch job on 100 workers -- expensive, but fully
+   automated, reversible, and requiring no downtime, since the
+   old view keeps serving queries until the new one is ready.
+</Calculation>
+
+### Worked Example: Where the Total Order Ends
+
+<WorkedExample title="A Causal Violation Across Two Logs">
+A social product stores friendship edges in service A (its own log) and messages in service B (its own log). At 10:00:00.000, user U unfriends user V through service A. At 10:00:02.500, user U posts a message visible to friends through service B. The notification system consumes both logs, but they are *separate* logs with no defined relative order — this is exactly the "microservices" limit of total ordering.
+
+If the notification service happens to process the message event (from log B) before the unfriend event (from log A), it evaluates "is V a friend of U?" using stale state, concludes yes, and pushes a notification to V — the one person U specifically excluded. The error is not a bug in any single component: every system behaved correctly according to its own log. The failure is in the architecture, which failed to capture the causal dependency between the two events. Logging the state the user saw (the friend list version U acted on) as an identifiable event, and having the message event reference it, is one starting point for a fix.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Let us walk an end-to-end dataflow for the product catalog, replacing dual writes with a single ordered log, and see where lambda-style thinking would fit.
+
+<ArchitectureDiagram
+  title="From System of Record to Derived Views via Change Data Capture"
+  caption="All writes enter through the system of record; a CDC stream fans out to consumers that maintain each derived representation in the same order."
+>
+```mermaid
+flowchart LR
+  M["Merchant edit UI"] --> API["Catalog API"]
+  API --> DB["PostgreSQL - system of record"]
+  DB --> CDC["CDC - change log in commit order"]
+  CDC --> SI["Search index - Elasticsearch"]
+  CDC --> CA["Product page cache"]
+  CDC --> WH["Warehouse - batch rollups"]
+  CDC --> ML["Recommendation model trainer"]
+  SI --> Q["Shopper keyword query"]
+```
+</ArchitectureDiagram>
+
+1. **Designate the system of record.** The product catalog lives in PostgreSQL; it is the only system the application writes to. There is exactly one way new data enters the organization.
+2. **Capture changes as an ordered log.** CDC tails the database's write-ahead log and publishes every committed change to a log-based broker in commit order.
+3. **Derive each representation independently.** The search indexer, cache invalidator, warehouse loader, and model trainer each consume the log at their own pace. Slow consumers do not block the others; the log buffers.
+4. **Handle concurrent writes once.** The order decided by the database's commit log is the order every consumer applies. The dual-write inconsistency is structurally impossible.
+5. **Evolve by reprocessing.** To change the index mapping or restructure the warehouse schema, run a new derivation over the retained log (the 54-hour rebuild above), verify it against the old view, ramp traffic gradually, then retire the old view.
+6. **If a consumer needs history plus live events** — the lambda problem — replay the log through the same stream processor rather than maintaining a separate batch pipeline: replayability, exactly-once semantics, and event-time windows make one engine sufficient.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Three ways to keep multiple data systems consistent, compared on the axes that matter in production."
+  headers={["Dimension", "Dual Writes (per-app writes)", "Distributed Transactions", "Log-Based Derived Data"]}
+  rows={[
+    ["Consistency mechanism", "None - each pair of systems relies on app code", "Atomic commit with locks across systems", "Single ordered log plus deterministic, idempotent consumers"],
+    ["Failure behavior", "Silent divergence - undetectable by either system", "Any participant failure aborts all - failures spread", "Log buffers; faulty consumer catches up - faults contained"],
+    ["Freshness of derived views", "Immediate but unreliable", "Immediate and reliable", "Asynchronous - eventually consistent by default"],
+    ["Cross-technology feasibility", "Works with anything", "Needs XA-like support in every system - rarely practical", "Needs only a log and idempotent consumers"],
+    ["Operational complexity", "N x N pairwise code paths", "Coordinator operation, in-doubt transactions", "One log to operate, plus independent consumers"],
+    ["Recovery story", "Manual repair of drifted data", "Rollback semantics well defined", "Rewind and replay the log"]
+  ]}
+/>
+
+The table's last column is the recommendation of this lesson, with one honest caveat: giving up synchronous freshness is a real cost. If users must read their own writes on a derived system, you need application-level measures (version waits, read-your-writes routing), which is exactly where the [correctness lesson](/courses/data-intensive-applications/12-designing-data-systems/aiming-for-correctness) picks up.
+
+## Real-World Engineering Context
+
+- **Verified — Kafka and Debezium:** Kafka's log-based broker with retained, replayable partitions is the dominant backbone of derived-data pipelines, and its wire protocol has become a de facto standard for event streams. Debezium extracts ordered change streams from PostgreSQL, MySQL, and other databases via their replication logs, making CDC practical without application changes.
+- **Verified — Spark and Flink converge:** Spark performs stream processing over a batch engine (micro-batches); Flink performs batch processing over a stream engine. The batch/stream distinction of the lambda era has blurred into unified engines, which is the kappa thesis playing out in mainstream tooling.
+- **Verified — Apache Beam and Dataflow:** Beam's programming model (event-time windows, triggers, watermarks) runs on Flink or Google Cloud Dataflow, and was designed explicitly so the same code processes live streams and historical replays.
+- **Verified — gradual migration at scale:** Stripe's online migrations and Spotify's event-delivery migration both publicly documented the run-both-views-side-by-side, ramp-gradually, then-drop-the-old-view technique described in this lesson.
+- **Hypothetical teaching example:** the product-catalog pipeline in this lesson is invented to make the mechanics concrete; substitute any multi-representation dataset you operate.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Dual writes look harmless in dev and corrupt data in production">
+When concurrency is low and the network is healthy, "write to the database, then write to the index" works essentially every time. The failure mode — two systems independently ordering concurrent writes, or a crash between the two writes — appears only under load and partial failure, precisely when it is hardest to diagnose. The disagreement is *silent*: neither system records that they diverged. If you take one rule from this lesson, make it this: the application should write to exactly one system.
+</Warning>
+
+<Warning title="Treating the lambda architecture as current best practice">
+The lambda architecture was historically important — it legitimized immutable event logs and reprocessing — but maintaining two implementations of every derivation, plus the merge logic between them, is a permanent tax. Before adopting it, check whether your stream platform can replay history with exactly-once semantics and event-time windows; if it can, the kappa-style single pipeline is simpler to build and to operate.
+</Warning>
+
+- **Assuming a total order exists because you have a log.** A single log topic is ordered; a *sharded* log is only ordered within each shard, and events across shards, regions, or services have no defined relative order. Causality must be captured explicitly or you inherit the ex-partner notification bug.
+- **Confusing "eventually consistent" with "correct eventually."** Replay-based recovery converges only if derivations are *deterministic and idempotent*. A consumer that applies events non-deterministically (say, calling a nondeterministic ranking API mid-derivation) cannot be repaired by replay.
+- **Believing one tool will finally be enough.** Every product — even a "general-purpose" database — is designed for a particular usage pattern. Data integration is not a transitional problem that better products will eliminate; it is a permanent consequence of diverse access patterns.
+
+## Failure Scenarios
+
+1. **Drifted search index (dual-write residue).** A legacy code path still writes to Elasticsearch directly alongside the CDC pipeline; a slow CDC consumer and a fast direct write produce an index that flickers between old and new values. *Detection:* count unexplained out-of-order updates at the index; compare index contents against a re-derived view. *Recovery:* remove the direct path, replay the log section over the affected documents, and add an invariant check that the index is a pure function of the log.
+2. **Lost causality across services.** The unfriend-then-message scenario occurs in production, notifying an excluded user. *Detection:* user reports plus audit of notification decisions against both logs. *Recovery:* apologize, and record "state the user saw" events so later events can reference them — then test notification decisions against the referenced version.
+3. **Stale derived view after a consumer falls behind.** A deploy leaves the cache invalidator stopped for six hours; the log buffers everything, so no data is lost, but the cache serves six-hour-old prices that whole time. *Detection:* consumer lag metrics with alerts on age-of-last-processed-event, not just on error counts. *Recovery:* the consumer catches up by replaying; the incident is a timeliness breach, not an integrity breach — a distinction formalized in the next lesson.
+4. **Un-replayable log.** A team runs a "streaming" pipeline off a broker configured with 24-hour retention to save disk, then needs to rebuild a derived view after a logic bug is discovered three weeks later — and discovers the source events no longer exist anywhere. *Detection:* retention audit before trusting replay as a recovery mechanism. *Recovery:* re-derive from the system of record snapshots where possible; going forward, size retention to the longest plausible rebuild plus margin, or archive the log to object storage.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An application updates its primary database and then, in the same request handler, sends an indexing request to a separate search service. Under load, the database and the search index occasionally end up with different values for the same record. What is the root cause?"
+  options={[
+    "The search service is too slow and needs more capacity",
+    "The two systems see concurrent writes in different orders because neither is in charge of ordering - the dual-write problem",
+    "The database is using a weak isolation level, so its own writes are corrupted",
+    "The search index is eventually consistent, so this is expected and harmless",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> With the application writing to both systems independently, there is no single authority deciding the order of concurrent writes. Two clients can submit conflicting updates that the database applies in one order and the search service in another — each system is individually correct, but they diverge permanently and silently. Capacity problems (A) would cause latency or errors, not ordered divergence. Isolation level (C) concerns concurrent transactions <em>within</em> the database. Eventual consistency (D) describes temporary staleness that resolves by waiting; dual-write divergence never resolves on its own.</p>
+    <p>The fix is structural, not operational: write only to the system of record, and derive the search index from its change log so every consumer applies the same order.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="The lambda architecture runs a batch layer and a speed layer over the same events. Name the three capabilities a stream processing system needs in order to collapse the two layers into one (the kappa approach), and explain why each is necessary."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A kappa-style system replaces the batch layer by replaying history through the stream processor, which requires:</p>
+    <ul>
+      <li><strong>Replayability of the log:</strong> the broker must retain and re-deliver historical messages so the processor can re-derive views from arbitrary points in the past. Without it, there is nothing for the "batch" pass to read.</li>
+      <li><strong>Exactly-once semantics:</strong> when the processor faults during a replay, it must discard partial outputs and re-apply events so the result equals a fault-free run. Otherwise replays — like batch reruns — would corrupt derived state with duplicates.</li>
+      <li><strong>Event-time windowing:</strong> windows must be defined by event timestamps, not processing time, because processing time is meaningless when the "current" events are months old during a replay.</li>
+    </ul>
+    <p>With all three, "reprocess history" and "process live events" become the same operation, and the second codebase — the permanent cost of the lambda architecture — disappears.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your company has 40 microservices, each with its own database, and teams frequently need each other's data. Today, services call each other's REST APIs synchronously to fetch or update shared data, and a cross-service outage last quarter cascaded across 11 services. Propose how derived data thinking changes this architecture, and name one guarantee you must warn stakeholders they lose."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>The redesign:</strong> for each dataset, designate one owning service as the system of record. Every other service that needs the data consumes the owner's change stream and maintains its own local derived copy, updated by a deterministic consumer. Cross-service reads become local database reads; cross-service synchronous writes disappear in favor of appending to the owner's log. The asynchronous log buffers when a consumer is slow or down, so one service's outage no longer blocks eleven others — faults are contained instead of amplified.</p>
+    <p><strong>The lost guarantee:</strong> freshness. Derived copies update asynchronously, so a service may read a slightly stale version of another service's data. If a user must see their own write reflected immediately across services, you need explicit measures (routing the read to the system of record for that user's recent writes, or waiting on the log) — the timeliness-versus-integrity distinction that the next lesson develops.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "No single data system serves every access pattern well, so real applications inevitably combine specialized tools - and data integration (getting data to the right places in the right forms, consistently) becomes a first-class architecture problem.",
+    "The dual-write pattern - an application writing to several systems in one request - lets concurrent writes be ordered differently by each system, causing permanent, silent divergence. Write to exactly one system of record instead.",
+    "Designate one system of record, capture its changes as an ordered log, and derive every other representation (index, cache, warehouse, model) as deterministic, idempotent consumers of that log. All consumers then agree on the order of events and can recover by replay.",
+    "Log-based derivation trades away the immediate read-your-writes freshness that distributed transactions provide, in exchange for loose coupling, contained failures, and far better practical feasibility across heterogeneous systems.",
+    "Total ordering has limits at scale: sharded logs, multi-datacenter leaders, microservices, and offline clients all leave pairs of events with no defined order, so causal dependencies must be captured explicitly or they will be violated.",
+    "The lambda architecture (parallel batch + speed layers) popularized immutable events and reprocessing but taxes you with two codebases and a hard merge; a kappa-style single stream processor needs replayability, exactly-once semantics, and event-time windows to do both jobs.",
+    "Reprocessing history enables safe, gradual evolution: run old and new derived views side by side, ramp traffic, and keep every step reversible - treating a whole organization's dataflow like one large database."
+  ]}
+/>

@@ -1,0 +1,256 @@
+---
+title: "Comparing B-Trees and LSM-Trees: Write, Read, and Space Amplification"
+description: "Quantify write amplification, read amplification, and space amplification for a concrete workload on both engine families, understand compaction spikes and backpressure, and learn when each design wins in production."
+module: "03-storage-and-retrieval"
+order: 3
+difficulty: "advanced"
+readingTime: 18
+prerequisites: ["log-structured-storage-engines", "b-trees", "describing-performance-and-percentiles"]
+tags: ["storage-engines", "lsm-tree", "b-tree", "write-amplification", "read-amplification", "space-amplification", "compaction", "capacity-planning"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Define write, read, and space amplification, and compute all three for a concrete workload on both a B-tree and an LSM-tree configuration.
+- Explain why a benchmark against an empty database is misleading, and why amplification only becomes visible once the dataset reaches steady state.
+- Diagnose compaction spikes, backpressure stalls, and the disk-bandwidth budget shared between foreground writes and background merges.
+- Choose between engine families for a given workload profile, with awareness of real systems (RocksDB-style versus InnoDB-style) and hybrid designs.
+
+## Introduction
+
+The previous two lessons built the two dominant OLTP storage engines: [LSM-trees](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines), which append immutable sorted segments and merge them in the background, and [B-trees](/courses/data-intensive-applications/03-storage-and-retrieval/b-trees), which overwrite fixed-size pages in place. The folk summary—"LSM-trees are faster for writes, B-trees are faster for reads"—is a reasonable starting point, but it hides the quantities that actually drive engine selection: how many bytes reach the disk per logical byte written, how many pages or segments a read must touch, and how much extra disk the engine needs beyond the logical data size. Benchmarks are notoriously sensitive to workload details, so the only defensible way to choose is to model those three numbers for *your* workload, then verify empirically at steady state.
+
+## The Problem Before the Solution
+
+You run a user-activity service: 100 million user profiles, each record 128 bytes (key plus a small JSON blob), 12.8 GB of logical data. Traffic is 20,000 profile updates per second—2.56 MB/s of logical writes—mostly overwriting existing keys at random. The database runs on one NVMe SSD that sustains about 500 MB/s of writes. The write rate is projected to triple next year.
+
+Two teams propose engines: one B-tree-based (8 KiB pages, WAL, 4 GB buffer pool) and one LSM-based (leveled compaction, size ratio 10, 64 MB memtable). Both prototype systems benchmark at a blistering 100,000+ writes per second for the first hour. Three weeks into production, the LSM deployment starts throwing disk-space alerts and its p99 write latency triples; the B-tree deployment holds steady but its disk writes are 60× its logical ingest rate. Nobody can explain either observation, because nobody modeled amplification. This lesson builds the model that explains both.
+
+## First-Principles Explanation
+
+### The three amplifications
+
+- **Write amplification (WA)** = total bytes written to disk divided by the bytes you would write with a bare append-only log and no index. Equivalently, the multiplier between logical and physical write volume.
+- **Read amplification (RA)** = the number of pages, blocks, or segments a read must consult. For point reads this is page count; for range queries, add the per-segment overhead of merging.
+- **Space amplification (SA)** = physical bytes occupied on disk divided by logical data size.
+
+Each engine's design mechanically produces its amplification profile, so we can compute rather than guess.
+
+### Where B-tree write amplification comes from
+
+A B-tree writes every piece of data at least twice: once to the WAL, and once to the tree page itself. The page write is the killer for small records: the engine must write an entire page (8 KiB) even if a single 128-byte record inside it changed, because the page is the unit of I/O and recovery. For our 128-byte record:
+
+<Calculation title="B-tree write amplification, cold-page worst case" summary="One 128-byte update rewrites an 8 KiB page plus a WAL record, about 65x">
+Per update (worst case, each update lands on a cold, unbuffered page):
+  WAL record: about 128 bytes (record plus log header)
+  Page rewrite: 8,192 bytes (the whole 8 KiB page)
+  Total physical: 128 + 8,192 = 8,320 bytes per 128 logical bytes
+
+Write amplification = 8,320 / 128 = 65x
+
+Physical write rate at 20,000 updates/s:
+  20,000 x 8,320 B = 166 MB/s, one third of the 500 MB/s disk
+</Calculation>
+
+Two real-world effects pull this down. Dirty pages are buffered in the pool and written back once per checkpoint no matter how many updates landed in them, so a hot working set that fits in the buffer pool can approach the WAL-only floor of about 1x to 2x. Group commit batches many WAL records into one fsync. But the worst case is the right one for capacity planning: random updates spread across a dataset larger than memory touch cold pages, and that is exactly our workload's shape.
+
+### Where LSM write amplification comes from
+
+An LSM-tree also writes each record multiple times: once to the WAL, once when the memtable is flushed to an SSTable, and then again every time the record participates in a compaction. The compaction term is governed by the size ratio between levels, conventionally called T. In leveled compaction with T = 10, merging one SSTable into the next level rewrites that SSTable's data along with roughly T overlapping target SSTables' worth of existing data; amortized across the steady stream, each byte is rewritten on the order of T times per level it passes through. With our 12.8 GB dataset arranged as three levels above the memtable (roughly 128 MB, 1.28 GB, and 12.8 GB):
+
+<Calculation title="LSM write amplification, leveled with T = 10" summary="WAL and flush cost 2x; compaction adds about 10x per level, for roughly 32x total">
+Cost per record write:
+  WAL append: 128 bytes  (1x)
+  Memtable flush to L0 SSTable: 128 bytes  (1x)
+  Compaction through 3 levels, about T = 10 rewrites per level:
+    3 x 10 = 30x
+  Total: 1 + 1 + 30 = 32x
+
+Physical write rate at 20,000 updates/s:
+  2.56 MB/s logical x 32 = about 82 MB/s, one sixth of the 500 MB/s disk
+</Calculation>
+
+This is a first-order model, not a constant: real configurations and workloads commonly measure anywhere from 20x to 40x for leveled compaction. Switch to size-tiered compaction and the arithmetic changes character—entries are rewritten about once per tier rather than T times per level, so with four tiers the total lands nearer 6x—but the price appears in space and read amplification instead, as we will see. The general lesson holds: **WA is a function of your configuration knobs, not a property of the engine family.**
+
+Notice the comparison for our workload: LSM's 32x versus B-tree's 65x. The LSM advantage comes from never paying a full-page write for a small change and from compressing blocks, and it is why LSM engines sustain higher write throughput for small records. But the gap is a factor of two, not an order of magnitude, and it inverts for workloads with large records: at 4 KiB records the B-tree's page penalty nearly vanishes (a page holds one or two records), pushing its WA toward 2-3x while the LSM's compaction cost is unchanged.
+
+### Read amplification: predictable versus probabilistic
+
+A B-tree point read costs exactly the tree depth—3 to 4 pages for our 100 million keys—and the upper levels sit in cache, so the typical disk cost is one leaf page. The cost is the same whether the key is hot, cold, or absent, and whether the tree was written one minute or one year ago. This *predictability* is a feature: read latency variance is low.
+
+An LSM point read must check the memtable, then probe each segment from newest to oldest. Bloom filters usually turn those probes into a few in-memory bit tests, but a key last written long ago may live in a low level, and a nonexistent key must be checked against every segment (with about 1% false positives each if the filters are sized as in the previous lesson). Range queries are worse: a B-tree walks linked leaves in one tree; an LSM must open a cursor in every overlapping segment and k-way merge them, and Bloom filters are useless for ranges because you cannot hash a range. So a scan over 30 segments costs roughly 30 parallel block streams plus merge CPU.
+
+<Calculation title="Read amplification for a 1,000-key range scan" summary="B-tree: one seek plus sequential leaves; LSM: parallel scans of every overlapping segment">
+B-tree: 1,000 records x 128 B = 128 KB, about 16 leaf pages of 8 KiB.
+  Disk cost: 1 seek to the start leaf + 15 sequential page reads = 16 reads,
+  served as one mostly-sequential stream.
+
+LSM with 30 overlapping segments: each segment must be probed over the range
+(Bloom filters cannot exclude a range), so about 30 block reads minimum
+(one per segment) plus the same 16 pages' worth of data, merged in memory
+newest-first. Disk cost is at least 46 reads and, crucially, is spread
+as random I/O across the segments rather than one sequential run.
+</Calculation>
+
+### Space amplification: fragmentation versus lingering copies
+
+Neither engine stores exactly 12.8 GB. A B-tree pays **fragmentation**: page splits leave pages half full (random inserts commonly leave 30-70% slack), deletions leave dead rows and empty pages that a background process (PostgreSQL's vacuum, for instance) must reclaim, and freed pages in the middle of the file cannot be returned to the operating system, so the file only grows. Typical B-tree space overhead for random-key workloads is a factor of 1.3x to 2x, and it does not shrink on delete.
+
+An LSM-tree pays **lingering copies**: every overwritten version still on disk counts against you until a compaction rewrites it. Leveled compaction bounds this fairly tightly (typically 10-30% extra, by design, since each level is T times smaller than the one below); size-tiered compaction can carry up to roughly twice the logical data because old tiers are not rewritten until enough similar-sized files accumulate—and its large merges need temporary space for the output file while the inputs still exist, so peak disk usage spikes. This is precisely the three-weeks-later disk alert from our scenario: a size-tiered configuration under sustained overwrites had been quietly holding two copies of much of the dataset.
+
+Deletion deserves special mention. A B-tree delete removes the key from its page (modulo vacuum lag). An LSM delete writes a tombstone, and the *actual bytes* of the old value survive in older segments until compaction has propagated the tombstone all the way down—which can take a long time. For systems with regulatory deletion requirements (GDPR erasure, for example), "the delete returned success" and "the bytes are gone" are different moments in an LSM engine, and operators must verify tombstone propagation or use specialist designs that delete promptly.
+
+### The shared-bandwidth problem: compaction spikes and backpressure
+
+Physical disk bandwidth is the budget every cost above spends from. An LSM engine divides that budget between foreground writes (WAL, flushes) and background compaction. When the database is empty, all 500 MB/s serve foreground writes—hence the flattering first-hour benchmark. As the dataset grows toward steady state, compaction claims a growing share, and if the write rate keeps rising, a dangerous regime appears: compaction cannot keep up, unmerged segments accumulate, reads slow down (more segments to check), disk fills (space amplification with no compaction to reclaim it), and the failure compounds. Engines respond with **backpressure**: RocksDB, for example, documentedly suspends reads and writes (stalls) until memtables flush and the backlog drains. Your p99 write latency tripling three weeks in is this mechanism, not a mystery.
+
+Even when compaction keeps up, individual large merges are bursts of disk I/O that can queue behind foreground requests, which is why LSM engines often show similar *average* latency to B-trees but worse tail latency—the p99 story from [describing performance and percentiles](/courses/data-intensive-applications/01-foundations-of-data-systems/describing-performance-and-percentiles) matters more than the mean here. B-trees pay their cost synchronously on the write path instead, so their latency profile is flatter.
+
+## Practical Worked Examples
+
+<WorkedExample title="Capacity-planning the activity service to 3x growth">
+Projected logical write rate: 60,000 updates/s = 7.68 MB/s. Disk budget: 500 MB/s. Reserve 30% (about 150 MB/s) for reads, WAL fsyncs, and headroom, leaving 350 MB/s for writes.
+
+B-tree plan: 7.68 x 65 = 500 MB/s required. Over budget even before reads; the engine saturates. Mitigations: larger pages reduce WA for this record size only marginally; group commit and a buffer pool sized to the working set help if updates repeat on hot pages—but with random keys the model says this disk is too small. This workload is wrong for a B-tree on this hardware.
+
+LSM leveled plan: 7.68 x 32 = 246 MB/s, inside budget with compaction included (the 32x already counts compaction). Fits—but monitor: if operators instead choose size-tiered compaction for its lower WA (about 6x = 46 MB/s, effortless), the space model says provision roughly 2x the logical size (about 26 GB plus merge transient space), and the read model says expect slower range scans from more segments. Every knob trades one amplification for another.
+</WorkedExample>
+
+<WorkedExample title="Reading the steady-state benchmark">
+Rule: any write-throughput benchmark must run long enough for the database to reach full size and for compaction to reach equilibrium, because WA is a lifetime average, not an instantaneous measurement. A fair test of our two engines writes until the dataset passes its 12.8 GB steady state, then measures sustained rate and p99 for several hours. On the empty database, the LSM engine absorbs writes at the full flush bandwidth (WA near 2x) and the B-tree enjoys an all-cache buffer pool; both can look three times faster than they will ever be in production. This is the single most common storage-benchmarking error.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+The decision procedure for a real service:
+
+1. **Profile the workload:** record size, keyspace size, overwrite ratio, point-versus-range read mix, latency SLO in p99 terms, deletion requirements.
+2. **Model the three amplifications** for candidate configurations, as above. Treat WA as configuration-dependent; state your T, page size, and level count explicitly.
+3. **Check the bandwidth budget:** foreground writes plus compaction (LSM) or page rewrites (B-tree) must fit under sustained disk throughput with headroom for reads.
+4. **Benchmark at steady state**, running long enough for compaction equilibrium, and measure p99, not just throughput.
+5. **Instrument for the failure regime:** LSM side—compaction backlog, segment count, stall counters, tombstone age; B-tree side—buffer-pool hit rate, page-wait (latch) events, fragmentation and vacuum lag.
+
+<ArchitectureDiagram
+  title="The shared disk-bandwidth budget of an LSM engine at steady state"
+  caption="Foreground WAL and memtable flushes share the same disk as background compaction; when logical writes grow, compaction demand grows with it, and backpressure converts overflow into latency."
+  chart={`flowchart LR
+  APP["Application writes: 7.68 MB/s logical"] --> WAL["WAL + flush: about 15 MB/s"]
+  APP --> MT["Memtable 64 MB"] --> FLUSH["L0 flush"]
+  FLUSH -->|"compaction demand grows with data volume"| COMP["Background compaction: about 230 MB/s at 32x total WA"]
+  WAL --> DISK["NVMe SSD: 500 MB/s write budget"]
+  COMP --> DISK
+  READS["Foreground reads"] --> DISK
+  DISK -->|"bandwidth exceeded: backpressure stalls writes and reads"| APP
+`}
+/>
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Engine selection for the activity-service class of workload, ordered by the three amplifications plus operational behavior."
+  headers={["Dimension", "B-tree (InnoDB-style)", "LSM-tree, leveled (RocksDB-style)", "LSM-tree, size-tiered"]}
+  rows={[
+    ["Write amplification (128 B records)", "About 65x cold-page worst case; near 2x if working set is cached", "About 32x (T=10, 3 levels)", "About 6x, best of the three"],
+    ["Point read cost", "Tree depth, always 3-4 pages; flat variance", "Bloom-filtered segment probes; slightly higher variance", "More segments to check than leveled"],
+    ["Range scan cost", "Linked sequential leaves; cheapest", "Parallel per-segment merge; degrades with segment count", "Worst: most segments"],
+    ["Space amplification", "1.3-2x fragmentation; file does not shrink; vacuum lag", "10-30% extra; bounded by level sizing", "Up to about 2x plus large merge transients"],
+    ["Deletes", "Removed from page promptly (vacuum reclaims space)", "Tombstones; bytes persist until compaction propagates them", "Same, with longer propagation"],
+    ["Tail latency (p99)", "Synchronous cost, flatter profile", "Compaction bursts and stalls raise p99; backpressure under overload", "Larger, rarer merge spikes"],
+    ["Strong transactions", "Key at exactly one location; range locks attach to the tree", "Multiple live copies complicate isolation and locking", "Same as leveled"]
+  ]}
+/>
+
+Prose summary: **LSM-trees win** for write-heavy ingest of small records, datasets larger than memory, immutable-file benefits (cheap snapshots, object-storage-friendly segments), and where compaction can be provisioned as a background budget. **B-trees win** for read-heavy OLTP with strong transactional semantics, latency predictability requirements, frequent large updates in place, and operators who want the engine's cost paid synchronously and visibly. It is not a strict either/or: some engines blend the two, for example maintaining multiple B-trees and merging them LSM-style, and the choice should always end in an empirical test with your workload.
+
+## Real-World Engineering Context
+
+- **RocksDB** (verified): the archetypal embedded LSM engine, with leveled compaction by default, per-SSTable Bloom filters, and documented stall behavior when memtables cannot flush; it backs storage layers such as TiKV, CockroachDB's Pebble-derived store, and MyRocks, a MySQL fork replacing InnoDB with RocksDB—a direct production confrontation of the two families.
+- **InnoDB** (verified): the archetypal OLTP B+tree engine (clustered primary key, 16 KiB pages, redo log), and the standard baseline LSM engines are benchmarked against.
+- **Cassandra and HBase** (verified): Cassandra supports both size-tiered and leveled compaction, selected per workload; HBase historically favored size-tiered.
+- **SSD firmware** (verified): many SSDs internally use a log-structured algorithm, translating random writes into sequential writes on flash—so part of the sequential-write advantage is already provided underneath a B-tree, though lower write amplification still preserves bandwidth and flash lifetime.
+- The activity service in this lesson is a hypothetical teaching architecture; the 32x/65x figures are first-order models with the assumptions stated, not measurements of any specific engine version.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Benchmarking against an empty database">
+Write amplification is a lifetime-per-byte property that only appears at steady state. An empty LSM tree does no compaction; an empty B-tree is all cache. Any benchmark that stops before the dataset reaches production size measures the honeymoon, not the engine.
+</Warning>
+
+<Warning title="Treating 'LSM has lower write amplification' as a law">
+The LSM advantage depends on record size, overwrite ratio, T, and level count. With multi-kilobyte records the B-tree's page-write penalty mostly disappears, and its WA can approach the LSM's. Model first; benchmark second.
+</Warning>
+
+<Warning title="Assuming a successful delete means the bytes are gone">
+In an LSM engine, a tombstone is a promise to delete later. The data persists in older segments until compaction propagates the tombstone to the deepest level containing the key. Compliance-driven deletion requires monitoring tombstone age, not trusting the API response.
+</Warning>
+
+<Warning title="Ignoring compaction monitoring until disk fills">
+The failure regime is gradual then sudden: segment count creeps up, reads slow, then disk space alerts cascade. Compaction backlog, stall counters, and segment counts are the leading indicators, and they should be alerting thresholds, not dashboards nobody watches.
+</Warning>
+
+## Failure Scenarios
+
+1. **Compaction can't keep up (LSM).** Symptom: unmerged segment count grows, read latency climbs, disk usage grows despite stable logical size, then stalls. Recovery: throttle incoming writes, provision more disk bandwidth, or move to a strategy matching the workload; prevention: backpressure alerts and steady-state load tests.
+2. **SSD wear-out (either).** Write amplification is literal flash wear: a drive rated for 600 TBW endures 6e14 bytes; at 166 MB/s sustained that budget is spent in 6e14 / 1.66e8 = about 3.6 million seconds, or 42 days, versus about 85 days at 82 MB/s. Detection: SMART wear indicators. Mitigation: lower WA, larger records, or more durable drives.
+3. **Buffer-pool thrash (B-tree).** When the working set exceeds memory, cold-page updates each pay the full page-rewrite cost, multiplying disk writes several-fold over the cached regime. Detection: buffer-pool hit rate collapse plus rising disk write throughput. Mitigation: more memory, hotter key layout, or an engine whose write path does not depend on caching.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="exercise"
+  difficulty="advanced"
+  prompt="A service writes 5,000 updates per second of 64-byte records (0.32 MB/s logical). Option A is a B-tree with 4 KiB pages; assume each update rewrites one cold page plus a 64-byte WAL record. Option B is an LSM-tree with leveled compaction, T = 10, and 2 levels of data below the memtable; use 1x for WAL, 1x for flush, and 10x per level for compaction. Compute the write amplification and the physical write rate of each, and state which fits a disk with 20 MB/s of spare write bandwidth."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Option A (B-tree):</strong> per update, 4,096 bytes of page plus 64 bytes of WAL = 4,160 bytes for 64 logical bytes, so WA = 65x. Physical rate = 0.32 MB/s x 65 = 20.8 MB/s. Note that WA is page size over record size: halving the record doubled the multiplier.</p>
+    <p><strong>Option B (LSM):</strong> WA = 1 (WAL) + 1 (flush) + 10 x 2 levels = 22x. Physical rate = 0.32 x 22 = 7.0 MB/s.</p>
+    <p><strong>Verdict:</strong> the LSM option fits with room to spare (7 of 20 MB/s); the B-tree slightly exceeds the budget (20.8 of 20 MB/s) even before reads are counted. The margin would flip for 4 KiB records, where the B-tree's WA collapses toward 2-3x (a page holds the whole record) while the LSM's compaction cost is unchanged—always redo the model for the real record size.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="mcq"
+  difficulty="advanced"
+  prompt="An LSM-based service has run for a month and its p99 write latency is fine, but p99 read latency degrades in bursts that correlate with large background merges. Reads are dominated by short range scans. Which change most directly targets the observed problem?"
+  options={[
+    "Increase the memtable size so flushes are larger and rarer",
+    "Switch from size-tiered to leveled compaction so merges are smaller and incremental",
+    "Add more Bloom filter bits per key",
+    "Increase the WAL fsync interval",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> The symptom is bursty merge I/O stepping on range reads. Leveled compaction performs many small, incremental merges instead of rare huge ones, smoothing the disk-bandwidth spikes; it also keeps segment counts lower, which shortens the per-segment cost of every range scan.</p>
+    <p>Answer C helps point lookups for absent keys but does nothing for ranges—Bloom filters cannot exclude a key range. Answer A reduces flush frequency but leaves compaction merging unchanged (and larger flushes can make L0 merges chunkier). Answer D trades durability for latency, which is a different trade-off entirely and does not touch merge-induced read spikes.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your product must support 'right to erasure' deletion with a compliance requirement that deleted users' data be physically removed from all storage within 30 days. The team's preferred engine is LSM-based with leveled compaction. What concrete risks and safeguards should you raise before signing off?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Risks:</strong> an LSM delete is a tombstone; the user's records still exist in older, immutable SSTables until compaction propagates the tombstone through every level that contains them. If the user's keys sit in the largest, oldest level, a tombstone written today may not reach them for an arbitrarily long time, since deep levels are rewritten rarely. Snapshot files taken before the delete may also still contain the data, and backups built from immutable segments are equally affected.</p>
+    <p><strong>Safeguards:</strong> monitor worst-case tombstone age (time from delete to physical removal) and alert if it approaches 30 days; force compaction of key ranges on demand after erasure requests; verify with a scan of raw SSTable files (or checksumming of user IDs across files) that removal is complete; keep backup retention windows under 30 days; and evaluate specialist storage-engine designs that propagate deletions faster. Document all of this, because 'the API returned success' is not compliance evidence.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "The three amplifications—write, read, and space—are computable first-order properties of an engine configuration: page size over record size drives B-tree WA; size ratio T times level count drives LSM compaction WA.",
+    "For 128-byte records with cold random updates, a first-order model gives the B-tree about 65x write amplification versus about 32x for a T=10 leveled LSM tree—but the comparison inverts for multi-kilobyte records, so model your workload, do not memorize the folk rule.",
+    "LSM read costs are probabilistic (Bloom filters, many segments) and range scans pay per segment; B-tree read costs are fixed at tree depth with low variance—which is why latency SLOs often decide the choice.",
+    "Space amplification is fragmentation and vacuum lag in a B-tree, and lingering pre-compaction copies plus merge transients in an LSM; size-tiered compaction trades the lowest WA for the highest space overhead.",
+    "In LSM engines the disk is a shared budget between foreground writes and background compaction; when compaction falls behind the failure compounds, ending in backpressure stalls—so monitor backlog and benchmark only at steady state.",
+    "Deletes in an LSM engine are tombstones, and the bytes survive until compaction propagates them; regulatory erasure requires monitoring tombstone age, not trusting the API response."
+  ]}
+/>

@@ -30,25 +30,25 @@ export function CodePre({
   }
 
   return (
-    <div className="group relative my-5 overflow-hidden rounded-xl border border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/70">
-      <div className="flex items-center justify-between border-b border-zinc-200/80 bg-zinc-100/70 px-3.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
-        <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+    <div className="group relative my-5 overflow-hidden rounded-xl border border-line bg-raised">
+      <div className="flex items-center justify-between border-b border-line bg-raised px-3.5 py-1.5">
+        <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-muted">
           {dataLanguage || "code"}
         </span>
         <button
           type="button"
           onClick={handleCopy}
           aria-label={copied ? "Code copied to clipboard" : "Copy code"}
-          className="inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-200/70 hover:text-zinc-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+          className="press inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-xs font-medium text-muted transition hover:bg-hover hover:text-fg"
         >
           {copied ? (
             <>
-              <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <Check className="swap-in h-3.5 w-3.5 text-ok" />
               <span>Copied</span>
             </>
           ) : (
             <>
-              <Copy className="h-3.5 w-3.5" />
+              <Copy className="swap-in h-3.5 w-3.5" />
               <span>Copy</span>
             </>
           )}

@@ -1,0 +1,275 @@
+---
+title: "Consensus Algorithms: Raft, Paxos, and Epochs"
+description: "The consensus problem and its equivalence to linearizable compare-and-set storage and atomic broadcast; Raft's terms, elections, log matching, and commit rules in detail; epoch numbers and fencing; membership changes; and why consensus is stronger than the 'just use one node' argument admits."
+module: "09-consistency-and-consensus"
+order: 4
+difficulty: "advanced"
+readingTime: 19
+prerequisites: ["linearizability", "ordering-guarantees-and-causality", "distributed-transactions-and-two-phase-commit", "failover-and-node-outages"]
+tags: ["consensus", "raft", "paxos", "zab", "fencing", "total-order-broadcast"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- State the consensus problem formally (agreement, integrity, validity, termination), distinguish its safety from its liveness properties, and explain why a majority of nodes is the price of termination.
+- Explain why linearizable compare-and-set storage, total order broadcast, and consensus are one problem in three costumes, and why "atomic broadcast" is the most useful formulation in practice.
+- Walk through Raft in detail: terms, randomized election timeouts, log matching, the commit rule, and the safety properties that make stale leaders and divergent logs impossible.
+- Describe the shared skeleton of Paxos, Zab, and Raft — epoch numbers plus two overlapping quorum votes — and use it to derive fencing; explain how membership changes work and why consensus outlives the "just use one node" argument.
+
+## Introduction
+
+Getting nodes to agree on something sounds trivial. It is not. The last three lessons each collided with the same wall from a different direction: [linearizability](/courses/data-intensive-applications/09-consistency-and-consensus/linearizability) needs all nodes to agree on the latest value; a causality-consistent total order that is *final* turned out to need a shared log; and [two-phase commit](/courses/data-intensive-applications/09-consistency-and-consensus/distributed-transactions-and-two-phase-commit) blocked precisely because its single decision maker could die. Each time, the fix we gestured toward was "consensus." This lesson finally opens the box.
+
+Consensus is the most-studied problem in distributed computing, and the algorithms that solve it — Paxos, Viewstamped Replication, Raft, Zab — have a reputation for fearsome difficulty. The reputation is half deserved: the *core ideas* fit on one page, but the edge cases have broken many hand-rolled implementations that worked fine until an unlucky combination of message loss, clock weirdness, and crashes. That is exactly why we study a proven algorithm instead of improvising. For a gentler systems-level introduction, see the companion lesson on [consensus fundamentals](/courses/system-design/05-distributed-systems/consensus-fundamentals); here we go inside the algorithms.
+
+## The Problem Before the Solution
+
+Return to the failover problem from Module 5. A single-leader database's leader has failed — or merely [paused](/courses/data-intensive-applications/08-troubles-of-distributed-systems/process-pauses), which looks identical from the outside. The remaining nodes must promote a new leader, and every node must agree on who it is. Failure to agree is split brain: two leaders accept writes, the replicas diverge, and reconciling them means losing acknowledged writes.
+
+Try the obvious approaches and watch them fail:
+
+1. **"The surviving node with the lowest ID becomes leader."** With three nodes N1, N2, N3, suppose N1 and N2 can see each other but both are cut off from N3 by a partition. N2 sees N1 alive — fine. But N3, alone, sees *no other nodes*: by the rule "lowest surviving ID," N3 is entitled to crown itself. Split brain.
+2. **"Majority vote among the nodes you can reach."** Better — a majority (2 of 3) exists on only one side of a partition, so at most one leader can be elected. But now node failures need failure detection, and [timeouts cannot distinguish dead from slow](/courses/data-intensive-applications/08-troubles-of-distributed-systems/timeouts-and-failure-detection). A paused leader resumes mid-election believing itself still in charge. Who wins when the old leader wakes up with committed data the new leader has never seen?
+3. **"A human picks the leader."** It works — many relational databases still do it — but it violates the requirement that the system make progress on its own, and human-speed failover means minutes-to-hours of write unavailability.
+
+What we need is majority voting *plus* a mechanism that deposes deluded old leaders safely, *plus* the guarantee that a newly elected leader has every write the old leader acknowledged. Designing those three properties together, so they hold under every interleaving of failures, is the consensus problem.
+
+## First-Principles Explanation
+
+### The Formal Problem and Its Properties
+
+One or more nodes may **propose** values; the algorithm **decides** on one of them. A correct consensus algorithm guarantees:
+
+- **Agreement** — no two nodes decide differently.
+- **Integrity** — no node decides twice.
+- **Validity** — if a node decides `v`, then `v` was proposed by some node.
+- **Termination** — every node that does not crash eventually decides.
+
+Agreement, integrity, and validity are *safety* properties: they must hold in every execution, even if a majority of nodes fail or the network is badly broken — a consensus system may grind to a halt, but it can never be *corrupted* into inconsistent decisions. Termination is a *liveness* property and carries all the fault tolerance: it holds only while a majority of nodes are up and reachable. The split is not decoration; it is the sales pitch. (The FLP impossibility result says deterministic consensus cannot *always* terminate in an asynchronous system with a possible crash — algorithms escape it by using timeouts, or randomness, to break ties.)
+
+If fault tolerance were not required, the first three properties are trivial: appoint one "dictator" node and let it decide everything. That is precisely what 2PC's coordinator is — and why 2PC fails termination when the coordinator dies. Everything interesting in consensus comes from making the decider *replaceable*.
+
+### One Problem, Three Costumes
+
+The profound result of the last three lessons is that these are all the same problem — each can be constructed from any other:
+
+- **Single-value consensus** ("which node gets the lock/leadership/seat?"),
+- **Linearizable compare-and-set** (the register that makes locks and uniqueness constraints work — via [total order broadcast](/courses/data-intensive-applications/09-consistency-and-consensus/ordering-guarantees-and-causality), whose log positions fix a final order),
+- **Atomic (total order) broadcast** — the shared, append-only, identical-on-every-node log.
+
+In practice, the *log* formulation is the most useful: Raft, Viewstamped Replication, and Zab provide shared logs directly; classic Paxos decides one value at a time, so real systems run **Multi-Paxos** to get a log. Once you have a consensus-backed shared log, everything else falls out — state machine replication (every replica applies the same entries in the same order), serializable transactions (deterministic procedures executed in log order), linearizable CAS (first claim in the log wins), and fencing tokens (log positions are monotonic). Consensus *is* single-leader replication with automatic, split-brain-proof failover: the leader appends to the log, and the algorithm guarantees the log survives the leader.
+
+### The Shared Skeleton: Epochs and Two Overlapping Votes
+
+Despite different reputations, the mainstream algorithms share one skeleton:
+
+1. Nodes define an **epoch number** — ballot in Paxos, view in Viewstamped Replication, **term** in Raft. Epochs are totally ordered and monotonically increasing; within one epoch, at most one leader exists. When a node suspects the leader is dead, it starts an election with a higher epoch. If two epochs' leaders collide (the old one wasn't dead after all), *the higher epoch wins*.
+2. The would-be leader collects **votes from a quorum** (typically a majority) to be elected.
+3. Before appending any log entry, the leader again collects **quorum acknowledgment** for that entry.
+
+The key insight is that **the election quorum and the append quorum must overlap**. Any majority shares at least one node with any other majority, so if an append is confirmed by a quorum, at least one node in that quorum also participated in the latest election — and it would have refused to acknowledge an append from a superseded epoch. A successful append vote therefore *certifies* that no higher epoch has taken over, and the leader may safely treat the entry as decided. Two quorum votes, overlapping: that is the entire safety argument of consensus. It also explains the contrast with 2PC: consensus needs a quorum (any majority), while 2PC needs *unanimity* (every participant), and 2PC's decision maker is unelected and unfenced — the two differences that make 2PC block and consensus fail over.
+
+One practical consequence deserves emphasis: an old leader that misses the election does not know it has been deposed until it tries to append and is rejected by a higher term. Between deposition and rejection, it may still act on stale beliefs. That is why downstream systems must demand **fencing tokens** — numbers that increase monotonically with each leadership change — so a zombie leader's requests are rejected on their merits, not on the leader's word. ZooKeeper's zxid and etcd's revision, stamped from the consensus log, serve exactly this role (as covered with leases in [consensus-in-practice](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-in-practice)).
+
+### Raft in Detail
+
+Raft's explicit design goal was understandability, so it is the right algorithm to study end to end. Three subproblems — leader election, log replication, and safety — plus a state machine per node: every node starts a **follower**; followers that hear nothing become **candidates**; a candidate that wins an election becomes **leader**.
+
+**Terms.** Raft time flows in **terms** — numbered intervals, each beginning with an election. Terms function like the generic epoch: a node always stores the highest term it has seen, rejects any message carrying a lower term, and immediately adopts a higher term it encounters. A message with an old term is not merely stale; it is definitionally from a dead political era, and the sender is informed of the current term so it steps down.
+
+**Leader election.** Leaders emit periodic heartbeats; a follower that receives a heartbeat stays a follower. Each follower has a randomized **election timeout** (typically 150-300 ms) reset by each heartbeat. If the timeout expires — leader dead or partitioned — the follower increments the term, becomes a candidate, votes for itself, and sends RequestVote to the rest. Three outcomes: (a) it receives a **majority** of votes and becomes leader; (b) it receives a message from a valid leader of the current or higher term and reverts to follower; (c) the term expires with no majority — several candidates split the vote — and each waits a *new random* timeout before retrying. The randomization is what breaks candidate collisions without clocks or coordination, and it is why Raft escapes FLP in practice.
+
+The crucial election restriction — the part that prevents a stale node from winning: a candidate may only win if its **log is at least as up-to-date as a majority's**, "up-to-date" meaning its last entry has a term no lower, and an index no smaller, on tiebreak. A candidate carries its last log term and index in RequestVote, and voters refuse anyone whose log is behind theirs. This single rule guarantees **Leader Completeness**: a new leader necessarily holds every entry committed by any previous term, because a committed entry was replicated to a majority, and the winner's log matched at least one member of that majority — so the winner must have it.
+
+**Log replication.** The leader accepts client writes, appends them as new entries in its log, and replicates them with AppendEntries messages (which double as heartbeats). Each entry carries the *previous entry's term and index*. A follower accepts an entry only if its log at that position matches the claimed predecessor — this is the **Log Matching property**: if two logs have an entry with the same index and term, then the logs are identical up through that index. When a follower's log conflicts with the leader's, the leader walks the follower's log backward (the AppendEntries includes the predecessor's predecessor, and so on) until they agree, then **overwrites the follower's divergent tail with the leader's entries**. Every uncommitted conflict is resolved in the leader's favor; every committed entry is untouchable because Leader Completeness ensured the leader already has it.
+
+**The commit rule.** An entry is **committed** once the leader has stored it on a majority of nodes *and* an entry from the leader's current term is stored on a majority — Raft only commits entries indirectly, through a later same-term entry (or heartbeat carrying the updated commit index) gaining a majority. The subtlety: an entry from an *old* term might sit on a majority yet be overwritten later, so Raft never counts a previous term's entry as committed on replication numbers alone. Committed entries are announced to followers via the commit index in subsequent AppendEntries and heartbeats, at which point each replica applies them to its state machine. Applied entries form the shared log every node executes identically — state machine replication via consensus.
+
+Put together, Raft's safety properties: at most one leader per term; leaders never overwrite or delete their own logs, only append; log matching; leader completeness (a leader always has all committed entries); and State Machine Safety — if a node applies an entry at an index, no node ever applies a *different* entry at that index. Failures can cost availability (no majority, no leader), but never consistency.
+
+### Paxos and Zab, Briefly
+
+**Paxos** (Lamport, from the "Part-Time Parliament" parable) is the patriarch: it decides single values through ballots with (mostly) majority quorums and no strong leader requirement — which makes it wonderfully general and notoriously hard to implement, since a practical log requires chaining decisions (Multi-Paxos) with all the missing engineering filled in. Google's Paxos Made Live documents how much of that engineering is real. **Zab** (ZooKeeper Atomic Broadcast) powers ZooKeeper: a primary ordering protocol with epochs (called zxids carrying epoch bits), crash-recovery, and primary-backup semantics. **Viewstamped Replication** predates them all, born as a replication protocol rather than a consensus formalism — an instructive reminder that the problems converged from two directions. The differences among the family are mostly in how a new leader repairs the log: Raft restricts elections to up-to-date candidates; Paxos lets anyone win but forces them to learn the log first. The skeleton — epochs, two overlapping quorum votes — is common to all.
+
+### Membership and Configuration Changes
+
+All of this assumed a *fixed* voter set, but clusters must add and remove nodes. The danger is doing it in two steps: a configuration change announced at different times on different nodes can create *two disjoint majorities* during the transition — split brain by reconfiguration. Raft's solution is **joint consensus**: the leader appends a configuration entry describing *both* old and new memberships; while that entry is in flight, decisions (including the final switch to the new configuration) require **majorities of both groups simultaneously**. No point in time has two disjoint majorities, so the transition is atomic even across crashes. (Raft also permits simpler single-node-change variants on the same principle.) Once the new configuration is committed, nodes not in it can shut down gracefully. Related machinery — *observers* that receive the log but do not vote, and *learners* catching up before joining — makes cluster membership a managed, consensus-backed decision rather than an operational leap of faith.
+
+### Why Not "Just Use One Node"?
+
+The perennial objection to consensus is that a single node already gives you a total order, linearizable reads and writes, uniqueness constraints, and no protocol at all. True — and irrelevant in a system that must survive failures. A single decision node is a single point of failure: when it dies (or its network dies), every system depending on its decisions halts until a human intervenes. You can keep the "one node" simplicity and repair the failure tolerance with consensus: the decision-making node is *elected and fenced automatically* by a majority that shares its state. Consensus is not a tax on the single-node design; it is the single-node design made survivable — the reason Kubernetes can lose an etcd member without losing the cluster, and the reason Kafka's KRaft mode exists to remove a single metadata point of failure. The caveat is symmetrical, though: if you *weaken* the recipe (Kafka's unclean leader election, allowing a stale replica to become leader), you buy availability at the price of the theory, and the failures of Module 8 come back.
+
+## Practical Worked Examples
+
+<Calculation title="Election Arithmetic for a 5-Node Raft Cluster" summary="Majority math, quorum overlap, and what each failure pattern costs">
+N = 5 nodes. Majority M = floor(5 / 2) + 1 = 3.
+
+Case 1: one node crashes.
+  Surviving nodes = 4 >= 3: a quorum exists, cluster stays available.
+  Fault tolerance check: f = N - M = 2 crashes still leave 3 nodes.
+
+Case 2: symmetric 2-vs-2 network split, plus one node crashed.
+  No side reaches M = 3. No leader can be elected; the cluster halts
+  writes entirely. Safety is NOT violated: no side can commit, so no
+  divergent decisions are possible. Consensus chooses unavailability
+  over split brain, by design.
+
+Case 3: quorum overlap certification.
+  Entry E committed in term 5: stored on nodes \{A, B, C\}.
+  A later election for term 6 requires 3 votes out of 5, so any
+  winning candidate's vote set intersects \{A, B, C\} in at least
+    3 + 3 - 5 = 1
+  node. That node is a voter who refused to elect anyone lacking E
+  (Log Matching / Leader Completeness rules), so the term-6 leader
+  must hold E. Committed entries survive every future election.
+
+Case 4: zombie leader fencing.
+  Leader of term 5 is paused for 3 s and resumes; meanwhile term 6
+  has a new leader. The old leader's next AppendEntries carries
+  term 5 and is rejected. No entry was lost, because nothing the
+  old leader did in those 3 s could have committed without a
+  quorum acknowledging term 5 — and that quorum overlaps the
+  term-6 election, which would not have happened while term 5
+  still commanded a majority.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Follow a write through a 5-node Raft cluster, including a leadership change:
+
+1. **Client write.** The client sends `SET x = 7` to any node; a non-leader redirects to the current leader (term 5).
+2. **Append.** The leader appends `(term 5, index 12, SET x = 7)` to its log — uncommitted.
+3. **Replicate.** AppendEntries fans out; three nodes (leader plus two followers) store the entry. That satisfies the commit rule (majority, current term), so the leader marks index 12 committed, applies it locally, and replies to the client.
+4. **Divergence.** Two slow followers are at index 10, with different stale entries at 11 (leftovers from a deposed term-4 leader). Their next AppendEntries will first check the claimed predecessor `(term 5, index 11)`, find a mismatch, and walk backward until the logs agree — then the leader overwrites the followers' tails, restoring Log Matching.
+5. **Leader crashes.** Followers' election timers (randomized) expire; a candidate increments the term to 6 and sends RequestVote with its last log position. Voters grant votes only if their own logs are no fresher.
+6. **Lagging candidate loses.** A follower whose log ends at index 12 refuses a candidate stuck at index 10 — Leader Completeness in action. The new leader (who must hold the committed index-12 entry) begins heartbeats; the old leader, if it recovers, discovers term 6 on its first message and steps down.
+7. **Commit persists.** Because the new leader was elected by a quorum overlapping every past commit, `x = 7` and every other applied entry is in the new leader's log. The shared log continues without a gap.
+
+<ArchitectureDiagram
+  title="Raft node states and the election path"
+  caption="Every node cycles among follower, candidate, and leader; randomized timeouts and term numbers keep at most one leader per term."
+>
+```mermaid
+stateDiagram-v2
+  [*] --> Follower
+  Follower --> Candidate: election timeout expires, term++ and self-vote
+  Candidate --> Leader: receives votes from a majority
+  Candidate --> Follower: receives valid heartbeat with current or higher term
+  Candidate --> Candidate: election split, waits a new randomized timeout
+  Leader --> Follower: discovers a higher term
+  Leader --> Leader: sends heartbeats and replicates log entries
+```
+</ArchitectureDiagram>
+
+<ArchitectureDiagram
+  title="Fencing a zombie leader with epoch-stamped tokens"
+  caption="The deposed leader's writes carry a lower fencing token and are rejected by the storage system, even though the leader believes itself current."
+>
+```mermaid
+flowchart LR
+  L1["Leader of term 5, paused mid-request"] -->|"token 33, term 5"| ST["Storage system"]
+  L2["New leader of term 6"] -->|"token 34, term 6"| ST
+  L1 -->|"resumes, still claims leadership"| ST
+  ST -->|"token 33 is lower than highest seen 34: REJECTED"| L1
+  ST -->|"token 34: accepted"| L2
+```
+</ArchitectureDiagram>
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Automatic failover strategies and what each risks."
+  headers={["Strategy", "Split-brain risk", "Data-loss risk", "Operational profile"]}
+  rows={[
+    ["Human-operated failover", "Low if procedures are followed", "Low", "Minutes-to-hours of write downtime; does not satisfy termination"],
+    ["Timeout-based failover without consensus", "High: a paused leader and its replacement both serve", "High: asynchronous-replica promotion discards acknowledged writes", "Fast when it works, corrupts when it does not"],
+    ["Consensus (Raft, Multi-Paxos, Zab, VSR)", "Impossible by construction: overlapping quorums fence every superseded epoch", "Zero for committed entries: Leader Completeness carries all commits forward", "Majority required; leader elections add brief unavailability; quorum latency on every write"]
+  ]}
+/>
+
+The recurring costs of consensus to keep in view: a strict majority of the *voting* set must be reachable (3 nodes tolerate 1 failure, 5 tolerate 2 — even-sized clusters buy nothing); every write pays a quorum round trip; timeout tuning under variable network delay trades slow recovery against spurious elections (Raft's "pre-vote" extension exists precisely because one flaky link can otherwise bounce leadership forever); and Byzantine behavior is out of scope — mainstream consensus assumes nodes obey the protocol.
+
+## Real-World Engineering Context
+
+- **Verified:** etcd (Kubernetes' backbone), Consul, TiKV, CockroachDB, and Kafka's KRaft controller all replicate their critical state with Raft.
+- **Verified:** ZooKeeper replicates with Zab; Google's early storage (Chubby) and Spanner's Paxos groups implement the Paxos lineage, with Spanner committing through Paxos groups per tablet.
+- **Verified:** the Raft literature itself (Ongaro's thesis and the Jepsen-style re-testing work) documents the single-flaky-link leadership-bounce edge case and the pre-vote fix — a reminder that even proven algorithms accumulate operational patches.
+- **Verified:** Kafka's documented unclean leader election option lets an out-of-date replica become leader for availability, explicitly accepting possible data loss — the consensus recipe weakened on purpose, with the trade-off surfaced as a configuration switch.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Hand-rolling leader election with heartbeats and calling it consensus">
+Majority voting plus timeouts is the *beginning* of the design, not the result. Without epoch fencing, log-completeness checks on candidates, and quorum-confirmed commits, a paused leader resumes and split brain follows. Systems that skip these steps have repeatedly lost data under Jepsen-style fault injection; the escape is to use a proven algorithm or an existing coordination service.
+</Warning>
+
+<Warning title="Trusting a leader's self-report instead of fencing tokens">
+Consensus deposes a zombie leader only at its *next* protocol interaction; meanwhile it may already have sent requests to systems outside the consensus group. Any resource shared beyond the cluster (a file store, an external database) must check a monotonically increasing fencing token, or a stopped-and-resumed leader will corrupt it with stale, confidently-made writes.
+</Warning>
+
+<Warning title="Assuming consensus helps a 2-node cluster">
+Two nodes cannot form a majority that excludes a failed peer: 2 of 2 is required, so the first failure halts everything, exactly like one node. Consensus begins at three voting nodes; deploy odd numbers so every failure leaves a clear majority side.
+</Warning>
+
+## Failure Scenarios
+
+1. **No-quorum outage.** A network switch failure cuts a 5-node cluster 2-vs-3. The 3-node side keeps committing; the 2-node side refuses all writes — availability sacrificed for consistency, deliberately. *Detection:* monitor leader term changes and quorum reachability per node. *Recovery:* repair the network; the minority side's followers catch up from the log, with no conflicts to reconcile.
+2. **Election storm under a flaky link.** One persistently bad link causes a follower to time out repeatedly, churning elections that interrupt commits. *Detection:* alert on elections per minute. *Recovery:* raise election timeouts for the deployment's latency profile, and use implementations with pre-vote (a candidate checks it could win before incrementing the term), which stops isolated nodes from disrupting a healthy leader.
+3. **Stale reads from a deposed leader's client.** A client connected to the old leader reads through it during the deposition window and observes pre-election state. *Detection:* reads served with a stale term in request logs. *Recovery:* route linearizable reads through the leader's quorum-confirmed commit index (as etcd does), or verify leadership freshness on reads.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A 5-node Raft cluster: node A is leader in term 4 and has just been elected for term 5. Node B, a follower whose log is missing the last committed entry (it holds only through index 9, while the cluster has committed index 10), begins an election for term 6. What happens, and why is this safe?"
+  options={[
+    "B can win if two other lagging nodes vote for it, since 3 votes is a majority; it then learns index 10 from followers",
+    "B cannot win: any voter whose log is at least as fresh as index 10 will refuse it, and a majority necessarily includes such a voter, so a leader lacking committed entries cannot exist",
+    "B can win, but must truncate its own log to the new leader's position, losing index 10 permanently",
+    "The election deadlocks because Raft requires all five nodes to vote"
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Answer: B.</strong> Raft's RequestVote carries the candidate's last log term and index, and voters refuse candidates whose logs are less up-to-date than their own. Since index 10 was <em>committed</em> in term 5, it was stored on a majority — at least 3 of 5 nodes. Any winning candidate needs 3 election votes, and 3 + 3 - 5 = 1, so at least one voter holds index 10 and will refuse B.</p>
+    <p>This is Leader Completeness: a committed entry is present on every future leader, because election quorums overlap commit quorums. Option A describes the Paxos style (anyone can win but must learn the log first) and would be unsafe in Raft's design; option C would violate State Machine Safety; option D confuses quorums with unanimity — the same error that makes 2PC block.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You are designing a distributed scheduler that runs one instance of a critical job across a 5-node cluster. A colleague proposes: each node writes a heartbeat to a shared file store every second, and whoever wrote the most recent heartbeat is the leader and runs the job. What can go wrong, and how would a consensus-based design change it?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>What goes wrong:</strong> the design fails on both axes we studied. <em>Safety:</em> a leader that [pauses](/courses/data-intensive-applications/08-troubles-of-distributed-systems/process-pauses) for two seconds resumes believing itself leader, while another node has already taken over by writing a fresher heartbeat — two leaders run the job, because "most recent heartbeat" is not a decision agreed by a majority and nothing fences the zombie's actions. <em>Timing:</em> the file store's replication can make the "most recent" heartbeat ambiguous under lag, the cross-channel race from the linearizability lesson.</p>
+    <p><strong>Consensus-based design:</strong> leader election goes through Raft terms — a node becomes leader only by winning a majority vote in a new term, and any append it makes must be acknowledged by a quorum that overlaps the election quorum, so a superseded leader is rejected on its next interaction. The job's trigger is an entry in the consensus log, and the log position doubles as a fencing token any execution resource can check. Two leaders become structurally impossible, at the cost of needing 3 or 5 voting nodes and quorum latency per decision.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain why consensus requires only a majority of nodes to acknowledge a write, while two-phase commit requires every participant to say yes — and what difference that makes when something fails."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>The quorum difference:</strong> in 2PC, the coordinator's decision must be obeyed by <em>every</em> participant, so the prepare promise must be unanimous — a single failed participant forces abort, and a failed coordinator blocks everyone in doubt. In consensus, an entry is decided once a <em>majority</em> stores it, because any future majority (including the one that elects the next leader) must overlap that majority in at least one node. Overlap is the substitute for unanimity: the one shared node carries the decision forward.</p>
+    <p><strong>The failure consequence:</strong> 2PC's termination hangs on a single component — no failover exists inside the protocol, so a crash freezes participants (and their locks). Consensus treats the decision maker as replaceable: elections with epoch numbers demote stale leaders, and the overlapping-quorum argument guarantees every committed decision survives the transition. That is why consensus satisfies termination (while a majority lives) and 2PC does not.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Consensus must guarantee **agreement, integrity, and validity always** (safety), but **termination only while a majority is reachable** — an outage may halt consensus but never corrupt it.
+- Linearizable CAS, **total order broadcast** (the shared log), and consensus are equivalent: solve one fault-tolerantly and the others construct from it. The shared log is the practically useful form — Raft, Zab, and Multi-Paxos all provide it.
+- The family's common skeleton: **epoch/term numbers** plus **two overlapping quorum votes** (elect the leader, confirm each append). Overlap is what fences deposed leaders and makes split brain structurally impossible.
+- **Raft** achieves safety through randomized election timeouts, a log-completeness restriction on candidates, the Log Matching property with leader-side overwrite of uncommitted tails, and a commit rule that counts only same-term entries — collectively guaranteeing every applied entry is identical on all replicas.
+- **Fencing tokens** (log positions) are consensus's answer to zombie leaders acting on systems outside the cluster: check the token, not the leader's self-report.
+- The "just use one node" argument gets the simplicity right and the failure tolerance wrong: **consensus *is* the one-node design with automatic, safe failover** — single-leader replication done right.
+</KeyTakeaways>

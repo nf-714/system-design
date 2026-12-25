@@ -1,0 +1,281 @@
+---
+title: "B-Trees: The Page-Oriented Index Behind OLTP Databases"
+description: "Understand the fixed-page tree that indexes almost every relational database: lookup and split mechanics, branching-factor math, write-ahead logs for crash safety, latches for concurrency, and why B-trees still dominate transactional workloads."
+module: "03-storage-and-retrieval"
+order: 2
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["log-structured-storage-engines", "operational-vs-analytical-systems", "relational-vs-document-models"]
+tags: ["storage-engines", "b-tree", "bplus-tree", "wal", "latches", "oltp", "indexing"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain the B-tree's page-oriented design: fixed-size pages, page references, and a tree of ranges narrowing from root to leaf.
+- Calculate a realistic branching factor from page size and entry size, and derive how many levels (and page reads) a billion-row index needs.
+- Walk through an insert that overflows a leaf page, splits it, and updates the parent—showing why the tree stays balanced.
+- Describe how write-ahead logging makes in-place page updates crash-safe, and how latches keep concurrent threads from observing half-finished splits.
+
+## Introduction
+
+The [log-structured engines](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines) of the previous lesson turn every write into a sequential append. The B-tree takes the opposite position: it is a **page-oriented** structure that updates fixed-size blocks of disk *in place*. Introduced in 1970 and described as "ubiquitous" less than a decade later, B-trees remain the standard index implementation in almost every relational database and many non-relational ones—the engine under PostgreSQL, MySQL's InnoDB, SQL Server, Oracle, and SQLite.
+
+Both families keep data sorted by key, so both give fast point lookups and range scans. The philosophical difference is what happens on a write: an LSM-tree never modifies a file after writing it, while a B-tree overwrites an existing page where the data already lives. That single choice drives everything else—the B-tree's need for a write-ahead log, its latch-based concurrency control, its predictable read latency, and its natural fit for strong transactional semantics, which is exactly why [OLTP databases](/courses/data-intensive-applications/01-foundations-of-data-systems/operational-vs-analytical-systems) standardized on it.
+
+## The Problem Before the Solution
+
+You are building the core ledger for a payments service. Two access patterns dominate:
+
+1. **Point reads and writes by account ID**, tens of thousands per second, each with a strict p99 latency budget measured in single-digit milliseconds.
+2. **Range scans per account**: render an account statement by reading all of one customer's transactions for a month.
+
+An in-memory hash map dies on the range scans. A log-structured store handles them, but your audit and transactional requirements want something stricter: every version of a balance must live at *exactly one identifiable place*, so you can attach locks to key ranges, reason about what a crash interrupted, and give every read a bounded, predictable number of disk touches—no "check every segment until you find it."
+
+You also notice something about the hardware: the filesystem and the disk itself already work in fixed-size blocks. If the index's unit of I/O matches the hardware's unit of I/O, every read and write becomes one clean block operation. The B-tree is the design that satisfies all of these constraints at once.
+
+## First-Principles Explanation
+
+### Fixed-size pages and page references
+
+A B-tree breaks the database into **fixed-size blocks or pages**—traditionally 4 KiB, though PostgreSQL uses 8 KiB and MySQL's InnoDB uses 16 KiB by default. Each page has an identifier (often its position in a file, so page number times page size gives the byte offset), which lets one page *reference* another: a pointer that lives on disk instead of in memory. Using these references, pages form a tree:
+
+- One page is the **root**; every lookup starts there.
+- An interior page holds keys and references to child pages. Each child is responsible for a continuous range of keys; the keys between the references mark the range boundaries.
+- At the bottom, **leaf pages** hold the actual keys, each with either the value inline or a reference to where the row is stored.
+
+To look up key 251, the root tells you 251 falls between the boundary keys 200 and 300, so you follow that child reference; the next page narrows 200–300 into subranges, say 250–270; one or two more hops land in a leaf containing 251. (Strictly, most production databases use the variant where interior pages store only keys and all values sit in leaves—the B+ tree—but the distinction rarely matters in practice, and we will use "B-tree" throughout.)
+
+### The branching factor
+
+The number of child references in a page is the **branching factor**. It is not chosen arbitrarily: it falls out of the page size divided by the size of one (key, reference) entry. With several hundred entries per page, the tree is astonishingly shallow, because each level multiplies capacity by the branching factor. A four-level tree of 4 KiB pages with a branching factor of 500 already indexes about 250 TB—most databases fit comfortably in three or four levels, so a lookup reads only three or four pages, and the upper levels are nearly always cache-resident.
+
+### Writes: update in place, or split
+
+Updating the value for an existing key is the simplest case: find the leaf, overwrite it with a new version of the page containing the new value, and write the page back to the *same location*—all references to that page remain valid. Inserting a new key is where growth happens: find the leaf whose range contains the key, and add the key. If the leaf has free space, the page is rewritten and that is that.
+
+If the leaf is full, it **splits** into two half-full pages, and the parent page is updated to reference both children, with a new boundary key between them. If the parent has no room for the extra reference, it splits too—and splits can cascade all the way up. When the root itself splits, a new root is created above it, which is the only way the tree grows deeper. Because every split produces two half-full pages, the tree remains **balanced**: a B-tree with n keys always has depth `O(log n)`, so no key is ever more than a few page reads away, no matter how the data was inserted. (Deletion is the mirror image—pages that get too empty may be merged—but it is fiddlier and most systems are content to let pages stay sparse.)
+
+### Crash safety: the write-ahead log
+
+In-place overwrites are the B-tree's defining strength and its defining danger. Overwriting several pages at once—as a split requires—is unsafe if the process or machine dies partway: you can end up with a corrupted tree, such as an orphan page that no parent references. A power failure can even leave a single page half-written (a **torn page**), since a 16 KiB logical write does not land atomically on the storage medium.
+
+The fix is an append-only **write-ahead log (WAL)**, also called a redo log: every B-tree modification is written to the WAL and flushed to disk (an `fsync`) *before* it is applied to the tree's pages. After a crash, the database replays the log to restore the tree to a consistent state. This is the same idea as filesystem journaling. Note the pleasing irony: the append-only log from the previous lesson is so useful that even the in-place-update engine keeps one for crash recovery.
+
+The WAL also buys performance. Implementations do not immediately write every modified page to disk; dirty pages are buffered in memory and written back later. Durability only requires that the *log* record has been flushed—whatever is still dirty in memory can be reconstructed by replaying it.
+
+### Concurrency: latches
+
+Careful concurrency control is needed when multiple threads access the tree, because a reader passing through a page mid-split could see a parent pointing at one child while the boundary keys are inconsistent—a tree in an intermediate, nonexistent state. B-tree implementations protect their in-memory page structures with **latches** (lightweight locks), typically held for the few moments a page is being examined or modified. Log-structured engines get much of this for free: background merges never touch live files, and new segments are swapped in atomically.
+
+### Variants and optimizations
+
+Half a century of engineering has produced many refinements:
+
+- **Copy-on-write B-trees** (as in LMDB): instead of overwriting pages, write the modified page to a new location and create new versions of its ancestors pointing there. No WAL is needed (the new root is the commit point), and readers can safely snapshot the old tree version—the foundation for snapshot isolation, which we meet later in the course.
+- **Abbreviated keys**: interior pages only need enough key information to act as range separators, so long keys can be truncated, raising the branching factor and lowering the depth.
+- **Sibling pointers**: leaf pages linked left-to-right let a range scan walk keys in order without revisiting parents.
+- **Sequential leaf layout**: trying to place leaf pages in key order on disk so scans are sequential—though this degrades as the tree grows, whereas LSM compaction re-achieves it naturally.
+
+## Practical Worked Examples
+
+<Calculation title="Branching factor from page geometry" summary="A 16 KiB interior page with 32-byte entries yields a branching factor of 512">
+Assume an InnoDB-style engine with 16 KiB pages.
+Entry in an interior page: a child page reference (6 bytes) plus a
+boundary key of up to 26 bytes, including per-entry overhead.
+Round to 32 bytes per entry for arithmetic clarity.
+
+Branching factor = page size / entry size
+                 = 16,384 bytes / 32 bytes
+                 = 512 child references per interior page
+</Calculation>
+
+<Calculation title="How deep is a billion-row index?" summary="One billion 100-byte rows need only 4 levels, i.e. 4 page reads per lookup">
+Leaf capacity: 16,384 bytes / 100 bytes per row = about 160 rows per leaf
+(actual engines store per-record headers, so this is an upper bound).
+
+Leaves needed for 1 billion rows:
+  1,000,000,000 / 160 = 6,250,000 leaf pages
+
+Level above the leaves (each interior page points to 512 children):
+  6,250,000 / 512 = about 12,207 pages
+
+Level above that:
+  12,207 / 512 = about 24 pages
+
+Root: 1 page pointing to those 24.
+
+Total depth: root (1) + 24 + 12,207 + leaves = 4 levels.
+A point lookup reads at most 4 pages; the root and the 24 top-level pages
+total 25 pages, which fit trivially in cache, so a warm lookup touches
+disk for roughly the leaf page alone.
+</Calculation>
+
+<WorkedExample title="A page split, step by step">
+Take a leaf page responsible for the key range 333-345 that is already full, and insert key 334. There is no room, so the engine splits it: the page's contents are divided into a page for 333-337 (which absorbs the new key 334) and a page for 337-345. The parent must now carry an extra child reference with boundary key 337 between them. If the parent were also full, it would split the same way and the change would cascade upward; here the parent has space, so the split stops after rewriting two leaves and one parent-three pages written in total, plus their WAL records. Afterwards both leaves are half full, so the next dozen inserts into the same range land without further splits: the amortized cost of growth is tiny.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Let us follow one insert end to end through the engine we just sized:
+
+1. **Navigate:** starting at the root, compare 334 against boundary keys and follow the child reference whose range contains it, repeating until the leaf is reached—four page reads in our billion-row example, of which the upper three are typically cache hits.
+2. **Latch:** acquire a latch on the leaf page; discover it is full. Acquire latches on the parent (and, conservatively, possibly ancestors) since a split may propagate.
+3. **Log first:** append records describing the entire modification—split leaf into two pages with boundary 337, update parent reference—to the WAL and `fsync`. Only after the log is durable may the pages change.
+4. **Apply:** write the two new leaf pages and rewrite the parent page in place. Release latches. If a crash happens between steps 3 and 4, recovery replays the log; if it happens during step 3, an unflushed partial WAL record is detected via checksum and discarded.
+
+<ArchitectureDiagram
+  title="B-tree lookup path and a cascading page split"
+  caption="Lookups follow one page per level from root to leaf; an insert into a full leaf splits it and updates the parent's boundary keys, cascading upward only when parents are also full."
+  chart={`flowchart TD
+  ROOT["Root page (boundary keys)"] -->|"200 - 300"| MID["Interior page for 200-300"]
+  ROOT -->|"300 - 400"| MID2["Interior page for 300-400"]
+  MID --> L1["Leaf 200-249"]
+  MID --> L2["Leaf 250-270"]
+  MID2 --> L3["Leaf 300-332"]
+  MID2 --> L4["Leaf 333-345 (FULL)"]
+  L4 -->|"insert 334: split"| N1["Leaf 333-337 (holds 334)"]
+  L4 -->|"split"| N2["Leaf 337-345"]
+  MID2 -->|"parent updated: new boundary 337"| N1
+  MID2 --> N2
+  WAL["Write-ahead log: split + parent update written first, fsync, then pages applied"] -.-> L4
+`}
+/>
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="The same index problem, solved by updating in place versus appending immutable files."
+  headers={["Dimension", "B-tree (in-place pages)", "LSM-tree (immutable segments)"]}
+  rows={[
+    ["Write pattern", "Scattered random page overwrites plus a sequential WAL", "Sequential appends and large sequential merges"],
+    ["Point read cost", "Always the tree depth: 3-4 pages, cache-friendly and predictable", "Memtable check, then Bloom-filtered probe of segments back to the oldest"],
+    ["Range scan cost", "Walk linked leaves in one tree: cheap and sequential", "Merge k overlapping segments in parallel: workable but heavier"],
+    ["Crash safety", "WAL plus page checksums; torn pages detected and replayed", "Unfinished files deleted; WAL restores the memtable; segments immutable"],
+    ["Concurrency", "Latches on pages; mid-split states must be hidden", "Background merges swap files atomically; simpler concurrency story"],
+    ["Strong transactions", "Each key exists at exactly one place; range locks attach to the tree", "Multiple live copies of a key complicate locking and isolation"]
+  ]}
+/>
+
+The comparison deserves its own quantitative treatment—write amplification, read amplification, and compaction spikes—which is exactly what the next lesson does. What matters here is the shape of the argument: the B-tree trades more expensive scattered writes for *predictable* reads and a single home for each key.
+
+## Real-World Engineering Context
+
+- **PostgreSQL** (verified): uses 8 KiB pages and a heap-plus-B-tree index architecture; index leaves reference heap rows. Its **vacuum** background process reclaims space from dead rows and returns pages to use—evidence of the fragmentation cost of in-place page management.
+- **MySQL InnoDB** (verified): 16 KiB pages by default; the primary key is a clustered B-tree index with rows stored in the leaves, and secondary indexes reference the primary key rather than a heap location (a design we revisit in the lesson on [secondary and multicolumn indexes](/courses/data-intensive-applications/03-storage-and-retrieval/secondary-and-multicolumn-indexes)).
+- **LMDB** (verified): a copy-on-write B-tree used as an embedded key-value store; the same idea underlies MVCC in several engines, since old root versions remain readable snapshots.
+- **SQL Server** (verified): allows one clustered index per table, with the remainder nonclustered.
+- The ledger example in this lesson is a hypothetical teaching architecture, but the constraints it embodies—predictable p99, single location per key, range statements—are the documented reasons OLTP engines kept B-trees even after LSM-trees demonstrated higher raw write throughput.
+
+## Code Walkthrough
+
+The split logic, sketched to show exactly which pages get written and in what order:
+
+```ts
+interface Page {
+  id: number;
+  keys: number[];       // boundary keys; interior pages pair these with child ids
+  children: number[];   // empty for leaves
+  rows: Map<number, string>; // leaf payload only
+}
+
+function insertWithSplit(tree: BTree, leaf: Page, key: number, value: string): void {
+  if (leaf.rows.size < MAX_LEAF_ROWS) {
+    leaf.rows.set(key, value);            // simple case: rewrite one page
+    tree.walAppend({ type: "update", page: leaf.id, key, value });
+    tree.writePage(leaf);
+    return;
+  }
+  // Full leaf: split into two half-full pages, then fix up the parent.
+  const [left, right] = splitPage(leaf, key, value);
+  const boundary = right.keys[0];
+  tree.walAppend({ type: "split", left, right, parent: leaf.parentId, boundary });
+  tree.writePage(left);                  // order after WAL, per crash-safety rules
+  tree.writePage(right);
+  const parent = tree.readPage(leaf.parentId);
+  parent.insertChild(boundary, right.id); // may itself trigger a split upward
+  tree.writePage(parent);
+}
+```
+
+Inputs are the target leaf and the key-value pair; outputs are persisted page writes preceded by WAL records. The parent fix-up may recurse—the cascading split from the walkthrough. Limitations: this sketch ignores latch ordering (real engines latch-parents before-children to avoid deadlock), page merging on delete, and transactional visibility.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming B-tree depth grows dangerously">
+Intuition from binary trees (depth 30+ for a billion keys) does not transfer. With a branching factor of hundreds, a billion-row index is four levels deep; the top three levels are a few dozen pages that live permanently in cache. The "log" in `O(log n)` has a very large base.
+</Warning>
+
+<Warning title="Skipping the WAL because the pages look atomic">
+A page write is not an atomic hardware operation: a crash mid-write leaves a torn page, and a split touches multiple pages whose intermediate state is not a valid tree. The WAL-before-pages ordering is what makes in-place updates safe; deferring or batching the `fsync` trades durability guarantees, not bookkeeping.
+</Warning>
+
+<Warning title="Confusing latches with transaction locks">
+Latches protect the *tree data structure* for microseconds during navigation and split; transaction locks protect *logical rows and key ranges* for the duration of a transaction. A reader may briefly wait on a latch mid-split without violating isolation, and holding latches while waiting for transaction locks is a classic engine bug.
+</Warning>
+
+## Failure Scenarios
+
+1. **Torn page after power loss.** Detection: page checksums fail on read. Recovery: replay the WAL to reconstruct the page's latest committed state; in a copy-on-write variant, the old root version is still intact, so the torn page is simply abandoned.
+2. **Crash between split and parent update.** The WAL record for the split exists but the parent was never rewritten; without the WAL the child would be orphaned. Recovery replays the log so the parent gains the missing reference.
+3. **Latch convoy under hot keys.** A single leaf page covering a hot account serializes writers on its latch, becoming a latency outlier. Detection: per-page wait metrics. Mitigations: shorter latching windows, page-level partitioning of the workload, or redesigning the key so hot rows spread across leaves.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An engine uses 8 KiB pages, and each interior-page entry (child reference plus boundary key) occupies 64 bytes. Roughly how many levels does a B-tree need to index 4 billion 64-byte rows, if each leaf holds 128 rows?"
+  options={[
+    "About 3 levels",
+    "About 5 levels",
+    "About 7 levels",
+    "About 12 levels",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: about 5 levels.</strong></p>
+    <p>Branching factor = 8,192 / 64 = 128. Leaves = 4,000,000,000 / 128 = 31,250,000. Levels above leaves: 31.25M / 128 is about 244,000; / 128 again is about 1,900; / 128 again is about 15; one root above that. That is 4 interior levels plus the leaf level = 5 levels, so a lookup reads at most 5 pages.</p>
+    <p>Option A is one level short (128^3 = 2,097,152, far below 31.25 million leaves). Options C and D apply binary-tree intuition (branching factor 2), which massively overstates depth.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why does a B-tree need a write-ahead log when a log-structured storage engine needs only a short recovery log for the memtable?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A B-tree's mutation model is in-place, multi-page, and destructive. A split overwrites a leaf and its parent; if a crash interrupts the sequence, the tree on disk is left in a state that never existed as a valid structure (orphan or torn pages). The WAL preserves the pre-image path to a consistent state: because every modification is durably logged before any page changes, recovery can replay the log and finish or discard the interrupted operation.</p>
+    <p>In an LSM engine, in contrast, files are immutable once written: an unfinished SSTable can simply be deleted, and the only mutable state—the memtable—is small enough to be rebuilt from its short log. Destructive updates are precisely what create the crash-safety burden.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your OLTP service runs on a B-tree database, and a latency incident shows p99 reads at 40 ms while the median is 1 ms. Compaction-style background jobs do not exist in this engine, and the buffer pool is undersized for the index size. What is the most likely mechanism, and what are two mitigations that do not involve changing storage engines?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Mechanism:</strong> with an undersized buffer pool, upper tree levels may be evicted, so deep lookups begin missing in cache; and random leaf reads on a heavily fragmented tree or busy disk have high tail variance. The tree's read cost is only "3-4 cheap page reads" when the upper levels are resident—the guarantee degrades to multiple disk round trips when they are not.</p>
+    <p><strong>Mitigations:</strong> (1) Increase the buffer pool so the root and upper interior levels (which are tiny—the top levels of a billion-row tree are dozens of pages) plus the hot leaf working set stay resident; the upper levels alone are cheap insurance. (2) Reduce fragmentation and random I/O: rebuild/reorganize the index so leaves are densely filled and sequentially laid out, and audit any range-scan queries pulling in cold pages. Index-level tuning such as covering indexes (next lesson) can also cut how often lookups must touch heap pages at all.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "B-trees keep data sorted in fixed-size pages, updated in place, with page references forming a tree whose depth is O(log n) with a branching factor of hundreds—not 2.",
+    "The branching factor falls out of page geometry: page size divided by (key plus reference) size; with a factor of 512, a billion 100-byte rows fit in a 4-level tree of 16 KiB pages.",
+    "An insert into a full page splits it in two and updates the parent; splits cascade upward and a new root is the only way the tree gets deeper, which keeps every leaf within a few page reads of the root.",
+    "In-place updates make a write-ahead log mandatory: WAL records are fsynced before pages change, so crash recovery can replay the log and repair torn pages and interrupted splits.",
+    "Latches protect the tree structure during navigation and splits; they are short-held engine locks, distinct from transactional row and range locks.",
+    "Predictable read cost, single location per key, and range scans over linked leaves are why B-trees dominate OLTP indexing despite the higher write cost quantified in the next lesson."
+  ]}
+/>

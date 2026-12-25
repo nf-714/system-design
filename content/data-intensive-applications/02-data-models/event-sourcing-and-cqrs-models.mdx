@@ -1,0 +1,324 @@
+---
+title: "Event Sourcing and CQRS: The Append-Only Event Log as a Data Model"
+description: "Model your data as an immutable, append-only log of events, derive every read-optimized view from it by deterministic replay, and split the command side from the query side — plus the failure modes that nondeterminism, schema evolution, and deletion requirements create."
+module: "02-data-models"
+order: 5
+difficulty: "advanced"
+readingTime: 16
+prerequisites: ["data-intensive-applications-and-trade-offs", "operational-vs-analytical-systems", "relational-vs-document-trade-offs"]
+tags: ["event-sourcing", "cqrs", "event-log", "derived-data", "materialized-views", "data-models"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain the append-only, immutable event log as a **data model** — a write-optimized representation chosen deliberately, not merely a messaging technology.
+- Separate **commands** (requests that can still be rejected) from **events** (recorded facts that consumers may not refuse), and describe the CQRS split between a command side and a query side.
+- Show how **materialized views (projections)** are derived from the log by deterministic, reproducible replay — which is what makes them disposable and rebuildable.
+- Identify the hard failure modes: nondeterministic projections, evolving event schemas, global ordering, and the tension between immutable events and privacy-deletion obligations.
+- Distinguish this data-model treatment from the integration-focused **event-driven architecture** perspective in the system design course.
+
+## Introduction
+
+Every data model we have examined so far — relational tables, JSON documents, graph vertices and edges — shares one assumption: the data is *queried in the same shape in which it is written*. You store a row, and later you read that row back. In complex applications this symmetry breaks down. The shape that is natural to *write* (a stream of things that happened) is rarely the shape that is fast to *query* (the current state of the world).
+
+This lesson is about a family of data models that embraces that asymmetry instead of fighting it. **Event sourcing** makes an append-only log of immutable events the system of record. **Command query responsibility segregation (CQRS)** is the companion principle: maintain separate, read-optimized representations and derive them from the write-optimized one. Both terms grew out of the domain-driven design (DDD) community — Greg Young is the name most associated with them — but the underlying idea is much older; it appears in the database literature as state machine replication, and we will meet it again when this course discusses [databases and streams](/courses/data-intensive-applications/11-stream-processing/databases-and-streams).
+
+## The Problem Before the Solution
+
+Imagine you are building the registration system for a large technical conference. The seat-inventory domain sounds trivial until you enumerate what actually happens:
+
+- Individual attendees register online and pay by card.
+- Companies order seats in bulk, pay by invoice weeks later, and only then assign those seats to named employees.
+- A block of seats is reserved for speakers, sponsors, and volunteers.
+- Attendees cancel; companies shrink or grow their bulk orders; occasionally a payment fails and a booking is voided.
+- The organizer moves the conference to a bigger room, changing total capacity mid-sale.
+
+Now answer the question every page of the website needs: **how many seats are available right now?** With a CRUD database you would store a `bookings` table with an `active` flag, a `seat_assignments` table, and a `capacity` column somewhere, and computing availability means intersecting all of them — while every concurrent update threatens to make the answer subtly wrong.
+
+Worse, CRUD destroys the *reasons* behind state. When you flip `active` from `true` to `false` on row 4001, the record of *why* it became false — cancellation, refund, payment failure — is gone unless you bolt on a separate audit trail. The query gets harder precisely because the model keeps only the end state and throws away the history that produced it.
+
+## First-Principles Explanation
+
+### The Event Log as the System of Record
+
+Start from a deliberately provocative question: **how would you model data if writing efficiently were the only goal, and querying did not matter at all?** Arguably the simplest possible answer is an append-only sequence of self-contained events. Each event is a small record — typically JSON — carrying a timestamp, an event type, and whatever properties that type needs. Events are immutable: you never modify or delete one, you only append new events that may supersede older ones.
+
+Every change to the conference becomes one event:
+
+```json
+{ "type": "SeatsReserved", "order_id": "ORD-7", "qty": 50, "at": "2026-03-02T09:14:00Z" }
+{ "type": "SeatsReserved", "order_id": "ORD-8", "qty": 1,  "at": "2026-03-02T09:31:00Z" }
+{ "type": "SeatsCancelled", "order_id": "ORD-7", "qty": 20, "at": "2026-03-04T16:05:00Z" }
+{ "type": "CapacityChanged", "capacity": 650, "at": "2026-03-05T08:00:00Z" }
+```
+
+Append-only sequential access is also, not coincidentally, the fastest possible write pattern — a theme we develop fully in the lesson on [log-structured storage engines](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines).
+
+### Commands Become Events: The Write Side
+
+In CQRS vocabulary, an incoming user request is a **command**: "reserve 2 seats." A command has not happened yet, so it can be **rejected** — the conference might be full. The command handler validates the request against the current state of the world (derived from the events), and only if the command is valid does it append the corresponding **event**: "2 seats were reserved." Once appended, the event is a *fact*. It really happened, and no downstream consumer is allowed to refuse it.
+
+Two modeling conventions follow directly from this:
+
+- **Name events in the past tense.** `SeatsWereReserved`, not `ReserveSeats`. Even if the user later cancels, it remains true that they once held a booking; the cancellation is a separate, later fact.
+- **The log contains only valid events.** Validation belongs entirely to the command side. A projection that receives a `SeatsReserved` event must apply it — if it could reject events, the log would no longer be a reliable source of truth.
+
+### Projections and Read Models: The Query Side
+
+The query side consists of **materialized views** (also called projections or read models): precomputed representations, each shaped for a specific query pattern. The conference system might maintain three:
+
+- a *booking status* view keyed by order, for the attendee-facing "my tickets" page;
+- an *aggregates* view for the organizer dashboard (sales over time, cancellations by reason);
+- a *badge files* view that produces printable attendee badges.
+
+Each view is updated by a consumer that processes events in log order. Crucially, the views can use **any data model and any database** — a relational table for the booking view, a document store for the dashboard, plain files for badges — and each is denormalized for its reads. This is the same "derive read-optimized state from a system of record" move that ETL performs between operational and analytical systems (see [operational vs analytical systems](/courses/data-intensive-applications/01-foundations-of-data-systems/operational-vs-analytical-systems)), tightened into a near-real-time loop. We will generalize it further with [materialized views and data cubes](/courses/data-intensive-applications/03-storage-and-retrieval/materialized-views-and-data-cubes).
+
+### Replay: Derived State Must Be Reproducible
+
+The single most important discipline of event sourcing is this: **every view must be a pure function of the event log.** You should always be able to drop a projection, replay the same events in the same order through the same code, and get an identical view back.
+
+That reproducibility is where the model pays for itself:
+
+- **A bug in view maintenance is not a data incident.** Fix the code, delete the corrupted view, replay. The events — the actual business facts — were never touched.
+- **New read shapes are cheap.** Want to present the conference data a new way? Build a new projection over the existing history; no migration of live tables required.
+- **Debugging becomes tractable.** You can re-run projection code against real historical events as often as you like, inspecting its behavior step by step.
+- **Errors are reversible by construction.** A wrong event is corrected by appending a compensating event (for example, a deletion event that reverses an erroneous registration); downstream views incorporate it automatically. In-place CRUD, by contrast, makes committed changes hard to undo cleanly.
+- **The log is the audit trail.** Regulated industries that must demonstrate what happened and when get auditability for free.
+
+### Evolving the Model Without Rewriting History
+
+Because events are immutable, evolution means *addition*, not mutation: new event types, and new optional properties on existing event types, are appended alongside old events; older events stay byte-for-byte intact. Projections handle both old and new shapes — often through a small translation layer (commonly called an *upcaster*) that normalizes old events to the current schema before processing. This is the same additive-only evolution discipline we formalize in [schema evolution](/courses/data-intensive-applications/04-encoding-and-evolution/schema-evolution).
+
+### Ordering: The Quiet Requirement
+
+The whole scheme leans on one physical requirement: every projection must observe events **in exactly the order they appear in the log**. If one view processes a booking before its cancellation and another processes them interleaved differently, the views disagree about the world. A single-partition log gives you this for free; a distributed one does not — ordering across machines is precisely the hard problem that [consensus and ordering guarantees](/courses/data-intensive-applications/09-consistency-and-consensus/ordering-guarantees-and-causality) address.
+
+### Event Sourcing Is Not (Just) Event-Driven Architecture
+
+The system design course covers event-driven architecture as an **integration** pattern: services decoupled through a message broker, with delivery semantics, retries, and dead-letter queues. That treatment — see [event-driven architecture](/courses/system-design/06-event-driven-architecture/event-driven-architecture), [CQRS](/courses/system-design/06-event-driven-architecture/cqrs), and [event sourcing](/courses/system-design/06-event-driven-architecture/event-sourcing) in that course — asks "how do services *communicate*?"
+
+This lesson asks a different question: "what is the **data model**?" Here the event log is the system of record for your own domain state — the *storage* — not a transport between systems. The two views compose: a Kafka topic can hold your event log while stream processors maintain the projections, a design explored in [event-driven dataflow](/courses/data-intensive-applications/04-encoding-and-evolution/event-driven-dataflow). But you can also run event sourcing entirely inside one service on a plain database table with an auto-incrementing sequence — no broker at all. Event sourcing is a modeling decision; event-driven architecture is a communication decision.
+
+## Practical Worked Examples
+
+<Calculation title="Computing Seat Availability by Replay" summary="Fold the event log to answer the hard query deterministically">
+Start of log: capacity = 0, reserved = 0.
+
+Event 1: ConferenceCreated, capacity = 500
+  capacity: 0 -> 500 ; reserved: 0
+
+Event 2: SeatsReserved, qty = 50 (bulk order ORD-7)
+  reserved: 0 + 50 = 50
+
+Event 3: SeatsReserved, qty = 1 (attendee order ORD-8)
+  reserved: 50 + 1 = 51
+
+Event 4: SeatsCancelled, qty = 20 (part of ORD-7)
+  reserved: 51 - 20 = 31
+
+Event 5: CapacityChanged, capacity = 650 (bigger room)
+  capacity: 500 -> 650 ; reserved stays 31
+
+Available seats = capacity - reserved = 650 - 31 = 619
+
+Delete the view, replay all five events, and you get 619 again — every time, in every view, forever.
+</Calculation>
+
+<Calculation title="Rebuild Time for a Large Projection" summary="Replay turns view recovery into a throughput problem">
+Event log size: 40,000,000 events (five years of conference history)
+Projection throughput: 20,000 events per second (modest single consumer)
+
+Rebuild time = 40,000,000 / 20,000 = 2,000 seconds = about 33 minutes
+
+Implications:
+  - Losing a projection costs ~33 minutes of catch-up, not a data-loss incident.
+  - A burst of 2,000 extra events per second just makes the consumer lag;
+    it can catch up later at its own pace (the log absorbs the burst).
+  - To cut rebuilds to ~3 minutes you need ~222,000 events per second
+    of parallel replay — which is why partitioned logs exist.
+</Calculation>
+
+The following TypeScript shows how small the "database" really is when the log is the model. Input is the event array; output is the state summary; note that it maintains no state except what it derives.
+
+```ts
+type ConferenceEvent =
+  | { type: "ConferenceCreated"; capacity: number }
+  | { type: "SeatsReserved"; qty: number }
+  | { type: "SeatsCancelled"; qty: number }
+  | { type: "CapacityChanged"; capacity: number };
+
+function fold(events: ConferenceEvent[]) {
+  let capacity = 0;
+  let reserved = 0;
+  for (const e of events) {
+    if (e.type === "SeatsReserved") reserved += e.qty;
+    else if (e.type === "SeatsCancelled") reserved -= e.qty;
+    else capacity = e.capacity;
+  }
+  return { capacity, reserved, available: capacity - reserved };
+}
+```
+
+The limitations are the interesting part: this fold is correct only because it is deterministic — no wall-clock reads, no external API calls, no randomness. The moment it consults the outside world, replay stops reproducing the same answer.
+
+## Step-by-Step Walkthrough
+
+Let us trace one attendee journey end to end, from click to every view catching up:
+
+1. **Command arrives.** The client posts `ReserveSeats(conference, qty=2)`.
+2. **Validation.** The command handler loads the current seat-count state (from its own projection or by folding recent events), sees 619 available, and accepts.
+3. **Append.** The handler appends `SeatsReserved(qty=2)` to the log. This single append is the commit point.
+4. **Fan-out.** Each projection consumes the new event in order: the booking-status view marks the order confirmed; the dashboard view bumps today's sales chart; the badge pipeline queues a badge for the named attendee.
+5. **Query.** Seconds later the attendee refreshes the page; the query side serves the booking-status view. Until the projection catches up, the read side may briefly lag the write side — CQRS trades read-your-write immediacy for read and write freedom.
+6. **Failure and replay.** Suppose the dashboard view's code had a bug that miscounted bulk orders. Engineers fix the code, delete only that view, replay 40 million events, and 33 minutes later the dashboard is correct — bookings and badges were never touched.
+
+<ArchitectureDiagram
+  title="Event Sourcing and CQRS: One Write Model, Many Read Models"
+  caption="A command is validated, becomes an immutable event in the append-only log, and every projection derives its own read-optimized view by consuming events in log order."
+  chart={`
+flowchart LR
+  Client["Client (web / mobile)"] -->|"command: ReserveSeats(qty=2)"| Cmd["Command handler: validate against current state"]
+  Cmd -->|"reject: NotEnoughSeats"| Client
+  Cmd -->|"append"| Log["Append-only event log (system of record)"]
+  Log --> P1["Projection: booking status view"]
+  Log --> P2["Projection: organizer dashboard"]
+  Log --> P3["Projection: badge printing files"]
+  P1 --> Query["Query API (read models)"]
+  P2 --> Query
+  P3 --> Query
+  Query -->|"available seats, order status"| Client
+`}
+/>
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="The same domain can be stored as mutable current state or as an immutable event history; each choice moves complexity to a different place."
+  headers={["Dimension", "In-place CRUD (mutable state)", "Event sourcing + CQRS"]}
+  rows={[
+    ["Write representation", "Rows updated in place; only latest state survives", "Immutable, append-only event log"],
+    ["Read representation", "Same tables serve reads and writes", "Separate, purpose-built projections per query pattern"],
+    ["History and audit", "History destroyed on update; audit must be bolted on", "Complete history by construction; log doubles as audit trail"],
+    ["Bug recovery", "Bad state must be fixed surgically in place", "Fix projection code, delete the view, replay the log"],
+    ["Writing new query shapes", "New indexes or reporting queries over live schema", "Add a new projection over existing history"],
+    ["Write throughput", "Random-access updates, contention on hot rows", "Sequential appends absorb bursts; consumers catch up later"],
+    ["Consistency of derived state", "Single representation, strong within transactions", "Views lag the log; eventual consistency between views"],
+    ["Operational surface", "One database to run", "Command side, log storage, and projection pipelines to build and monitor"]
+  ]}
+/>
+
+The prose trade-offs deserve equal attention. Event sourcing buys **intent** — "the booking was cancelled" carries meaning that "row 4001 was set to false" does not — and **evolvability**, because new features are new event types and new projections rather than migrations of history. It costs **latency on the read side** (views lag), **a second system to operate** (the projections), and, most seriously, **determinism discipline**. If a projection calls an external service — say, converting a price using today's exchange rate — rebuilding it tomorrow yields a different view than the original build. To stay replayable you must embed the exchange rate in the event itself, or query a historical rate that always returns the same answer for the same timestamp.
+
+Two more structural problems follow from immutability. First, **privacy deletion**: users may have a legal right (under GDPR) to erase personal data, but events cannot be edited without breaking replay. Workarounds include per-user logs that can be dropped whole, storing personal fields outside the event payload, or crypto-shredding — encrypting personal data with a key you destroy to make it unreadable — each of which complicates rebuilds. Second, **side effects on replay**: if a projection sends emails or charges cards, a rebuild will resend them. Side effects must be gated to fire only on live events, not replays.
+
+## Real-World Engineering Context
+
+- **Dedicated event-sourcing databases (verified):** EventStoreDB is purpose-built for the pattern; Marten implements event sourcing on top of PostgreSQL; the Axon Framework provides it as an application framework for the JVM. Any database can host the pattern — the only hard requirement is preserving log order for every consumer.
+- **Kafka as the log (verified):** Kafka's partitioned, append-only log design — covered from the messaging side in [Kafka and RabbitMQ](/courses/system-design/06-event-driven-architecture/kafka-and-rabbitmq) — makes it a common event-log store, with stream processors maintaining materialized views; this is the *databases inside-out* theme of module 11.
+- **Audit-driven adoption (verified practice):** finance and healthcare systems adopt event sourcing where regulators demand demonstrable history; the log-structured, batch-and-stream processing patterns in modules 10 and 11 grew from the same insight.
+- **Teaching architecture (hypothetical):** the conference system in this lesson is a simplified composite of the canonical examples in the event-sourcing literature; real conference platforms rarely expose this machinery, but order-management and booking domains use the same shapes.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Appending events without validating commands">
+If two services both append a `SeatsReserved` event for the last seat, you have oversold. Validation must happen on the command side, against current state, before the append — the log itself enforces nothing.
+</Warning>
+
+<Warning title="Building nondeterministic projections">
+A projection that reads the current time, calls a currency API, or uses `Math.random()` will produce a different view on every rebuild. Nondeterminism silently destroys the single biggest benefit of the model — reproducible replay.
+</Warning>
+
+<Warning title="Treating the event log as just a message queue">
+Publishing events for integration while keeping the *real* state in a mutable database gives you neither auditability nor rebuildable views. The log must be the system of record, and views must be disposable caches derived from it.
+</Warning>
+
+<Warning title="Changing event schemas in place">
+Editing old events to match a new format breaks the promise that replay reproduces history. Evolve additively: new event types, optional new fields, and upcasters that translate old events on read.
+</Warning>
+
+## Failure Scenarios
+
+1. **Projection drift.** Two consumers read the log through different code versions and produce conflicting views. *Detection:* periodic checksums of derived state between views. *Recovery:* rebuild the laggard from the log — assuming projections are deterministic, which is why that discipline exists.
+2. **Poison event after evolution.** An old consumer receives a new event type it cannot parse and stalls at that offset. *Detection:* consumer lag alerts. *Recovery:* deploy a consumer that skips or upcasts unknown types; the additive-only evolution rule makes new types safe to ignore.
+3. **Replay storms with side effects.** An engineer rebuilds a projection that, unknown to them, also sends confirmation emails — 40 million replays later, every attendee is re-emailed. *Mitigation:* isolate side effects behind a flag that replay mode disables, and make side-effecting consumers subscribe to a *notification* stream of new events rather than replaying history.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A projection that maintains an organizer dashboard fetches the current USD-to-EUR exchange rate from an external API every time it processes a TicketPurchased event. What is the consequence when the projection is deleted and rebuilt six months later?"
+  options={[
+    "The rebuild produces exactly the same dashboard as before, because the events are unchanged",
+    "The rebuild produces different numbers than the original build, because the external rate changed between builds — the projection is nondeterministic",
+    "The rebuild fails outright, because external API calls are forbidden during replay",
+    "Nothing changes, because exchange rates are constant over time"
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Replay reproduces a view only if the projection is a pure function of the event log. An external call whose answer depends on <em>when</em> it is made breaks that purity: the original build used March rates, the rebuild uses September rates, and the two dashboards disagree even though the events are identical.</p>
+    <p>The fix is to make the needed information part of the input: either record the exchange rate inside the event when it is appended, or query a historical rate service that returns the same value for the same timestamp every time. Option C is tempting but wrong — the system cannot mechanically forbid the call; determinism is an engineering discipline, not a runtime check.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain the difference between a command and an event, and why the rule that 'the log contains only valid events' forces validation to live entirely on the command side."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A <strong>command</strong> is a request for something to happen — 'reserve two seats' — and it can still be rejected (the conference may be full). An <strong>event</strong> is the recorded fact that something did happen — 'two seats were reserved' — expressed in the past tense because it is now true forever, regardless of later cancellations.</p>
+    <p>If consumers were allowed to reject events, the log would stop being a shared source of truth: every projection could accept a different subset of history and the views would diverge with no way to reconcile. By reserving rejection for the command side — where current state is checked before anything is appended — the log stays a sequence of facts that every consumer must apply in order, which is exactly what makes replay a reliable recovery mechanism.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your event-sourced system stores five years of order history. A regulator requires that you track every state change for audit, while privacy law gives users the right to have personal data deleted. Propose a design that satisfies both without breaking replay."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Keep the audit requirement and the personal-data requirement in different places.</strong> The event log keeps full, immutable history — but events carry only domain identifiers and non-personal facts (amounts, timestamps, order IDs). Personal fields (name, address, email) live in a separate per-user store referenced by user ID, and are encrypted with a per-user key.</p>
+    <p>A deletion request then destroys the key — crypto-shredding — making the personal data unreadable without ever editing an event, so replay of the audit log is unaffected. Alternatively, partition the log per user so a user's events can be dropped wholesale; that preserves replay for everyone else but loses that user's audit trail, which is usually the wrong trade for regulated data.</p>
+    <p>The cost: projections that need personal data must join the encrypted store at read time, and rebuilds must respect deletion — one more reason side effects and external lookups deserve careful isolation in projection code.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="advanced"
+  prompt="A conference log contains, in order: ConferenceCreated(capacity=400), SeatsReserved(qty=30), SeatsReserved(qty=5), SeatsCancelled(qty=10), CapacityChanged(capacity=450), SeatsReserved(qty=120). Compute available seats after each event, then explain what happens if one projection consumes these events in a different order."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Folding in order (capacity minus reserved):</p>
+    <ul>
+      <li>After event 1: capacity 400, reserved 0, available <code>400</code></li>
+      <li>After event 2: reserved 30, available <code>370</code></li>
+      <li>After event 3: reserved 35, available <code>365</code></li>
+      <li>After event 4: reserved 25, available <code>375</code></li>
+      <li>After event 5: capacity 450, reserved 25, available <code>425</code></li>
+      <li>After event 6: reserved 145, available <code>305</code></li>
+    </ul>
+    <p>If a projection applies <code>SeatsCancelled(qty=10)</code> before the reservation it cancels, reserved can go negative or land on a different value; if it applies <code>CapacityChanged</code> last, availability is computed against the wrong room. Correct end state is <strong>305 available</strong>; any reordering that still yields 305 does so only by luck of arithmetic. This is why the event storage system must guarantee that every consumer sees events in exact log order — a guarantee that is trivial on a single partition and requires ordering machinery like sequence numbers or consensus once the log itself is distributed.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Event sourcing is a data model: an append-only, immutable log of past-tense facts is the system of record, chosen because it is the fastest, most expressive representation for writes.",
+    "CQRS splits the system into a command side (validate, then append) and a query side (projections/materialized views in any data model, each denormalized for its reads).",
+    "The core discipline is reproducibility: every view must be a pure function of the log, so views can be deleted, rebuilt, debugged, and extended without touching the facts.",
+    "Evolution is additive — new event types, optional fields, upcasters — never in-place edits of history; ordering of events across every consumer is a hard requirement, not a nicety.",
+    "The hard problems are nondeterministic projections, personal-data deletion versus immutability (crypto-shredding, per-user logs), and suppressing side effects during replay.",
+    "Unlike the event-driven architecture treatment in the system design course, which is about services communicating, event sourcing here is about how your own domain state is modeled and stored."
+  ]}
+/>

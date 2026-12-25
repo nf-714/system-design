@@ -1,0 +1,296 @@
+---
+title: "Transactions and the Real Meaning of ACID"
+description: "Why transactions exist — the concurrent writes, mid-write crashes, and error-handling complexity they mask — and what ACID actually guarantees: atomicity as abortability, consistency as application invariants, single-object versus multi-object operations, savepoints, and the risks of retrying."
+module: "07-transactions-and-isolation"
+order: 1
+difficulty: "beginner"
+readingTime: 18
+prerequisites: ["b-trees", "single-leader-replication", "failover-and-node-outages", "sharding-and-secondary-indexes"]
+tags: ["transactions", "acid", "atomicity", "isolation", "durability", "savepoints", "retry"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain the three categories of problems transactions mask — concurrent clients stepping on each other, faults striking in the middle of multi-step writes, and the error-handling explosion of partial failure — and why hiding them simplifies the programming model.
+- Give the precise meaning of each ACID letter, including why atomicity is better understood as *abortability*, why consistency is a property of the *application* as much as the database, and why durability is a risk-reduction spectrum rather than an absolute.
+- Distinguish single-object guarantees (atomic writes to one row or document) from multi-object transactions, and identify the situations — foreign keys, denormalized data, secondary indexes — where only the latter is enough.
+- Use savepoints and nested transactions for partial rollback, and list the situations where blindly retrying an aborted transaction is unsafe.
+
+## Introduction
+
+Data systems fail in boring, predictable ways: a disk fills up, a process is killed, a network connection drops, two clients write the same record at the same time. None of these faults is exotic, but each of them can strike *between* two steps of a multi-step update, leaving the database in a state no line of your code ever intended to produce. Defending against every such interleaving by hand — in every function, for every fault, in every combination — is a losing battle.
+
+The transaction is the abstraction that fights this battle for you. It groups several reads and writes into a logical unit: the database either applies all of them or none of them, and it does so while shielding you from at least some of the concurrency between clients. Transactions are not a law of nature; they were engineered, around 1975 in IBM's System R, with one purpose — making database applications simpler to write correctly. The MySQL, PostgreSQL, Oracle, and SQL Server transaction machinery of today is uncannily similar to System R's, half a century later.
+
+This lesson is about what transactions actually promise, because the everyday summary — "ACID compliance" — hides enormous variation between systems. The system design course has a practitioner-level companion lesson on [transactions and ACID](/courses/system-design/03-databases/transactions-and-acid); here we take the letters apart and look at the design decisions underneath, which the rest of this module builds on.
+
+## The Problem Before the Solution
+
+Imagine you are building the payment side of a small marketplace. A refund is one logical operation, but physically it is several writes: insert a row into the `refunds` table, decrement the customer's balance in `accounts`, append an entry to a per-customer `audit_log`, and update a daily totals row for finance. Now enumerate what can go wrong:
+
+1. **A crash mid-sequence.** The process dies after writing the refund row but before updating the balance. Is the refund issued or not? The database cannot tell you — you must reconstruct the answer from partial state, and every downstream system (the customer's email, the finance export) must handle a half-applied refund.
+2. **A concurrent writer.** While your refund sequence runs, another request increments the same customer's balance for a new purchase. Depending on timing, your "decrement by $40" may be computed from a balance the other write has already superseded, and one of the two updates silently vanishes.
+3. **Error handling combinatorics.** Without transactions, every operation can partially succeed. Four writes give roughly sixteen combinations of succeeded and failed steps (2 to the power 4). Each caller must reason about each combination, write compensation logic for each, and test each. This is the real cost of missing atomicity: not one dramatic failure, but an application riddled with recovery code that is itself untested.
+
+A transaction collapses this state space. Wrap the four writes in `BEGIN` ... `COMMIT`, and the database promises: all four writes happen, or none do, and (at a price we quantify in the next two lessons) the writes are less likely to trample each other. The application's error handling shrinks to two branches — committed or aborted — and an aborted transaction can simply be retried.
+
+## First-Principles Explanation
+
+### Atomicity: the guarantee is abortability
+
+In everyday English, *atomic* means indivisible. In ACID, atomicity is not about concurrency at all — that is isolation's job. ACID atomicity answers a different question: *what happens if a fault occurs after some of a transaction's writes have been applied?* If a transaction cannot complete — process crash, network cut, disk full, constraint violation — the database aborts it and discards or undoes every write it made. The database ends in one of two states: all of the transaction's writes, or none of them, never a subset.
+
+The defining feature is therefore **abortability**. Atomicity simplifies error handling because an aborted transaction is known to have changed nothing, so retrying it cannot double-apply a partial change. Without it, a failure partway through leaves the application guessing which writes took effect, and a naive retry risks duplicating writes that actually succeeded.
+
+### Consistency: the guarantee is mostly yours
+
+*Consistency* is the most overused word in this book's vocabulary. It has meant replica consistency (as in the [replication lag lesson](/courses/data-intensive-applications/05-replication/replication-lag-and-consistency-guarantees)), consistent snapshots, consistent hashing (as in [rebalancing partitions](/courses/data-intensive-applications/06-sharding/rebalancing-partitions)), linearizability (as in the [CAP theorem](/courses/system-design/05-distributed-systems/cap-theorem)), and, in ACID, something else again: an **application-specific notion of the database being in a good state**.
+
+In ACID, consistency means *invariants* — statements about your data that must always hold. In accounting: the sum of all account balances must equal the total money tracked by the system; every credit has a matching debit. A transaction takes a valid state and, if it is written correctly, leaves a valid state. But — and this is the crucial subtlety — the database can only enforce the invariants you *declare*: foreign keys, unique constraints, check constraints, occasionally triggers or materialized views. An invariant like "at least one doctor is on call per shift" involves multiple rows and cannot be expressed in most constraint systems; preserving it is the application's job. The letter C is thus a joint property of the database and the code that uses it, which is why theorists point out that C does not really belong in a description of database guarantees at all.
+
+### Isolation: the guarantee that is usually weakened
+
+Isolation means concurrently executing transactions cannot observe or disrupt each other's intermediate states. The textbook ideal is **serializability**: the database guarantees that the outcome is the same as if each transaction had run alone, one at a time, even though they actually ran concurrently.
+
+Serializability has a performance cost, and this is where practice diverges from theory. Most databases ship with — and default to — isolation levels *weaker* than serializable, which permit specific, documented race conditions. Some systems even name a level "serializable" while implementing something weaker (Oracle's "serializable" is actually snapshot isolation, which we meet in a later lesson). The anomalies that leak through weak isolation — dirty reads, lost updates, write skew — are the subject of the next lessons, so here we only fix the vocabulary: **isolation is a dial, not a switch, and the dial position is usually not what the marketing says.**
+
+### Durability: the guarantee is a risk spectrum
+
+Durability promises that once a transaction is reported as committed, its writes will not be lost, even if the machine loses power immediately after. On a single node this means the write has reached non-volatile storage — in practice, a write-ahead log flushed with `fsync` (the mechanism we saw when making [B-trees reliable](/courses/data-intensive-applications/03-storage-and-retrieval/b-trees)). In a replicated database it may mean the write has been copied to some number of replicas, echoing the quorum trade-offs of [leaderless replication](/courses/data-intensive-applications/05-replication/leaderless-replication-and-quorums).
+
+Perfect durability does not exist. Disks and SSDs fail in correlated ways; a power cut can make an SSD violate its own write guarantees; asynchronous replication loses the most recent commits when a leader dies, as we saw during [failover](/courses/data-intensive-applications/05-replication/failover-and-node-outages). Durability is a portfolio of risk-reduction techniques — disk flush, replication, backups — and the honest question is never "is it durable?" but "which risks have I reduced, at what latency cost?"
+
+### Single-object versus multi-object operations
+
+Atomicity and isolation both have a scope question: *what counts as "the operation"?* Storage engines almost universally give you single-object atomicity and isolation: write a 20 kB JSON document, and a reader will never see a truncated fragment; a crash mid-write recovers to the old or the new value, never a splice. This is implemented with a per-object lock plus a log for crash recovery. Many systems also offer atomic single-object operations such as increments and conditional writes — the database equivalent of a CPU's compare-and-swap.
+
+Useful as they are, these are not transactions in the usual sense. A key-value store's "multi-put" may succeed for some keys and fail for others; a document database's atomic update touches one document; Cassandra's lightweight transactions and Aerospike's strong-consistency mode linearize access to a *single* object and say nothing about two objects staying in sync. Real multi-object transactions need a way to group operations — in relational databases, everything between `BEGIN` and `COMMIT` on a connection belongs to one transaction — and three situations absolutely require that grouping:
+
+- **Denormalized data.** A mailbox list plus a denormalized unread counter must change together; if the new email is visible while the counter is not yet incremented, the user sees a database that contradicts itself.
+- **Foreign-keyed references.** Inserting a customer and their first order must leave the reference valid.
+- **Secondary indexes.** Every row update is also an update to each index that covers it; without multi-object atomicity, a record can appear in one index and not another.
+
+That last one is worth remembering: it is precisely why updating a secondary index in a [sharded store](/courses/data-intensive-applications/06-sharding/sharding-and-secondary-indexes) is hard — the index fragments live on other shards.
+
+### Weak versus strong guarantees
+
+Transactions were the main casualty of the first NoSQL wave: many of those systems dropped them entirely, and a popular belief formed that transactions were fundamentally unscalable. That belief turned out to be wrong — the "NewSQL" systems (Spanner, CockroachDB, TiDB, FoundationDB, YugabyteDB) combine sharding with consensus protocols to provide strong transactional guarantees at large scale. But not every workload needs them. The engineering position is symmetric: stronger guarantees cost latency, throughput, and availability; weaker guarantees push correctness work into the application. Because "ACID compliant" is now mostly a marketing term, the only professional posture is to read the documentation and determine which anomalies your chosen isolation level permits — and to make sure your application can tolerate exactly those.
+
+### Savepoints and nested transactions
+
+Real transactions sometimes need *partial* rollback: you are inside a long transaction, a secondary step fails (say, writing to an optional analytics table), and you want to undo the last step without throwing away the preceding twenty minutes of work. SQL's answer is the **savepoint**:
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 40 WHERE id = 7;
+SAVEPOINT before_audit;
+INSERT INTO audit_log (account_id, delta) VALUES (7, -40);
+-- suppose this insert fails a constraint
+ROLLBACK TO SAVEPOINT before_audit;
+-- transaction continues: fix and retry, or skip the audit row
+COMMIT;
+```
+
+A savepoint is a named marker *inside* a transaction. Rolling back to it undoes work after the marker but keeps the transaction open; the savepoint can be re-established and the step retried. Some systems (and some ORs) expose this as **nested transactions**: an inner "transaction" that can commit or roll back independently, with the outer transaction still governing durability. Under the hood this is nearly always savepoints — there is one real transaction, with interior markers, and the outermost `COMMIT` is the only one that makes the work durable. Two consequences matter in practice: aborting an inner unit does not release locks acquired by the outer unit, and retrying an inner unit after a rollback still needs the same error discipline as retrying a full transaction.
+
+## Practical Worked Examples
+
+### Worked Example: the unread counter, with and without atomicity
+
+A mail application stores the message list and, for speed, a denormalized `unread_count` column on the `users` table. Receiving a message is two writes: insert the email, increment the counter. Marking read is also two writes: update the flag, decrement the counter.
+
+Without multi-object atomicity, a crash between the two writes in "receive" leaves the database showing one unread message in the list and a counter that disagrees. Worse, if a *user-facing read* interleaves between the two writes, the user momentarily sees an inconsistent pair — the multi-object isolation failure we formalize in the next lesson. With a transaction, both failures become benign: the crash aborts to a consistent state, and isolation prevents the halfway state from ever being observed.
+
+### Worked Example: what atomicity does for retry math
+
+<Calculation title="Abort Probability for a Multi-Write Transaction" summary="Atomicity turns partial failure into a clean retry; the math shows why the retry loop stays small">
+Suppose a transaction performs 4 writes (refund row, balance decrement,
+audit entry, daily total) and each write independently has a 0.5 percent
+chance of triggering an abort (constraint, timeout, deadlock):
+
+Probability all four succeed:
+  (1 - 0.005) ^ 4 = 0.995 ^ 4 = 0.98015 approximately
+
+Probability the transaction aborts at least once:
+  1 - 0.98015 = 0.01985, i.e. about 1.985 percent, roughly 2 percent
+
+Expected number of attempts per completed transaction:
+  1 / 0.98015 = 1.0202
+
+So a 2 percent abort rate costs about 2 extra attempts per 100
+transactions - trivial IF each abort is clean. Without atomicity,
+the same 2 percent of attempts end in partially applied state, and
+each of those needs bespoke compensation code with its own failure
+rate instead of one uniform retry.
+</Calculation>
+
+The point of the arithmetic is not the exact number — your fault rates differ — but the shape: a clean-abort world converts failure probability into a small, uniform retry overhead, while a partial-failure world converts it into case-by-case recovery code.
+
+## Step-by-Step Walkthrough
+
+The lifecycle of a transaction, from the application's point of view, is a small state machine:
+
+<ArchitectureDiagram
+  title="Transaction Lifecycle: Commit, Abort, and Retry"
+  caption="A transaction either commits all of its writes or aborts and discards them; aborted transactions are retried, and savepoints allow interior recovery without discarding the whole transaction."
+>
+```mermaid
+flowchart TD
+  A["BEGIN transaction"] --> B["Execute reads and writes"]
+  B --> C{"Error or fault?"}
+  C -- "no" --> D["COMMIT"]
+  D --> E["Durability: flush log, replicate as configured"]
+  C -- "yes" --> F{"Savepoint covering the failed step?"}
+  F -- "yes" --> G["ROLLBACK TO SAVEPOINT"]
+  G --> B
+  F -- "no" --> H["ABORT: undo or discard all writes"]
+  H --> I["Release all locks"]
+  I --> J{"Transient error (deadlock, timeout)?"}
+  J -- "yes" --> A
+  J -- "no" --> K["Surface error to application"]
+```
+</ArchitectureDiagram>
+
+1. **Open the unit.** The application (or its driver, or its ORM) issues `BEGIN`. From here, the database tracks which subsequent operations belong to this transaction — on a connection, typically everything up to the matching `COMMIT`.
+2. **Work, with interior recovery available.** Reads and writes proceed; savepoints can be planted to make secondary steps recoverable without restarting the unit.
+3. **Commit.** On `COMMIT`, the database makes the writes durable (write-ahead log flush; replication if configured) and only then acknowledges success. All the writes become visible to other transactions together.
+4. **Abort.** On any fault that threatens the guarantees — crash, constraint violation, deadlock — the database discards or undoes the transaction's writes, releases every lock it held, and reports an error. The database is left exactly as if the transaction never ran.
+5. **Retry, carefully.** The application retries an aborted transaction only after *transient* errors (deadlock, timeout, failover), ideally with backoff and a retry cap; permanent errors (constraint violations) need code changes, not retries.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Correctness mechanisms by scope, from none to multi-object transactions."
+  headers={["Mechanism", "Guarantees", "Costs", "Typical use"]}
+  rows={[
+    ["No transactions (best effort)", "Database does its best; partial application possible", "Application owns all recovery and concurrency logic", "Leaderless stores tuned for availability"],
+    ["Single-object atomic writes", "One row or document updated atomically and in isolation", "Only one object; no cross-object invariants", "Counters, document updates, cache entries"],
+    ["Multi-object transactions (weak isolation)", "Atomicity and durability across objects; limited isolation", "Locking overhead; permitted anomalies need app review", "Default mode of most relational databases"],
+    ["Multi-object transactions (serializable)", "All of the above plus serial execution equivalence", "Highest locking or validation cost; deadlock-prone", "Financial ledgers, booking systems"]
+  ]}
+/>
+
+The deeper trade-off is philosophical and worth stating explicitly: a transaction system bets that pushing complexity *into the database* (so every application benefits from it) beats pushing complexity *into every application* (so each one re-derives it, imperfectly). The NoSQL era tested the opposite bet and, for general-purpose workloads, lost — but for workloads that genuinely need only single-object guarantees, skipping transactions remains a legitimate latency and availability win.
+
+## Real-World Engineering Context
+
+- **Verified — the Post Office Horizon scandal:** the UK Post Office prosecuted sub-postmasters based on an accounting system whose missing transactional guarantees (probably a lack of ACID transactions) is cited as a likely technical cause of discrepancies that ruined lives — the most expensive demonstration on record of what "just handle errors in the application" costs when it fails.
+- **Verified — fifty years of System R heritage:** the transaction style in MySQL, PostgreSQL, Oracle, and SQL Server descends almost unchanged from IBM System R (1975), including `BEGIN`/`COMMIT` scoping on a session connection.
+- **Verified — NewSQL at scale:** Google Spanner, CockroachDB, TiDB, FoundationDB, and YugabyteDB provide ACID transactions across sharded, replicated data using consensus protocols, disproving the claim that strong guarantees cannot scale.
+- **Verified — ORM behavior:** Rails ActiveRecord and Django historically do *not* automatically retry aborted transactions — the exception surfaces to the application, which must decide. The rollback machinery is only half of the error-handling story; the retry loop is yours to write.
+- **Verified — single-object limits:** Cassandra's lightweight transactions and Aerospike's strong-consistency mode guarantee atomic, linearizable access to a single object only; MongoDB provides atomic multi-field updates within one document; Redis provides atomic operations on single data structures. None of these extend across objects.
+- **Hypothetical teaching example:** the marketplace refund above is invented to make the failure modes concrete; substitute any multi-table write in a system you operate.
+
+## Code Example
+
+A transactional refund with savepoint-based recovery of a secondary step, in pseudocode resembling a Python database API. Inputs: customer and amount. Output: either fully applied or fully rolled back. Limitation: retry policy and deduplication (see below) are omitted for clarity.
+
+```python
+def issue_refund(conn, customer_id, amount):
+    with conn.transaction():                 # BEGIN ... COMMIT / ROLLBACK
+        conn.execute("INSERT INTO refunds (customer_id, amount) VALUES (%s, %s)",
+                     (customer_id, amount))
+        conn.execute("UPDATE accounts SET balance = balance - %s WHERE id = %s",
+                     (amount, customer_id))
+        try:
+            with conn.savepoint("audit"):    # SAVEPOINT audit
+                conn.execute("INSERT INTO audit_log (customer_id, delta) VALUES (%s, %s)",
+                             (customer_id, -amount))
+        except ConstraintError:
+            # analytics row failed; the refund itself still commits intact
+            log.warning("audit row rejected for %s", customer_id)
+    # leaving both blocks = COMMIT; any uncaught error = full ROLLBACK
+```
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Reading ACID as a single, standardized guarantee">
+"ACID compliant" tells you almost nothing actionable. Isolation is the letter with the widest variation: the same "repeatable read" label means different guarantees in PostgreSQL, MySQL, and Db2, and one vendor's "serializable" is another's snapshot isolation. The only reliable method is to read the isolation-level documentation for your exact database and version and map each permitted anomaly against your application's invariants.
+</Warning>
+
+<Warning title="Believing the retry loop is trivial">
+Retrying an aborted transaction is the intended error-handling mechanism, but four situations break naive retries: (1) the transaction actually committed and only the acknowledgment was lost, so a retry duplicates the effect unless you add application-level deduplication; (2) the error came from overload, so aggressive retries amplify the outage — use exponential backoff, retry caps, and treat overload errors differently; (3) the error is permanent (constraint violation), so retrying is pointless; (4) the transaction had side effects outside the database (a sent email, a charged card), which an abort does not undo — those need two-phase commit or careful ordering, which later modules address.
+</Warning>
+
+- **Confusing atomicity with isolation.** A crash mid-transaction is an atomicity problem; two clients interleaving is an isolation problem. The letters are independent: a system can be perfectly atomic while permitting races, and vice versa.
+- **Counting on single-object operations for multi-object invariants.** An atomic document update cannot keep a document and its secondary index, or two documents, in sync. If your invariant spans objects, you need a multi-object transaction or application-level coordination.
+- **Treating durability as binary.** `COMMIT` returning means "durable as configured" — which might mean fsynced to one disk, or replicated to a majority. Audit the configuration the same way you audit isolation.
+
+## Failure Scenarios
+
+1. **The half-applied outage-time write.** A deploy script runs without a transaction, the network drops mid-script, and 40 of 70 schema/data updates apply. *Detection:* write set comparison against a re-runnable script. *Recovery:* make scripts idempotent and transactional; re-run from the start. *Prevention:* wrap migrations in transactions where the engine supports it.
+2. **The duplicated retry.** A payment transaction commits, but the acknowledgment is lost to a connection reset; the client retries and charges twice. *Detection:* reconciliation job comparing transaction counts against payment provider records. *Prevention:* idempotency keys — the application-side deduplication layer — on every externally visible transaction.
+3. **The invariant nobody declared.** "Total money in the system equals sum of balances" is enforced nowhere, and a buggy job silently violates it for weeks before finance notices. *Detection:* periodic integrity checks run *inside* a consistent snapshot (a tool the next lessons build). *Prevention:* enforce what the constraint system can express; test the rest in CI against a real database, not mocks.
+4. **The unbounded retry storm.** A deadlock-prone workload retries immediately on abort, amplifying contention until throughput collapses. *Detection:* retry-rate and lock-wait metrics. *Prevention:* exponential backoff with jitter, retry caps, and reducing lock hold time — the subject of the next lesson.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="A process crashes after a transaction has written 3 of its 5 rows. Which ACID property determines what happens next, and what is the correct outcome?"
+  options={[
+    "Isolation; the database must prevent other transactions from seeing the 3 written rows until the process restarts",
+    "Atomicity; the database must abort the transaction and undo or discard all 5 writes' partial effects, leaving none of them applied",
+    "Durability; the database must keep the 3 written rows because they were already applied",
+    "Consistency; the application must declare an invariant covering the 5 rows",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Atomicity concerns faults during a multi-write sequence: if the transaction cannot complete, the database aborts it and discards or undoes every write made so far. The outcome is all-or-nothing — the crashed transaction leaves no trace.</p>
+    <p>A is wrong because isolation governs interactions between <em>concurrent transactions</em>, not crash recovery. C is wrong because durability applies only after a transaction <em>commits</em>; an in-flight transaction has no durability claim. D confuses consistency (application invariants) with the crash-safety mechanism, which is atomicity.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain why the letter C in ACID is described as a property of the application as much as of the database, using an invariant that a typical database cannot enforce on its own."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>ACID consistency means <em>your</em> invariants — statements about the data being in a "good state" — hold before and after every transaction. The database can only enforce what you declare: foreign keys, uniqueness, check constraints. Those cover single-row or row-to-row properties.</p>
+    <p>Take "at least one doctor must be on call in every shift." That is a condition spanning a whole set of rows, which typical constraint systems cannot express. If two doctors concurrently take themselves off call, each transaction individually appears fine and no declared constraint fires — yet the invariant is broken. The database provides atomicity, isolation, and durability so that transactions <em>can</em> preserve such invariants, but writing the transactions to actually preserve them is the application's responsibility. That gap is exactly where the write-skew anomaly of a later lesson lives.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Your team uses a document database with atomic single-document updates and no multi-document transactions. The product stores each user's profile document and, denormalized inside it, a copy of their display name that also appears in every comment document they have written. A user renames themselves. What correctness problem does this design face, and what are the two realistic engineering responses?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>The problem:</strong> updating the display name requires changing the profile document <em>and</em> every comment document that embeds it. Each update is atomic on its own, but there is no atomic unit spanning them, so readers can observe a database where some comments show the old name and some the new — or a crash can leave the rename permanently half-applied.</p>
+    <p><strong>Response 1 — eliminate the denormalization:</strong> store a user ID in comments and join (or resolve) the display name at read time, restoring correctness with a single write. <strong>Response 2 — accept and repair:</strong> keep the denormalization for read performance, make the update idempotent and restartable, and run a background reconciliation job to converge stragglers. What you cannot honestly do is claim atomicity: the invariant "all copies of the name agree" spans multiple objects, and no single-object guarantee protects it.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A service wraps each request in a transaction and retries aborted transactions immediately, up to 20 times. During a traffic spike, the database starts rejecting writes due to lock timeouts. Why can this retry policy make the incident worse, and which three changes would you make?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Why it gets worse:</strong> lock-timeout aborts are a symptom of overload and contention. Immediate retries add load to an already saturated system while holding and re-acquiring locks, creating a feedback loop: retries increase contention, contention causes more aborts, and aborts trigger more retries. Twenty attempts also multiply the work done per user request by up to 20x at the worst possible moment.</p>
+    <p><strong>Changes:</strong> (1) Use exponential backoff with jitter so retry pressure decays instead of compounding. (2) Cap retries (a handful, not 20) and fall back to a graceful error, shedding load deliberately. (3) Distinguish error classes: retry transient faults (deadlock, failover) but never permanent ones (constraint violations), and treat overload errors as a signal to shed load or throttle rather than retry — the same discipline the durability discussion above applies to any retry loop.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Transactions exist to mask three problem classes: faults striking mid-write (atomicity), concurrent clients racing on the same data (isolation), and the error-handling combinatorics of partial failure (clean abort plus retry).",
+    "ACID atomicity is really abortability — an aborted transaction provably changed nothing, which is what makes retries safe. Isolation is a dial, not a switch, and most databases default well below serializability.",
+    "The C in ACID is your application's invariants; the database enforces only what you declare as constraints, so undeclared invariants are enforced by nothing.",
+    "Durability is a risk-reduction spectrum (fsync, write-ahead log, replication, backups), not an absolute; COMMIT means durable as configured.",
+    "Single-object atomic writes (document updates, counters, compare-and-set) are useful but are not transactions: invariants spanning multiple objects — denormalized copies, foreign keys, secondary indexes — need multi-object transactions.",
+    "Savepoints give partial rollback inside one transaction (the basis of nested transactions), but retries still require discipline: backoff, retry caps, transient-vs-permanent classification, idempotency keys, and awareness of side effects outside the database."
+  ]}
+/>

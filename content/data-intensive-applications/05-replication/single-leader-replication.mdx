@@ -1,0 +1,211 @@
+---
+title: "Single-Leader Replication: Leaders, Followers, and the Durability-Latency Trade-off"
+description: "How leader-based replication routes every write through one node, the durability versus latency math of synchronous, semi-synchronous, and asynchronous replication, and how to bring a new follower online with a snapshot plus log catch-up."
+module: "05-replication"
+order: 1
+difficulty: "beginner"
+readingTime: 13
+prerequisites: ["data-intensive-applications-and-trade-offs", "reliability-fault-tolerance-and-humans", "b-trees"]
+tags: ["replication", "single-leader", "synchronous-replication", "durability", "followers"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain the leader/follower model (also called primary/replica or active/passive) and why funneling all writes through one node keeps replicas converging to the same state.
+- Distinguish synchronous, semi-synchronous, and asynchronous replication, and quantify the latency cost and durability benefit of each.
+- Estimate how many acknowledged writes are at risk of loss when an asynchronously replicated leader fails, using throughput and replication lag.
+- Set up a new follower without downtime using a consistent snapshot plus log catch-up from a recorded log position.
+
+## Introduction
+
+Replication means keeping a copy of the same data on multiple machines connected by a network. Engineers replicate for three reasons: to keep data geographically close to users (lower latency), to keep the system working when parts of it fail (higher availability), and to spread read queries across more machines (higher read throughput). If data never changed, replication would be a one-time file copy. The entire problem is *change*: every write must reach every replica, in a way that keeps the copies identical despite crashes, slow networks, and new nodes joining.
+
+The ideas here are old — the principles have been stable since the 1970s — but mainstream engineers met them only recently, which is why replication concepts like "eventual consistency" are so often misunderstood. This lesson covers the most common arrangement in production databases today: a single leader with one or more followers. Later lessons in this module cover [what the replication log actually contains](/courses/data-intensive-applications/05-replication/replication-log-implementations), [what happens when nodes die](/courses/data-intensive-applications/05-replication/failover-and-node-outages), and [the consistency anomalies lag can cause](/courses/data-intensive-applications/05-replication/replication-lag-and-consistency-guarantees).
+
+## The Problem Before the Solution
+
+Picture a growing social network running on a single PostgreSQL box. Two pain points appear at once. First, users in Sydney complain that every query crosses an ocean to a datacenter in Virginia — profile pages take 300 ms to load. Second, every kernel security patch requires a reboot, and during that reboot the entire site is down; a disk failure could lose everything. The obvious fix is to run several copies of the database: one in Virginia, one in Sydney, one in Dublin.
+
+But copies create their own problem. Suppose a user in Sydney updates their profile photo while the copies are being made. If each replica independently accepted writes, you would need a protocol for reconciling conflicting edits — and the database would have no way to say which photo was the "real" one. What you want is a rule that keeps all copies converging to the same state with minimal coordination cost, and a way to add new copies later without taking the site down.
+
+## First-Principles Explanation
+
+### Leaders and followers
+
+Each node that stores a copy of the database is a **replica**. Single-leader replication (historically also called master/slave, a term the industry has retired) organizes them as follows:
+
+1. One replica is designated the **leader** (also called the primary or source). Clients must send all writes to the leader, which first records the new data in its local storage.
+2. The other replicas are **followers** (read replicas, secondaries, hot standbys). Whenever the leader writes new data, it also sends the change to all followers as part of a **replication log** or change stream. Each follower applies the writes in the same order the leader processed them.
+3. Clients can read from the leader *or* any follower — but only the leader accepts writes. Followers are read-only from a client's point of view.
+
+The single-writer rule is what makes this design work. Because all writes flow through one node, that node can assign a total order to the changes; followers replay that order and end up with byte-identical data. No conflict resolution is needed at replication time.
+
+This model is everywhere. It is built into relational databases such as PostgreSQL, MySQL, and Oracle (via Data Guard), and SQL Server's Always On availability groups. Document databases such as MongoDB use it, as do message brokers like Kafka, where one broker acts as leader for each partition. Consensus protocols such as Raft — used by CockroachDB, TiDB, etcd, and RabbitMQ quorum queues — are also single-leader designs that add an automatic, safe leader election procedure. If the database is sharded, each shard gets its own leader; the model applies per shard.
+
+```mermaid
+flowchart LR
+  C1["Client (writes)"] --> L["Leader\naccepts all writes"]
+  C2["Client (reads)"] --> F1
+  C3["Client (reads)"] --> F2
+  L -->|"replication log"| F1["Follower 1\nread-only"]
+  L -->|"replication log"| F2["Follower 2\nread-only"]
+```
+
+The diagram shows the essential asymmetry: writes go up the single path to the leader; reads fan out across all replicas.
+
+### Synchronous versus asynchronous replication
+
+When the leader sends a change to a follower, it must decide *when* to acknowledge the write to the client. This single decision defines the durability-latency trade-off of the whole system:
+
+- **Synchronous replication:** the leader waits until the follower has confirmed it received and persisted the change *before* acknowledging success to the client. The follower is then guaranteed to hold an up-to-date copy consistent with the leader. If the leader suddenly fails, that data is still available on the follower. The cost: if the synchronous follower doesn't respond — it crashed, or the network to it is broken — the write cannot complete, and the leader must block *all* writes until the follower returns.
+- **Asynchronous replication:** the leader sends the change but does not wait. The client's acknowledgment comes back immediately after the leader records the write locally. If the leader then fails and is unrecoverable, any writes not yet replicated are lost — meaning a write the client was told had committed may not have been durable after all. The benefit: the leader keeps accepting writes even if every follower is slow, fallen behind, or unreachable.
+
+Because one dead synchronous follower halts the entire database, fully synchronous replication to *all* followers is impractical. Real systems compromise:
+
+- **Semi-synchronous** replication keeps exactly one follower synchronous and the rest asynchronous; if the synchronous follower becomes unavailable, another is promoted into the synchronous slot. This guarantees at least two nodes (leader plus one follower) hold every acknowledged write.
+- **Quorum-based** systems (such as consensus-replicated databases) require a majority of replicas — say three out of five, counting the leader — to acknowledge before committing. We will meet quorums properly in the [leaderless replication lesson](/courses/data-intensive-applications/05-replication/leaderless-replication-and-quorums).
+
+Asynchronous replication may sound reckless, but it is the most common configuration in practice, especially with many followers or followers spread across regions. Most databases apply changes to followers in under a second, and teams accept a small window of potential loss in exchange for writes that never block on another machine's health.
+
+### Setting up new followers
+
+You periodically need new followers: to grow read capacity, to replace failed nodes, or to stand up a replica in a new region. Simply copying the leader's data files while clients keep writing produces garbage — a file copy sees different parts of the database at different points in time, and the result may not even be internally consistent. Locking the database for the copy would restore consistency but forfeit availability.
+
+The standard zero-downtime procedure is snapshot plus catch-up:
+
+1. Take a **consistent snapshot** of the leader's database at some point in time, ideally without a global lock (most databases provide this because backups need it too).
+2. Copy the snapshot to the new follower node.
+3. The follower connects to the leader and requests all data changes that occurred *since the snapshot*. This requires the snapshot to record its exact position in the leader's replication log — PostgreSQL calls this the log sequence number (LSN); MySQL calls it the binlog coordinates (or, in newer versions, global transaction identifiers, GTIDs).
+4. Once the follower has processed the backlog of changes since the snapshot, it has **caught up** and can continue consuming the live stream of changes as they happen.
+
+The snapshot-plus-log-position idea scales beyond new followers: archiving the replication log plus periodic snapshots to object storage is also a sound backup and disaster-recovery strategy — tools like WAL-G (PostgreSQL, MySQL, SQL Server) and Litestream (SQLite) do exactly this.
+
+## Practical Worked Examples
+
+### The latency price of durability
+
+Consider the profile-photo update again, with a leader in Virginia and a follower in Sydney. Round-trip time Virginia–Sydney is roughly 200 ms; an intra-datacenter round trip is about 0.5 ms; a local disk flush costs about 1 ms.
+
+<Calculation title="Write acknowledgment latency under three replication modes" summary="Synchronous cross-region replication multiplies write latency a hundredfold compared with asynchronous.">
+Step 1 — Asynchronous: leader records and flushes the write locally, then acknowledges.
+Local flush = 1 ms. Acknowledgment reaches the client at about 1 ms of server-side work.
+Step 2 — Semi-synchronous, follower in the same datacenter:
+Leader flush (1 ms) + follower round trip (0.5 ms) + follower flush (1 ms) = 2.5 ms before the leader can acknowledge.
+Step 3 — Fully synchronous, follower in Sydney:
+Leader flush (1 ms) + cross-region round trip (200 ms) + Sydney flush (1 ms) = 202 ms before acknowledgment.
+Conclusion: making replication synchronous inside the datacenter costs roughly 1.5 ms of extra write latency; making it synchronous across the Pacific adds about 200 ms — one hundred times the base cost. Durability across regions cannot be had for free; every millisecond of it is bought with latency.
+</Calculation>
+
+### How much data can asynchronous replication lose?
+
+Suppose the database handles 500 acknowledged writes per second, and average replication lag is 100 ms. If the leader suffers an unrecoverable failure (the machine and its disks are gone), every acknowledged write still in the replication pipeline is lost.
+
+<Calculation title="Expected acknowledged-write loss on unrecoverable leader failure" summary="At 500 writes/s with 100 ms lag, an unrecoverable leader loss discards about 50 acknowledged writes.">
+Step 1 — Writes in flight during the lag window:
+500 writes/s x 0.1 s of lag = 50 writes that the followers have not yet received.
+Step 2 — All 50 were acknowledged to clients before the crash, because replication is asynchronous: the leader acknowledged each write as soon as it was locally durable.
+Step 3 — Expected loss = 50 acknowledged writes (plus any the leader had not yet flushed).
+Takeaway: the loss scales linearly with both write throughput and lag. Halve the lag to 50 ms and you lose about 25 writes; let lag grow to 5 s during a network problem and the exposure balloons to about 2,500 writes. Synchronous or semi-synchronous replication shrinks this window to approximately zero at the latency cost computed above.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Let us design the replication setup for the social network from the opening problem:
+
+1. **Topology:** one leader in Virginia (where the write-heavy services live), a semi-synchronous follower in a second Virginia availability zone, and asynchronous followers in Dublin and Sydney.
+2. **Mode choice:** the semi-synchronous AZ-local follower guarantees every acknowledged write survives the loss of the primary AZ at a cost of ~2 ms per write. The remote followers are asynchronous: a Pacific round trip is too expensive to put on the write path, and the team accepts a sub-second loss window for region-wide disasters (backups cover the tail).
+3. **Read routing:** profile reads from Sydney users hit the Sydney follower (300 ms cross-ocean read becomes a few ms). Writes still go to Virginia; users tolerate one slow interaction in exchange for fast browsing.
+4. **Growing capacity:** when Dublin needs a second follower, take a snapshot with its log position at 03:00 UTC, copy it to the new node, and let it replay the log forward until caught up — no downtime, no lock.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Replication acknowledgment modes: what the client's success response is actually worth."
+  headers={["Mode", "Pros", "Cons"]}
+  rows={[
+    ["Fully synchronous (all followers)", "Every acknowledged write exists on every replica; no lost writes on leader failure", "Any follower outage blocks all writes; latency grows with the slowest follower"],
+    ["Semi-synchronous (one follower)", "Two-node durability guarantee at modest latency; survives one node loss with zero loss", "Writes block if both leader and synchronous follower fail; still some cross-region lag window"],
+    ["Fully asynchronous", "Writes never wait for other nodes; leader survives follower outages; lowest latency", "Acknowledged writes can be lost on unrecoverable leader failure; followers can fall minutes behind"]
+  ]}
+/>
+
+The deeper trade-off is durability versus availability *and* latency: synchronous modes make the write path depend on more machines, so each added dependency raises the probability that a write cannot complete. With n followers all synchronous, the system tolerates zero follower failures; fully asynchronous tolerates all of them, at the price of an unbounded loss window. Semi-synchronous is the deliberate midpoint — it is really a durability dial, not a default.
+
+## Real-World Engineering Context
+
+- **PostgreSQL** ships synchronous and asynchronous streaming replication; you can name specific standbys that must acknowledge (`synchronous_standby_names`), with a configurable number of sync standbys — textbook semi-synchronous behavior.
+- **MySQL** similarly allows `AFTER_SYNC` semi-synchronous acknowledgment, while its default replica attachments are asynchronous.
+- **Oracle Data Guard** offers maximum-protection (at least one synchronous standby must receive the change), maximum-availability (falls back to async if the sync standby is unavailable), and maximum-performance modes — a production encoding of exactly this trade-off triangle.
+- **SQL Server Always On** availability groups default to asynchronous-commit mode between regions and synchronous-commit within a region.
+- **Kafka** replicates each partition with one leader and follower replicas; producers can choose to wait for `acks=all` (the in-sync set) or fire-and-forget — the same durability dial in a message broker.
+
+A note of caution about what replication is *not*: it is not a backup. Backups protect against accidental deletion, corruption, or a bad migration — mistakes replicate just as faithfully as good data does. Cover those scenarios from the snapshot-and-log archive discussed above.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Treating an acknowledged async write as durable">
+With asynchronous replication, the moment a leader acknowledges a write, it is durable on exactly one machine. Teams that assume "the database said COMMIT, therefore the data is safe" are conflating the leader's disk with the database as a whole. Only synchronous (or quorum) acknowledgment gives the multi-node guarantee.
+</Warning>
+
+<Warning title="Believing replicas are consistent because they are replicas">
+Run the same query on the leader and an asynchronous follower at the same instant and you will frequently get different answers. This is normal, temporary, and the subject of the [consistency guarantees lesson](/courses/data-intensive-applications/05-replication/replication-lag-and-consistency-guarantees) — but code that assumes identical answers across replicas will be wrong.
+</Warning>
+
+<Warning title="Building a follower by copying files mid-traffic">
+A live file copy captures different tables at different moments; the resulting "replica" can be internally inconsistent in ways that surface much later. Always start from a consistent snapshot tied to a log position.
+</Warning>
+
+## Failure Scenarios
+
+- **Synchronous follower dies:** the leader blocks writes until a replacement sync target is configured (or the system demotes to async). Mitigate by automating the promotion of another follower into the synchronous slot — or by using quorum systems that degrade gracefully.
+- **Network partition between leader and followers:** asynchronous followers silently fall behind; when connectivity returns, they catch up, but the lag window can spike from milliseconds to minutes. Monitor replication lag and alert long before it threatens your recovery objectives.
+- **Leader fails while a new follower is catching up:** the mid-catch-up follower is not a viable promotion candidate. Candidate selection during failover must consider log position, which we examine in the [failover lesson](/courses/data-intensive-applications/05-replication/failover-and-node-outages).
+- **Snapshot position lost:** if the snapshot is not tied to an exact log position, there is no safe point from which to start catch-up, and the whole snapshot may be unusable. Verify the position is recorded before copying data.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="beginner"
+  prompt="Your database runs one leader and five followers, all fully synchronous. One follower in another region suffers a network outage. What happens to writes?"
+  options={["Writes continue; the leader skips the unreachable follower and repairs it later", "All writes block until the unreachable follower returns or is removed from the synchronous set", "The leader demotes itself and a follower becomes leader", "Writes continue but only to the four reachable followers, asynchronously"]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Option B.</strong> A fully synchronous configuration requires <em>every</em> follower to confirm each write before the leader acknowledges it. The leader cannot know in advance whether the unreachable follower persisted the write, so it must block. This is exactly why all-synchronous replication is impractical: the write path inherits the failure probability of <em>every</em> replica. Semi-synchronous designs keep the write path dependent on only one follower at a time precisely to avoid this trap.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A system processes 2,000 acknowledged writes per second with average replication lag of 250 ms. The leader's datacenter burns down and the machines are unrecoverable. Approximately how many acknowledged writes are lost, and what two configuration changes would each reduce the exposure? Show the arithmetic."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Loss window = throughput x lag = 2,000 writes/s x 0.25 s = <strong>500 acknowledged writes</strong>. Two independent levers:</p>
+    <ul>
+      <li><strong>Reduce lag</strong> (better network, faster follower disks, alerting on lag): cutting lag to 50 ms drops the exposure to 2,000 x 0.05 = 100 writes. The window shrinks linearly with lag but never reaches zero.</li>
+      <li><strong>Make the write path synchronous or semi-synchronous</strong>: one synchronous follower in a second availability zone means every acknowledged write already exists off-site, so the loss window is approximately zero — at the cost of adding that follower's round trip and flush to every write's latency.</li>
+    </ul>
+    <p>Note the first option reduces risk, the second eliminates it; only the second changes what the word <em>acknowledged</em> is allowed to mean.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways
+  points={[
+    "Single-leader replication funnels all writes through one node so that it can impose a total order; followers replay that order and stay convergent without conflict resolution.",
+    "Synchronous replication makes acknowledged writes durable on a second node but couples write availability to that node's health; asynchronous replication never blocks but can lose acknowledged writes when the leader dies unrecoverably.",
+    "Semi-synchronous replication (one synchronous follower, rest asynchronous) is the practical midpoint: a two-node durability guarantee at a few milliseconds of extra write latency.",
+    "Expected data loss under async replication equals write throughput multiplied by replication lag — a linear, monitorable, and budgetable risk.",
+    "New followers come online without downtime via a consistent snapshot tied to a replication log position (PostgreSQL LSN, MySQL binlog coordinates/GTID), followed by log catch-up.",
+    "Replication is not a backup: it faithfully copies mistakes and corruption too, so snapshot-plus-log archives remain necessary."
+  ]}
+/>

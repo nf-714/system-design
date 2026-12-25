@@ -1,0 +1,380 @@
+---
+title: "Unreliable Clocks"
+description: "What time-of-day and monotonic clocks can and cannot do, why NTP synchronization is riskier than it looks, how last-write-wins resolution silently loses writes under clock skew, how Lamport logical clocks capture causality, bounded-uncertainty time APIs like TrueTime and ClockBound, and the lease-expiry trap."
+module: "08-troubles-of-distributed-systems"
+order: 3
+difficulty: "advanced"
+readingTime: 18
+prerequisites: ["network-faults-and-partial-failures", "leaderless-replication-and-quorums", "versioning-and-concurrent-writes"]
+tags: ["clocks", "time-of-day", "monotonic-clock", "ntp", "clock-skew", "last-write-wins", "lamport-timestamps", "logical-clocks", "truetime", "leases", "distributed-systems"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish a **time-of-day clock** from a **monotonic clock**, and state precisely what each can and cannot be used for in a distributed system.
+- Explain how NTP synchronization works and enumerate its failure modes: quartz drift, forced resets and backward jumps, firewalled NTP daemons, wrong servers, leap seconds, and virtualized clocks.
+- Demonstrate, with a worked example, how **last-write-wins (LWW)** conflict resolution silently discards writes when clocks on different nodes are skewed — even with "good" NTP.
+- Describe **Lamport (logical) timestamps** as a counter-based alternative that captures causality without trusting any physical clock, and name their limits.
+- Explain **bounded-uncertainty time**: treating a clock reading as a confidence interval, as exposed by Google's TrueTime and Amazon's ClockBound, and how Spanner turns that into correct ordering by waiting out the uncertainty.
+- Spot the **lease-expiry trap** — code that assumes little time passes between checking a deadline and acting — and connect it to process pauses.
+
+## Introduction
+
+Networks are not the only unreliable instrument in a distributed system. The other is time itself. Applications constantly ask time-related questions: *Has this request timed out yet? What is the p99 response time? When was this article published? When should the reminder email be sent? When does this cache entry expire?* The first group measures **durations**; the second group identifies **points in time**. Different tools are appropriate for each, and conflating them is a classic source of bugs.
+
+Time becomes treacherous in a distributed system for two compounding reasons. First, every machine has its own clock — a quartz crystal oscillator, a physical device that drifts with temperature and age — so each node has a slightly different notion of what time it is. Second, even perfectly synchronized clocks would not fix the *network*: a message's arrival is always later than its sending, but by an unknown, variable amount, so comparing timestamps across machines can suggest impossible orderings. You can send a message at timestamp 100 ms by your clock and see it arrive at timestamp 99 ms by the receiver's clock — as if it arrived before it was sent.
+
+Worst of all, broken clocks fail *silently*. A dead CPU or a misconfigured network crashes the machine loudly; a drifting quartz or a firewalled NTP daemon leaves everything apparently working while the node's timestamps slide further from reality. When software relies on those timestamps, the result is usually subtle, silent data loss rather than a dramatic crash.
+
+This lesson builds from the two kinds of hardware clocks, through the perils of relying on them for ordering, to the two principled escapes: logical clocks that abandon physical time entirely, and bounded-uncertainty time that embraces clock error and makes it explicit.
+
+## The Problem Before the Solution
+
+Your company runs a multi-region database with a multi-leader topology (as in [multi-leader replication](/courses/data-intensive-applications/05-replication/multi-leader-replication)): each region accepts writes locally and replicates them to the others. Concurrent writes to the same key from different regions conflict, and the team resolves them with the industry-standard shortcut: every write carries a timestamp, and the database keeps the write with the **greatest timestamp** — last write wins. It is simple, it requires no coordination, and Cassandra-family systems popularized it.
+
+During a routine review, an engineer notices that a batch of account-balance updates from the European region never made it into the database. No error appears in any log. No write was rejected. The data simply is not there — and, on inspection, the US region's writes for those same keys *are* there, with timestamps a few milliseconds *later* than the missing European writes.
+
+The root cause: the European nodes' clocks were running a few milliseconds behind (well within normal NTP tolerance), so every European write was stamped slightly *earlier* than a causally *earlier* US write that happened to have a later timestamp. Last-write-wins did exactly what it was designed to do — it discarded the European writes as "older." The database was healthy; the design had just bet its correctness on clocks agreeing with each other, and clocks do not.
+
+The problem, stated precisely: *timestamps from different machines's time-of-day clocks are not a safe substitute for knowing what happened first.* Understanding why — and what to use instead — is this lesson.
+
+## First-Principles Explanation
+
+### Time-of-Day Clocks: What They Can and Cannot Do
+
+A **time-of-day clock** (wall-clock time) does what you intuitively expect: it returns the current date and time according to a calendar. `clock_gettime(CLOCK_REALTIME)` on Linux and `System.currentTimeMillis()` in Java return the number of seconds or milliseconds since the epoch — midnight UTC, January 1, 1970.
+
+Its superpower is **meaning across machines**: because it is typically synchronized with NTP servers (which in turn trace their time to GPS receivers or atomic clocks), a timestamp from one machine can, ideally, be compared with a timestamp from another. That is exactly why it is used for timestamps in logs, publish dates, cache expirations, and LWW conflict resolution.
+
+Its weaknesses are the mirror image:
+
+- **It can jump backward.** If the local clock is too far ahead of the NTP server, NTP may forcibly reset it — and an application watching the clock can observe time move *backwards*. Leap seconds and Daylight Saving Time add their own jump hazards.
+- **It is only as accurate as its synchronization**, which — as we will see — is far weaker than the microsecond-resolution readouts suggest.
+- **It is unsuitable for measuring elapsed time**, because a jump in the middle of your measurement corrupts the result.
+
+### Monotonic Clocks: What They Can and Cannot Do
+
+A **monotonic clock** is the right tool for measuring a **duration**: a timeout, a request's latency, a benchmark. `clock_gettime(CLOCK_MONOTONIC)` on Linux and `System.nanoTime()` in Java are monotonic clocks. The name says the guarantee: it always moves forward. Check it, do some work, check it again — the difference is the elapsed time, like a stopwatch.
+
+Its weaknesses are the exact opposite of the time-of-day clock's:
+
+- **The absolute value is meaningless.** It might be nanoseconds since the machine booted. Comparing monotonic clock values *across machines* is nonsense.
+- **NTP can slew the rate.** If NTP detects the local quartz runs fast or slow, it may adjust the clock's speed by up to about 0.05% — a monotonic clock's seconds can stretch or shrink slightly, but never jump.
+
+The division of labor is crisp: **use monotonic clocks for durations and timeouts on a single machine; use time-of-day clocks only when a timestamp must be compared across machines — and then treat the comparison as approximate.**
+
+### Clock Synchronization and Its Limits
+
+Time-of-day clocks need synchronization to be useful, and synchronization is a shakier business than most engineers assume:
+
+- **Quartz drift.** A typical computer's quartz clock drifts (runs faster or slower than true time), varying with the machine's temperature. Google assumes a drift of up to **200 ppm (parts per million)** for its servers — which corresponds to about 6 ms of drift for a clock resynchronized every 30 seconds, or about 17 seconds for a clock resynchronized only once a day. Drift bounds the *best possible* accuracy even when everything works.
+- **Forcible resets.** If a clock differs from its NTP server by too much, the client may refuse to synchronize or be forcibly reset — applications watching time may see it jump backward or forward.
+- **Silent misconfiguration.** If a node is accidentally firewalled off from its NTP servers, nothing complains; the drift just accumulates, potentially to large discrepancies.
+- **The network is the limit.** NTP accuracy is bounded by network round-trip time. One experiment found a minimum error of about 35 ms synchronizing over the public internet, with congestion-driven spikes to around a second; large delays can make the NTP client give up entirely. This is the deepest problem: to guarantee correct *ordering* by timestamps, clock error would need to be significantly *smaller than network delay* — which the same network makes impossible.
+- **Wrong servers.** Some public NTP servers are wrong or misconfigured, off by hours. Clients mitigate this by querying several servers and discarding outliers — betting correctness on a majority of "strangers on the internet" agreeing.
+- **Leap seconds.** A leap second makes a minute 59 or 61 seconds long, breaking timing assumptions; leap seconds have crashed real, large systems (a 2012 Linux leap-second incident and a 2017 Cloudflare DNS outage are famous examples). Smearing the adjustment gradually over a day softens the hazard, and leap seconds are scheduled to end in 2035.
+- **Virtualized clocks.** In a VM, the hardware clock is virtualized; when a CPU core is shared, the VM is paused for tens of milliseconds at a time and the clock appears to jump forward on resume, and an in-guest NTP client cannot tell.
+
+High accuracy *is* achievable — Europe's MiFID II regulation requires high-frequency trading systems to synchronize within 100 microseconds of UTC, which demands GPS receivers or atomic clocks, the Precision Time Protocol, and careful monitoring — but it is expensive, fragile (GPS jamming is common near some military facilities), and far beyond what NTP alone provides. Cloud providers have begun offering microsecond-accuracy clock services for VMs, but the operational care remains substantial.
+
+<Callout type="info" title="Monitor Clock Offsets Like a Critical Dependency">
+If your system relies on synchronized clocks, monitor the clock offset between every machine and its time source, and remove from the cluster any node whose clock drifts too far. Broken clocks are silent: everything "works" while timestamps quietly diverge. Monitoring is the only thing standing between a slow drift and silent data loss.
+</Callout>
+
+### Timestamps for Ordering: The Last-Write-Wins Danger
+
+The dangerous step is using time-of-day timestamps to decide *which write is more recent* across nodes. Last-write-wins (LWW) — keep the write with the greatest timestamp, discard the rest — is the standard conflict resolution in leaderless databases like Cassandra and ScyllaDB, and it has three structural problems:
+
+1. **Skewed clocks silently drop data.** A node with a lagging clock cannot overwrite values previously written by a node with a faster clock until the skew has elapsed. Arbitrary amounts of data can vanish with no error reported to the application.
+2. **LWW conflates "sequentially later" with "concurrent."** It cannot distinguish writes that happened one-after-another from writes that were truly concurrent (neither writer saw the other). Two causally ordered writes can be resolved the wrong way, and two concurrent writes get a winner chosen arbitrarily. Detecting concurrency requires extra machinery, like the version vectors we met in [versioning and concurrent writes](/courses/data-intensive-applications/05-replication/versioning-and-concurrent-writes).
+3. **Ties are arbitrary.** Two nodes can generate identical timestamps, especially at millisecond resolution; tiebreakers (a random value, a node ID) work, but their outcome can also contradict causality.
+
+Some systems avoid an extra read-before-write by stamping writes with the *client's* clock — which imports the client's clock skew into the database, and mobile devices are the least trustworthy clocks of all (users set them wrong on purpose).
+
+Could NTP be made accurate enough to fix all this? No: as established above, NTP's own accuracy is limited by network round-trip time, and correct ordering would require clock error significantly *below* network delay. Clock-based ordering is structurally unsound, not merely under-configured.
+
+### Logical Clocks and Lamport Timestamps
+
+The alternative that avoids physical time entirely is the **logical clock**, based on counters rather than quartz crystals. The classic construction is the **Lamport timestamp** (Leslie Lamport, 1978). Each node keeps a counter, and the rules are tiny:
+
+- When a node executes an event (a local write, sending a message), it increments its counter.
+- When a node *receives* a message carrying the sender's counter value, it sets its own counter to the maximum of its current value and the received value, then increments.
+
+The result captures **causality**: if event A happened before event B (B was caused by, or logically follows, A — including through chains of messages), then A's Lamport timestamp is strictly less than B's. The counter "flows" through messages, so no physical clock ever needs to be trusted. Logical clocks measure only *relative order* — they say nothing about wall-clock time or durations. Their known limit: **timestamps being less-than does not prove the events were causally ordered** — two concurrent events on different nodes can get timestamps in either order. Lamport timestamps give you a *consistent* total order (tiebreak by node ID) but not the ability to detect concurrency; for that you need version vectors, as discussed in [versioning and concurrent writes](/courses/data-intensive-applications/05-replication/versioning-and-concurrent-writes). We return to the whole topic in the [ordering and causality lesson](/courses/data-intensive-applications/09-consistency-and-consensus/ordering-guarantees-and-causality).
+
+### Bounded-Uncertainty Time: Clocks With Confidence Intervals
+
+A more radical idea, treated prominently in the second edition of *Designing Data-Intensive Applications*: stop thinking of a clock reading as a point and start thinking of it as a **range**. A clock reading with microsecond resolution does not mean microsecond *accuracy*; quartz drift and NTP limits mean the true time is more like "somewhere within a few tens of milliseconds." If you only know the time to within plus-or-minus 100 ms, the microsecond digits in the timestamp are theater.
+
+Bounded-uncertainty time APIs make the error explicit. Instead of one number, reading the clock returns an interval:
+
+- **Google Spanner's TrueTime** returns `TT.now()` = `[earliest, latest]` — the earliest and latest possible current times, guaranteed to bracket reality. Google deploys a GPS receiver or atomic clock in each datacenter and reference time servers in each cluster, keeping clock error small enough (around 7 ms) that the interval is workably narrow.
+- **Amazon's ClockBound** exposes the same idea on EC2 instances: a bound on how far the local clock may be from true time, computed from the time-sync infrastructure.
+
+What makes an interval *useful* is a beautiful observation: if the intervals of two events do not overlap — event A's latest is still earlier than event B's earliest — then B definitely happened after A, with no doubt. Only overlapping intervals leave the order ambiguous. Spanner exploits this for **distributed snapshot isolation**: it uses TrueTime timestamps as transaction IDs (later work must have a greater timestamp for the snapshot to be consistent, a requirement we met as MVCC in [snapshot isolation](/courses/data-intensive-applications/07-transactions-and-isolation/snapshot-isolation-and-mvcc)), and before committing a read-write transaction it deliberately **waits out the uncertainty interval**. That guarantees any later transaction's timestamp cannot overlap this one's — causality is preserved without any consensus-based ID generator. To keep the wait short, Google invests heavily in keeping clock uncertainty tiny. The atomic clocks are not strictly necessary; what matters is having a *known bound* — better clocks just shrink it. Other systems are following: YugabyteDB can use Amazon's ClockBound when running on AWS.
+
+### Lease Expiry: A Clock Bug in Disguise
+
+A recurring consumer of all this machinery is the **lease** — a lock with an expiry time, used to guarantee that only one node is the leader for a shard (as in [single-leader replication](/courses/data-intensive-applications/05-replication/single-leader-replication)). Consider a familiar-looking leader loop:
+
+```java
+while (true) {
+    request = getIncomingRequest();
+
+    // Ensure that the lease always has at least 10 seconds remaining
+    if (lease.expiryTimeMillis - System.currentTimeMillis() < 10000) {
+        lease = lease.renew();
+    }
+
+    if (lease.isValid()) {
+        process(request);
+    }
+}
+```
+
+Two assumptions hide in these lines. First, **synchronized clocks**: the lease's expiry time was computed on another machine and is compared against the *local* time-of-day clock — a cross-machine comparison that any skew corrupts. Second, and more subtly: **almost no time passes between checking the lease and processing the request.** Normally true — but if the thread pauses for 15 seconds between `lease.isValid()` and `process(request)` (a stop-the-world garbage collection, a VM suspension, a disk stall — the subject of [process pauses](/courses/data-intensive-applications/08-troubles-of-distributed-systems/process-pauses)), the lease expires *mid-function*, another node takes over, and this node processes the request anyway, believing itself still the leader. Nothing in the code can notice the pause. The robust fixes — checking lease validity on the storage side, and fencing tokens — belong to the next two lessons; the clock lesson's contribution is the first bug: even with a perfect local monotonic clock, comparing an expiry computed elsewhere against local time requires either clock synchronization you cannot fully trust, or a protocol that never compares clocks across machines at all.
+
+## Practical Worked Examples
+
+### Worked Example: How Much Can a Clock Drift?
+
+<Calculation title="Quartz Drift Arithmetic at 200 ppm" summary="Even a healthy, NTP-synchronized clock drifts measurably between syncs">
+Google's deployment assumption for server hardware: clock drift up
+to 200 ppm = 200 / 1,000,000 = 0.0002 (0.02% of real time).
+
+Resynchronized every 30 seconds:
+  maximum drift between syncs = 30 s x 0.0002 = 0.006 s = 6 ms
+
+Resynchronized once per minute (60 s):
+  maximum drift = 60 s x 0.0002 = 0.012 s = 12 ms
+
+Resynchronized once per day (86,400 s):
+  maximum drift = 86,400 s x 0.0002 = 17.28 s
+
+Firewalled off from NTP for a week (604,800 s):
+  maximum drift = 604,800 s x 0.0002 = 120.96 s - about 2 minutes
+
+Conclusion: the same healthy clock hardware produces anywhere from
+6 ms to 2 minutes of error, purely as a function of how reliably
+it reaches its time source. Any design that needs cross-node
+timestamps to agree better than this must measure or bound the
+actual error - not assume it.
+</Calculation>
+
+### Worked Example: The Lost Increment, Step by Step
+
+<Calculation title="A Causally Later Write Loses to LWW Under 5 ms of Skew" summary="Last-write-wins resolves a two-write conflict the wrong way with a perfectly ordinary clock skew">
+Setup: multi-leader database, two datacenters. Node 1's time-of-day
+clock runs 5 ms FAST. Node 3's clock is accurate. LWW is the
+conflict resolution rule on every replica.
+
+Real time 12:00:00.001 - client A writes balance = 120 on node 1:
+  node 1 stamps it with its local clock: 12:00:00.006
+
+The write replicates to node 3.
+
+Real time 12:00:00.004 - client B, reading the new value of 120,
+writes balance = 121 on node 3 (the causally LATER write):
+  node 3 stamps it with its accurate clock: 12:00:00.004
+
+Both writes replicate to node 2, which must resolve the conflict:
+  write 1: balance = 120, timestamp 12:00:00.006
+  write 2: balance = 121, timestamp 12:00:00.004
+  LWW keeps the GREATEST timestamp: 12:00:00.006
+  Result: balance = 120 - client B's increment is silently discarded.
+
+No error is raised; nothing is logged; the data is simply gone.
+A 5 ms skew is well within normal NTP behavior, and the write that
+was lost was unambiguously, causally later. LWW did not malfunction -
+it faithfully kept the 'most recent' write as its broken definition
+of recent dictated.
+</Calculation>
+
+<WorkedExample title="Lamport Timestamps Order the Same Events Correctly">
+Replay the same scenario with logical clocks instead of wall clocks. Node 1 and node 3 each hold a Lamport counter; every write is an event, and replication messages carry the sender's counter.
+
+1. Client A's write happens on node 1: node 1 increments its counter from 3 to 4, and the write `balance = 120` gets Lamport timestamp `(n1, 4)`.
+2. The replication message carrying `(n1, 4)` arrives at node 3. Node 3's counter was 7; it takes `max(7, 4) = 7`, increments to 8. Client B's causally-later write `balance = 121` is stamped `(n3, 9)`.
+3. Both writes reach node 2, which observes: `(n1, 4)` and `(n3, 9)`. The causally later write has the strictly greater counter — 9 beats 4 — and the increment survives.
+
+No clock was trusted; the causality traveled *inside the protocol*, through the counters carried by messages. The caveat from the text still applies: had the two writes been truly concurrent, Lamport timestamps would not have detected that — the order between them would be an arbitrary (though consistent) total order, and detecting concurrency still requires version vectors.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+The sequence diagram traces the lost-increment scenario end to end, marking exactly where the design's assumption breaks.
+
+<ArchitectureDiagram
+  title="How Clock Skew Silently Drops a Causally Later Write"
+  caption="Node 1's fast clock gives the causally earlier write a later timestamp; last-write-wins on node 2 discards the increment without any error.">
+```mermaid
+sequenceDiagram
+  participant A as Client A
+  participant N1 as Node 1 (clock 5 ms fast)
+  participant N3 as Node 3 (clock accurate)
+  participant B as Client B
+  participant N2 as Node 2 (LWW resolution)
+  A->>N1: write balance = 120 (real time 12:00:00.001)
+  N1->>N1: stamps timestamp 12:00:00.006
+  N1->>N3: replicate write (ts 12:00:00.006)
+  N3->>N3: applies balance = 120
+  B->>N3: increment to balance = 121 (real time 12:00:00.004, causally later)
+  N3->>N3: stamps timestamp 12:00:00.004
+  N1->>N2: replicate write (ts 12:00:00.006)
+  N3->>N2: replicate write (ts 12:00:00.004)
+  N2->>N2: LWW: keeps greatest timestamp 12:00:00.006
+  Note over N2: balance = 120; the increment to 121 is silently lost - no error anywhere
+```
+</ArchitectureDiagram>
+
+1. **Recognize the category of question.** "How long did this take?" — monotonic clock, one machine. "Which write happened first across machines?" — neither hardware clock can answer this safely.
+2. **Choose the ordering mechanism.** If causality matters, order with logical clocks or version vectors, or with a bounded-uncertainty API whose intervals you can compare. Reserve wall-clock timestamps for data where approximate order is acceptable.
+3. **If you must use LWW, contain the blast radius.** Accept that LWW loses data by design; use it only for values where losing a late-arriving update is tolerable (cache entries, ephemeral state), never for increments or unique constraints, and consider generating timestamps on the database side with a read-before-write so an overwrite always gets a greater timestamp than the value it replaces.
+4. **Monitor clock health.** Track each node's measured offset against its time source; alert and exclude nodes that drift beyond their declared bound. For bounded-uncertainty APIs, monitor the *width* of the interval — a widening interval means the time infrastructure is degrading.
+5. **Never let a lease check depend on cross-machine wall-clock comparison.** Prefer protocols where expiry is evaluated by the same clock that granted the lease, and expect the process-pause lesson's fencing to make the remaining window safe.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="Mechanisms for ordering events across machines, and what each costs."
+  headers={["Mechanism", "Pros", "Cons"]}
+  rows={[
+    ["Wall-clock timestamps (LWW)", "No coordination; trivial to implement; works with any topology", "Silently loses causally-later writes under skew; conflates sequential and concurrent; ties are arbitrary; depends on untrustworthy NTP"],
+    ["Lamport / logical clocks", "Captures causality without trusting any clock; simple counters; works in any network", "Values are meaningless outside the protocol; less-than does not prove causality; cannot detect concurrent events alone; no wall-clock information"],
+    ["Version vectors", "Detects which writes are concurrent vs causally ordered; enables merged conflict handling", "Metadata overhead per key; client cooperation required; merging conflicts is application logic"],
+    ["Bounded-uncertainty time (TrueTime, ClockBound)", "Wall-clock timestamps with correctness guarantees; enables snapshot isolation across datacenters without consensus ID generation", "Requires serious time infrastructure (GPS/atomic clocks, PTP); commit wait adds latency proportional to uncertainty; correctness collapses if the bound is wrong"]
+  ]}
+/>
+
+The deeper trade-off behind all four rows: **coordination versus vulnerability.** Clock-based ordering avoids coordination by trusting hardware; logical clocks avoid hardware trust by accepting weaker or metadata-heavy ordering; bounded-uncertainty time buys back wall-clock semantics by paying in time infrastructure and waiting out uncertainty. There is no option that is simultaneously cheap, uncoordinated, and correct.
+
+## Real-World Engineering Context
+
+- **Verified — LWW in production systems:** Cassandra and ScyllaDB resolve conflicting writes with last-write-wins timestamps, with timestamps supplied by the client's clock by default — which is why their documentation warns that clock skew can cause data loss, and why operators are advised to run NTP everywhere and keep node clocks as tight as possible.
+- **Verified — leap second outages:** the 2012 leap second caused Linux kernel panics and outages across major services, and the 2017 New Year's leap second triggered a Cloudflare DNS incident; both are public postmortems, and both were failures of implicit clock assumptions.
+- **Verified — Google TrueTime and Spanner:** Spanner (Corbett et al., OSDI 2012) uses TrueTime intervals with GPS receivers and atomic clocks per datacenter (about 7 ms accuracy) and waits out the uncertainty interval before committing read-write transactions — the production proof that bounded-uncertainty time works at global scale.
+- **Verified — Amazon ClockBound:** AWS exposes clock error bounds on EC2 instances via ClockBound, and YugabyteDB can leverage it for clock-synchronized snapshots on AWS.
+- **Verified — regulated clock accuracy:** MiFID II requires high-frequency trading clocks within 100 microseconds of UTC, achieved with GPS/PTP deployments — evidence both that high accuracy is possible and how much it costs.
+- **Hypothetical teaching example:** the multi-region balance-increment scenario is constructed for this lesson; any multi-leader or leaderless deployment using LWW is subject to the same mechanics.
+
+## Code Example
+
+A minimal Lamport clock implementation and a demonstration that it orders the lost-increment scenario correctly, in a few dozen lines.
+
+```ts
+// A Lamport clock: the counter captures causality; messages carry it.
+class LamportNode {
+  private counter = 0;
+  constructor(readonly id: string) {}
+
+  localEvent(): number { return ++this.counter; }
+
+  // Receiving a message: take the max, then increment.
+  receive(msgCounter: number): number {
+    this.counter = Math.max(this.counter, msgCounter) + 1;
+    return this.counter;
+  }
+
+  // Sending: increment, and the message carries the new value.
+  send(): { from: string; counter: number } {
+    return { from: this.id, counter: ++this.counter };
+  }
+}
+
+// Replay the lost-increment scenario:
+const n1 = new LamportNode("node-1");
+const n3 = new LamportNode("node-3");
+
+const write1 = n1.localEvent();          // client A: balance = 120
+const replication = n1.send();           // replicate toward node 3
+const received = n3.receive(replication.counter); // node 3 applies write 1
+const write2 = n3.localEvent();          // client B: increment to 121
+
+console.log(write1, received, write2);
+// 1, 3, 4 - the causally later write has the greater counter,
+// so any receiver resolving "keep the greatest" now keeps the RIGHT
+// write. Skew between machine clocks is irrelevant: none was read.
+```
+
+Inputs are event and message order; outputs are counter values that respect causality. Limitations: this is the basic Lamport scheme — it gives a consistent total order but cannot tell you whether two events were actually concurrent; real systems layer version vectors on top for concurrency detection, and the interplay with real message delivery (loss, duplication) requires the fault-handling machinery of the rest of this module.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="'The Clock Read Microseconds, So the Timestamp Is Microsecond-Accurate'">
+Resolution is not accuracy. `clock_gettime` may return nanoseconds, but if the machine's clock is only synchronized to tens of milliseconds, the trailing digits are noise. A timestamp is properly a *range* of possible times; systems that expose the range (TrueTime, ClockBound) are telling the truth, and systems that return a single number are rounding a lie.
+</Warning>
+
+<Warning title="'Last-Write-Wins Keeps the Latest Write'">
+LWW keeps the write with the greatest *timestamp*, which is not the latest *write*. Under clock skew, a causally earlier write from a fast-clock node beats a causally later write from a slow-clock node, silently and without any error. LWW also cannot distinguish "B deliberately overwrote A" from "A and B never saw each other." It is a data-loss mechanism with a deceptively reliable name — safe only where losing the late write is acceptable.
+</Warning>
+
+- **Using the wall clock to measure elapsed time.** Elapsed-time measurement across a timeout or latency calculation must use a monotonic clock; an NTP reset mid-measurement can produce negative durations or absurd spikes.
+- **Comparing monotonic clock values across machines.** Monotonic values are local and arbitrary (often "since boot"); node A's value 5,000,000 means nothing next to node B's value 300. Cross-machine comparisons belong to time-of-day clocks (approximately) or logical clocks (causally).
+- **Trusting the client's clock.** Systems that let clients supply timestamps import the least trustworthy clocks in the system — end-user devices, which users deliberately set wrong. Server-side timestamps or client-agnostic ordering are safer.
+- **Assuming NTP means "synchronized."** NTP gives approximate synchronization limited by network round-trip time, subject to misconfigured servers, blocked ports, and forced resets. If correctness depends on clock agreement, monitor offsets and define behavior for nodes that drift out of bounds.
+
+## Failure Scenarios
+
+1. **The silent LWW data loss.** A node's NTP daemon is blocked by a firewall rule during a security audit; over three days its clock drifts a few seconds behind the cluster. Every write it accepts is stamped in the past and loses to older writes on other replicas; gigabytes of updates vanish without a single error. *Detection:* per-node clock-offset monitoring against the time source; row-count divergence between replicas. *Recovery:* replay the lost updates from the source of truth, and treat out-of-bounds clocks as node failures.
+2. **The negative millisecond.** A latency monitor computes `System.currentTimeMillis()` deltas across a request; an NTP step resets the clock backwards mid-flight, producing negative latencies that crash the aggregation pipeline and poison its statistics. *Detection:* impossible values in metrics. *Prevention:* monotonic clocks for all durations, always.
+3. **Leap-second midnight.** A leap second produces a 61-second minute; code that assumes 86,400 seconds per day mis-computes billing windows, TTLs expire late or early, and — as the 2012 and 2017 incidents showed — kernels and applications can hang or busy-loop. *Prevention:* use smeared time sources where available, and never do date arithmetic that assumes uniform seconds-per-day; from 2035, leap seconds are scheduled to disappear entirely.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="You need to (a) measure how long a request took on one machine and (b) attach a publish date to an article that users in other countries will display. Which clock should each task use, and why?"
+  options={[
+    "(a) time-of-day clock, (b) time-of-day clock - one clock for consistency",
+    "(a) monotonic clock, (b) time-of-day clock - durations need never moving backwards; publish dates need cross-machine meaning",
+    "(a) time-of-day clock, (b) monotonic clock - publish dates must be meaningful, durations are calendar events",
+    "(a) monotonic clock, (b) monotonic clock - the monotonic clock is the more reliable device",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> A duration measurement needs a clock that only ever moves forward; a time-of-day clock can jump backward after an NTP reset or a leap second, producing negative or corrupted durations. A monotonic clock guarantees forward motion, which is exactly the stopwatch property a latency or timeout measurement needs.</p>
+    <p>A publish date is the opposite use case: it must be <em>meaningful to other machines and other times</em> - a calendar date like 2026-03-01 that readers anywhere can interpret and compare. That requires a time-of-day clock synchronized (approximately) to a common reference like UTC; a monotonic clock's value, such as nanoseconds since this machine booted, is meaningless anywhere else. The costs travel with the benefits, of course: the publish date is only as accurate as the machine's NTP synchronization - which is why it is fine for display dates but dangerous for correctness-critical ordering.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A leaderless replicated store (n = 3) uses last-write-wins with client-supplied timestamps to resolve concurrent writes. A mobile client whose clock is running 2 seconds fast writes key K at 14:00:00, while an accurate server-side process writes the same key at 14:00:01 real time, causally overwriting the mobile client's value. What does the cluster store for K after anti-entropy converges, and how could the design be changed to prevent this class of silent loss?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>What is stored:</strong> the mobile client's write is stamped roughly 14:00:02 (its fast clock), the later server write 14:00:01. Under LWW, every replica that sees both values keeps the <em>greatest timestamp</em> - the mobile client's value - so after convergence the cluster stores the causally <em>earlier</em> write, and the server's deliberate overwrite is silently discarded. No error is reported to anyone; the loss only surfaces when someone notices the data is wrong.</p>
+    <p><strong>Prevention:</strong> the essential problem is using clock readings to answer "which write is later," which no set of unsynchronized clocks can answer. Options, in increasing strength: (1) generate timestamps on the replicas rather than clients and read the existing value's timestamp before overwriting so an overwrite always wins - this stops skew-driven inversions but costs a read and still cannot detect concurrency; (2) abandon LWW for keys where every write matters - use version vectors to detect concurrent writes and merge conflicts explicitly (as in the versioning lesson); (3) if single-writer semantics are required, route all writes for a key through a single leader or a consensus-backed register so causality is enforced by the protocol, not by quartz crystals.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain how Spanner can use physical wall-clock timestamps as transaction IDs for global snapshot isolation, given everything this lesson says about unreliable clocks. What does the TrueTime interval add, and what does Spanner deliberately do before committing that most databases do not?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Snapshot isolation needs transaction IDs that reflect causality: if transaction B reads or overwrites a value written by transaction A, B must get a greater ID or the snapshot is inconsistent. On one machine a counter suffices; across machines, a global counter is a coordination bottleneck. Wall-clock timestamps would have the right ordering property <em>if</em> they were accurate - and that is the gap TrueTime fills: rather than pretending the clock is exact, TrueTime reports an <strong>interval</strong> [earliest, latest] that is guaranteed to contain the true time. Google keeps this interval narrow (about 7 ms) with GPS receivers and atomic clocks in every datacenter.</p>
+    <p>The key observation: if two events' uncertainty intervals <em>do not overlap</em> - A's latest is earlier than B's earliest - then B definitely happened after A, beyond doubt. Ambiguity exists only where intervals overlap. So before committing a read-write transaction, Spanner deliberately <strong>waits until the uncertainty interval has passed</strong> (commit wait), guaranteeing that any transaction that can read the committed data gets a timestamp whose interval cannot overlap this one. Causality is preserved with no global counter. The atomic clocks are not doing the correctness work - the <em>known bound</em> is; better clocks just shrink the wait, and the price is that commit latency includes the wait and the whole scheme depends on the time infrastructure keeping its promise.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Computers carry two different clocks: a time-of-day (wall-clock) clock whose value is comparable across machines but can jump backward and is only as accurate as its NTP synchronization, and a monotonic clock that never jumps (the right tool for durations on one machine) whose absolute value is meaningless across machines.",
+    "Clock synchronization is weaker than it looks: quartz drift (200 ppm is a normal assumption - 6 ms between 30-second syncs, 17 seconds per day), network-limited NTP accuracy (tens of milliseconds at best over the internet), forced resets, firewalled NTP daemons, wrong servers, leap seconds, and virtualized clocks all conspire - and broken clocks fail silently.",
+    "Last-write-wins conflict resolution keeps the greatest timestamp, not the latest write: under a few milliseconds of ordinary skew it silently discards causally later writes, conflates sequential with concurrent writes, and breaks ties arbitrarily - it is a deliberate data-loss mechanism, safe only where losing late writes is acceptable.",
+    "Lamport logical clocks capture causality with counters carried inside messages, needing no trusted hardware clock; their limit is that a less-than comparison does not prove causality and they cannot alone detect concurrency - version vectors add that.",
+    "Bounded-uncertainty time treats a clock reading as an interval rather than a point: Google's TrueTime and Amazon's ClockBound expose the error bound, non-overlapping intervals prove ordering, and Spanner waits out the uncertainty interval before committing to get causally correct global snapshot isolation without a global ID counter.",
+    "Lease expiry checks are clock bugs in disguise - comparing a remote-computed deadline against local wall time trusts synchronization, and assuming little time passes between checking and acting ignores process pauses - so any lease protocol must remain safe when its assumptions fail, which is the fencing story of the coming lessons."
+  ]}
+/>

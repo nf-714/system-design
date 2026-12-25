@@ -1,0 +1,457 @@
+---
+title: "Design a Chat Application"
+description: "Architect a real-time messaging platform for 50M daily users: WebSocket gateway fleet with a connection registry, per-conversation sequence ordering, watermark-based delivery states, presence fan-out, and push via a notification service."
+module: "09-case-studies"
+order: 9
+difficulty: "advanced"
+readingTime: 22
+prerequisites: ["websockets", "message-queues", "delivery-guarantees", "idempotency"]
+tags: ["case-study", "chat", "websocket", "presence", "delivery-states", "ordering", "push", "redis"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Design a real-time chat platform — direct 1:1 conversations and group chats, with online presence indicators, message delivery receipts, and push notifications for offline users. This is the general architecture lesson; the sibling [Design WhatsApp](/courses/system-design/09-case-studies/whatsapp) case study extends this foundation with end-to-end encryption and the at-scale evolution of a specific product, so we deliberately keep our scope on the reusable skeleton: **connections, ordering, delivery states, presence, and offline push**.
+
+Chat is a different problem class from every other case study in this module, because the dominant interface is **not request/response but a long-lived, stateful, bidirectional channel**. A web client opens one WebSocket and holds it open for hours; the server must route a message from user A's connection on gateway node 1 to user B's connection on gateway node 47 — neither node knowing about the other — within a second, while guaranteeing that both users' message lists agree on the order of every message in their shared conversation. The hard problems are therefore:
+
+1. **Connection management at fleet scale:** `10 million` simultaneous WebSocket connections cannot live on one machine and cannot be load-balanced like HTTP requests, because a message for user B must find *exactly the node holding B's socket*.
+2. **Ordering:** two users sending rapid-fire messages into the same conversation from different devices and regions must converge on one canonical order, with no gaps and no duplicates.
+3. **Delivery states:** the sender's UI shows one check (server accepted), two checks (delivered to recipient device), blue/read marks — a distributed watermark-tracking problem across flaky mobile clients.
+4. **Presence:** who is online right now, across `50M` users, without presence chatter melting the fleet.
+5. **Offline users:** a message to a phone with no live socket must become a push notification — and the conversation must sync perfectly when the phone reconnects.
+
+## 2. Clarifying Assumptions
+
+- **Scale:** `50 million` DAU; `10 million` peak concurrent connections. `2 billion` messages/day.
+- **Conversation shapes:** 1:1 chats and groups up to `512` members; `80%` of messages are 1:1, `20%` group with an average of `20` recipients per group message.
+- **Message content:** text and small attachments up to a few MB referenced by object-store keys (media pipeline out of scope; see the Instagram case study's media handling). Average message record `~200 bytes`.
+- **Clients:** mobile and web, with aggressive network flakiness in mind: connections drop and resume constantly, and every client action may be retried.
+- **Delivery semantics:** at-least-once from clients, made effectively-once at the server via message ID dedup; ordering is per-conversation, not global.
+- **Latency targets:** end-to-end message delivery `p99 &lt;= 500 ms` between online users; presence updates visible within `~5 s`.
+- **Retention:** messages kept hot for `90 days`; longer history archived (product-policy dependent).
+- **Out of scope:** end-to-end encryption, voice/video calls, and multi-device E2E key synchronization (covered in the WhatsApp case study).
+
+## 3. Functional Requirements
+
+1. **1:1 Messaging:** Users start a conversation and exchange messages with per-conversation ordering and full history.
+2. **Group Messaging:** Groups (up to `512` members) fan each message out to all members, with the same ordering and state guarantees as 1:1.
+3. **Delivery States:** Senders see `SENT` (persisted with a sequence), `DELIVERED` (reached the recipient's device), and `READ` (recipient opened it), per recipient in groups.
+4. **Online Presence:** Users see which of their contacts are online/away/offline, updating in near real time; typing indicators where a conversation is open.
+5. **Offline Push:** A message to a user with no live connection triggers a push notification through the platform's notification service.
+6. **History and Sync:** On reconnect or device switch, a client downloads everything it missed since its last synchronized point, in order, without duplicates.
+7. **Unread Counts:** Per-conversation unread badges derived from read watermarks.
+
+## 4. Non-Functional Requirements
+
+- **Latency:** Online delivery `p99 &lt;= 500 ms` (typical `&lt;= 150 ms`); delivery-state updates to the sender `p99 &lt;= 1 s`.
+- **Throughput:** `2B` messages/day ≈ `23,000 msg/s` average, `~70,000/s` peak; `10M` concurrent sockets held; `~111,000` inbox-row writes/s including group fan-out (Section 5).
+- **Availability:** `99.99%` for message *sending and receiving* paths. A gateway node dying must move its connections elsewhere without losing in-flight messages.
+- **Durability:** A message acknowledged to its sender (`SENT`) is durable and will reach the recipient — online now, via push, or on next sync. Never silently lost.
+- **Ordering:** Per-conversation total order, identical on all participants' devices; no duplicate messages visible to any client.
+- **Graceful degradation:** Presence and typing indicators may lag or drop under load; ordered message delivery and delivery states may not.
+- **Consistency:** Read-your-own-sends on any device immediately; recipients' views converge within the sync SLA (seconds).
+
+## 5. Capacity Estimation
+
+<Calculation title="Chat Platform Capacity Estimation" summary="10M sockets · 23k msg/s avg · 111k inbox writes/s with group fan-out · 36 TB/90-day message store">
+1. Connections:
+   Peak concurrent = 10,000,000 sockets
+   Per gateway node: 100,000 sockets (fd, memory, and heartbeat budget)
+   Gateway nodes needed = 10,000,000 / 100,000 = 100 nodes
+   Per-connection server memory ≈ 10-20 KB → 1-2 GB per node: RAM is not
+   the constraint; file descriptors, TLS handshakes, and per-node heartbeat
+   CPU are. Deploy 120 nodes across 2 AZs for headroom and rolling deploys.
+
+2. Message Traffic:
+   2,000,000,000 messages/day / 86,400 ≈ 23,148 msg/s average
+   Peak (3x) ≈ 69,444 msg/s
+   Inbox writes including group fan-out:
+     80% 1:1: 1 inbox row each; 20% group at avg 20 recipients: 20 rows each
+     Average inbox rows per message = 0.8 x 1 + 0.2 x 20 = 4.8
+     Avg inbox writes = 23,148 x 4.8 ≈ 111,000 rows/s (peak ≈ 333,000/s)
+   The 512-member worst case: one message = 512 inbox writes; must be
+   queued fan-out, not inline.
+
+3. Delivery-State Updates (watermark model):
+   Per message: 1 DELIVERED ack + 1 READ ack per recipient device session
+   ≈ 2x message rate ≈ 46,000 watermark updates/s avg — but watermarks are
+   per (member, conversation), not per message (Section 7), so most acks
+   are one increment covering a whole batch.
+
+4. Storage:
+   Message record ≈ 200 bytes; 2,000,000,000/day x 200 B = 400 GB/day
+   90-day hot window = 36 TB; with 2x replication = 72 TB across shards
+   sharded by hash(conversation_id). Largest shards stay in the low TBs.
+
+5. Presence Traffic:
+   50M DAU x ~20 presence transitions/day (online/offline/away/typing
+   suppressed) ≈ 1,000,000,000 events/day ≈ 11,600/s average — cheap
+   compared to messages, but only if fanned out to a bounded watcher set
+   (Section 12, Stage 3) rather than broadcast fleet-wide.
+
+6. Push:
+   Assume 15% of messages target users with no live socket:
+   ≈ 23,148 x 0.15 ≈ 3,500 pushes/s average — routed to the notification
+   service's push channel, not built here (see the Notification Service
+   case study).
+</Calculation>
+
+## 6. Core Entities
+
+1. **`Conversation`:** The ordering and membership container — `conversation_id`, `type` (`DIRECT` / `GROUP`), `created_at`. All ordering is scoped to it.
+2. **`Member`:** A `(conversation_id, user_id)` row — join time, role, and this member's **watermarks**: `delivered_seq` and `read_seq` (the highest conversation sequence this member has received/opened).
+3. **`Message`:** `(conversation_id, seq, message_id, sender_id, body_ref, sent_at)` — `seq` is the per-conversation monotonic ordinal; `message_id` (client UUID) provides idempotency.
+4. **`Connection`:** Runtime registration — `user_id`, `device_id`, `gateway_node`, `connected_at`, `last_heartbeat`. Lives in Redis only.
+5. **`PresenceStatus`:** Per-user volatile state — `ONLINE` / `AWAY` / `OFFLINE` plus `last_active_at`; stored in memory with TTL semantics.
+6. **`DeviceCursor`:** Per `(user_id, device_id)` sync state — the highest per-conversation `seq` the device has durably processed, driving reconnect sync.
+
+## 7. Database Schema Design
+
+```sql
+-- Conversation + membership, sharded by hash(conversation_id)
+CREATE TABLE conversations (
+    conversation_id BIGINT      PRIMARY KEY,
+    type            VARCHAR(8)  NOT NULL,      -- DIRECT | GROUP
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE members (
+    conversation_id BIGINT      NOT NULL,
+    user_id         BIGINT      NOT NULL,
+    joined_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    delivered_seq   BIGINT      NOT NULL DEFAULT 0,  -- delivery watermark
+    read_seq        BIGINT      NOT NULL DEFAULT 0,  -- read watermark
+    PRIMARY KEY (conversation_id, user_id)
+);
+
+-- Messages: the seq column IS the ordering guarantee
+CREATE TABLE messages (
+    conversation_id BIGINT       NOT NULL,
+    seq             BIGINT       NOT NULL,
+    message_id      VARCHAR(36)  NOT NULL,     -- client idempotency UUID
+    sender_id       BIGINT       NOT NULL,
+    body            TEXT         NOT NULL,
+    sent_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (conversation_id, seq),
+    UNIQUE (conversation_id, message_id)
+);
+```
+
+**Schema rationale — why watermarks instead of per-message receipt rows:** the naive design writes a `message_delivery` row per (message, recipient) — `4.8` rows per message from Section 5, plus two state *updates* per row, forever. The watermark model stores two integers per member: when a client acks "I have everything up to `seq 4,112`," the server advances `delivered_seq` to `4,112` with **one row update covering 40 messages**. `DELIVERED`-per-message for the sender's UI is then derived (`message.seq &lt;= member.delivered_seq`), and unread counts are `latest_seq - read_seq` — one subtraction instead of `COUNT(*)`. State updates drop from `O(messages x recipients)` to `O(recipient acks)`, and the read/delivered checkmarks render from arithmetic. This single modeling choice is the most important storage decision in the lesson.
+
+The `UNIQUE (conversation_id, message_id)` constraint is the dedup net: a client retrying a send over a reconnecting socket cannot create a duplicate — the insert conflicts and returns the original `seq`.
+
+## 8. API Design
+
+Client-server interaction is two planes: a WebSocket event channel (live) and a REST surface (history, sync, conversation management).
+
+### Send Message — WebSocket event `message.send`
+
+**Client sends:**
+```json
+{
+  "type": "message.send",
+  "conversationId": "cv_98214",
+  "messageId": "m_7f3a-8821",
+  "body": "Deploy finished, p99 back under 200ms.",
+  "clientTs": 1772004122.418
+}
+```
+
+**Server responds (to sender, on ack):**
+```json
+{
+  "type": "message.ack",
+  "conversationId": "cv_98214",
+  "messageId": "m_7f3a-8821",
+  "seq": 4113,
+  "serverTs": 1772004122.9
+}
+```
+
+The `seq` in the ack is the sender's UI cue to show the single checkmark (`SENT`).
+
+**Recipient push (over their socket):**
+```json
+{
+  "type": "message.new",
+  "conversationId": "cv_98214",
+  "message": { "seq": 4113, "senderId": "u_88213", "body": "Deploy finished, p99 back under 200ms.", "sentAt": 1772004122.9 }
+}
+```
+
+### Delivery and Read Acks — `delivery.ack` / `read.ack`
+
+**Client sends (batched):**
+```json
+{ "type": "delivery.ack", "conversationId": "cv_98214", "upToSeq": 4113 }
+{ "type": "read.ack", "conversationId": "cv_98214", "upToSeq": 4113 }
+```
+
+The server advances the member's watermark and emits `state.update` events to *other* participants (driving their two-checkmark and read-receipt UI). Watermarks are monotonic: an out-of-order or stale ack never regresses a watermark.
+
+### History and Reconnect Sync — `GET /v1/conversations/cv_98214/messages?afterSeq=4080&limit=50`
+
+Returns `200 OK` with contiguous messages `(4081..4130)` in `seq` order. On reconnect, the client syncs each conversation from its stored cursor: **`afterSeq` cursor pagination is exact** — unlike timestamp-based sync, a sequence has no gaps to reconcile, and a client that fetched through `seq 4112` can never miss or duplicate a message.
+
+### Presence — WebSocket events
+
+`{ "type": "presence.subscribe", "userIds": ["u_4410", "u_7712"] }` returns current statuses and streams changes; the server emits `{ "type": "presence.update", "userId": "u_4410", "status": "ONLINE" }` to subscribed watchers only.
+
+## 9. Initial Naive Architecture
+
+Day one: a single WebSocket server that holds every connection in process memory, with messages stored in one SQL database.
+
+<ArchitectureDiagram
+  title="Stage 1: Single WebSocket Server"
+  caption="All connections in one process; routing is a lookup in the local socket map; every message write and read hits one database."
+>
+```mermaid
+flowchart LR
+  ClientA["User A (socket)"] -->|"WebSocket"| GW["Single Gateway Server (all sockets in memory)"]
+  ClientB["User B (socket)"] -->|"WebSocket"| GW
+  GW -->|"INSERT message + SELECT history"| DB["Single SQL Database"]
+```
+</ArchitectureDiagram>
+
+### Stage 1 Component Responsibilities
+
+- **Gateway:** Holds every socket in a local map; receives `message.send`, writes to the DB, looks up the recipient's socket in the same map, and writes the frame directly.
+- **Database:** Conversations, members, messages, and (initially) delivery state per message row.
+
+## 10. End-to-End Request Flow
+
+1. **Send flow:** A sends `message.send` -> gateway inserts the message with a client timestamp -> gateway finds B's socket in its local map and writes the frame to B -> gateway acks A with the persisted row.
+2. **History flow:** On app open, the client fetches the last `50` messages per conversation with `ORDER BY ts DESC LIMIT 50`.
+
+## 11. Bottlenecks in the Initial Design
+
+At `10M` sockets and `23,000 msg/s`, Stage 1 fails on five axes:
+
+1. **One machine cannot hold the sockets:** OS file-descriptor limits, TLS state, and per-connection memory cap a node at ~`100–150k` sockets. `10M` needs ~`100` nodes — and a message from A (on node 1) to B (on node 47) has no path: *the recipient's socket is not in the sender's process*, and nothing knows where it is.
+2. **Client timestamps cannot order a conversation:** two devices with skewed clocks interleave `ts 10:15:02.9` and `ts 10:15:01.1` into a conversation and every participant sees a different order. Ordering by wall clock is broken by physics; per-conversation sequence numbers are required.
+3. **No idempotency across reconnects:** a client sends, the connection drops before the ack, the client retries — the same text appears twice. Nothing deduplicates.
+4. **Per-message delivery rows melt the write path:** `4.8` inbox rows per message plus per-recipient state flips is `~250,000` writes/s at peak — for bookkeeping the watermark model does with a few thousand.
+5. **Presence broadcast is a fleet-killer if naive:** every online/offline transition fanned to "all contacts of the user" can amplify `11,600` transitions/s into millions of frame writes/s the moment a popular user's app flaps in and out of coverage.
+
+## 12. Incremental Architectural Evolution
+
+### Stage 2: Gateway Fleet, Connection Registry, and Per-Conversation Sequences
+
+Split into horizontally scaled components, each fixing a demonstrated failure:
+
+- **Gateway fleet:** `~120` stateless-ish WebSocket nodes behind an L4/L7 balancer. Connections are sticky to a node; a node holds only its own sockets.
+- **Connection registry (Redis):** `conn:{user_id}` maps a user to `(gateway_node, device_id)` on connect and expires on disconnect — this is how a message for B *finds* node 47. Presence falls out of the same structure: `conn` keys with heartbeats *are* the liveness signal.
+- **Message service + message store:** stateless senders of truth. The message service assigns the per-conversation `seq` via an atomic increment on the conversation's owning shard (`UPDATE conversations SET last_seq = last_seq + 1 RETURNING last_seq`, or a Redis counter for the hottest conversations), deduplicates by `message_id`, and persists before any delivery is attempted.
+- **Cross-node delivery:** the message service looks up the recipient in the connection registry and pushes the `message.new` frame to the recipient's gateway, which writes to the socket. The gateway is a dumb pipe for fan-in; all logic lives in services.
+
+<ArchitectureDiagram
+  title="Stage 2: Gateway Fleet with Connection Registry and Sequenced Message Store"
+  caption="Sockets distribute across gateway nodes; a Redis registry maps users to their node; the message service assigns per-conversation sequences, persists, and routes fan-out through the registry."
+>
+```mermaid
+flowchart LR
+  ClientA["User A"] -->|"WS connect"| GW1["Gateway 1"]
+  ClientB["User B"] -->|"WS connect"| GW47["Gateway 47"]
+  GW1 -->|"register conn:u_A"| Registry["Redis Connection Registry"]
+  GW47 -->|"register conn:u_B"| Registry
+  GW1 -->|"message.send"| MsgSvc["Message Service"]
+  MsgSvc -->|"assign seq, dedup by message_id, persist"| Store["Sharded Message Store (by conversation_id)"]
+  MsgSvc -->|"lookup recipient"| Registry
+  MsgSvc -->|"push frame to u_B's node"| GW47
+  GW47 -->|"message.new"| ClientB
+  MsgSvc -.->|"no live conn: emit push event"| Kafka["Kafka -> Notification Service (push)"]
+```
+</ArchitectureDiagram>
+
+**What Stage 2 solves and what still breaks:** routing, ordering, and dedup are solved structurally — sequence numbers make every device agree, the registry makes delivery routable, and `UNIQUE (conversation_id, message_id)` makes retries harmless. Remaining failures: group fan-out of `512` recipients done inline stalls the send path (a 512-way registry lookup + gateway fan-out inside one request); presence still amplifies badly for users with large contact graphs; and delivery states are still per-message rows.
+
+### Stage 3: Async Group Fan-Out, Watermark States, and Bounded Presence
+
+Three final mechanisms, each answering a Stage 2 failure:
+
+1. **Queue-decoupled fan-out:** large groups emit a `message.stored` event to Kafka (partitioned by `conversation_id`); fan-out workers write inbox/watermark updates and route delivery in batches. The sender's ack returns after durable persistence — groups see `SENT` at the same speed as 1:1, and fan-out completes asynchronously within the delivery SLA.
+2. **Watermark delivery states (Section 7's model):** clients ack batches (`upToSeq`), the server advances per-member `delivered_seq` / `read_seq`, and `state.update` events flow to other participants. This is also the reconnect mechanism: a device stores its cursor and asks `afterSeq` — sync, receipts, and unread counts all become watermark arithmetic.
+3. **Bounded, heartbeat-driven presence:** presence is *derived* from the connection registry with `30–60 s` heartbeats and a `~90 s` TTL: a silent socket is treated as gone (crashed phones, coverage holes — common cases must not require clean disconnects). Fan-out is bounded by *subscriptions*: a client subscribes to presence for contacts with whom it has an active conversation or open screen — not its entire graph — and `AWAY` is a client-local classification (no socket activity for `5` minutes), so it costs nothing server-side. Typing indicators are throttled 3-second throttle per conversation and are *never* persisted — dropping them under load is correct behavior, per our degradation NFR.
+
+## 13. Caching Strategy
+
+- **Connection registry (Redis, write-through):** authoritative while a socket lives (`TTL 90 s`, renewed by heartbeat); lookups are on the delivery path for every message, so it is the hottest cache in the system and is sharded by `user_id`.
+- **Membership cache:** a group message needs the member list (`512` user IDs) *before* fan-out; `members:{conversation_id}` is cached with pub/sub invalidation on joins/leaves — group sends hit the database only for cold conversations.
+- **Watermark cache:** `members` rows for active conversations are cached in Redis (read on every `state.update` derivation and write on every ack); flushed to the store asynchronously in batch — a watermark lost in a crash rolls back a few seconds of read receipts, an accepted trade.
+- **Recent-message cache:** the last `~30` messages of a user's active conversations are cached to make app-open rendering fast without a store round trip.
+- **Presence set:** per-user `presence:{user_id}` strings with TTLs; watcher subscription sets (`presence_watch:{user_id}`) are Redis sets cleaned by the same TTLs.
+
+## 14. Asynchronous Processing and Queues
+
+1. **`message.stored` → fan-out workers (Kafka):** batched inbox updates and per-recipient delivery routing for groups; 1:1 messages take the fast inline path (one registry lookup, one frame) because the queue's added latency (~tens of ms) is worth paying only when fan-out is large.
+2. **`message.stored` → push-decision worker:** checks the registry for live sockets per recipient; none found (or the push policy says so — e.g., backgrounded app) emits a push event to the notification service's push channel (see the [Notification Service case study](/courses/system-design/09-case-studies/notification-service) for that pipeline). Push payloads carry just enough (sender, snippet, conversation) to open the app; the message itself syncs from the store, never from the push body.
+3. **Watermark flusher:** drains cached watermark updates to the store in `1–2 s` micro-batches, collapsing bursts (a client scrolling 100 old messages acks once, not 100 times).
+4. **Presence aggregator:** consumes registry TTL-expirations and disconnect events, computes status transitions, and pushes `presence.update` frames to the (bounded) watcher sets — all off the message path entirely.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Message store:** hash-sharded by `conversation_id` — all of a conversation's rows live on one shard, which is what makes `seq` assignment a local atomic increment and range fetches (`afterSeq`) single-shard. Conversations never straddle shards, so ordering never needs cross-shard coordination (the alternative — global timestamps or cross-shard consensus per message — is precisely what this sharding choice avoids).
+- **Members:** colocated with their conversation (same shard key) for the same reason: fan-out reads one shard.
+- **Registry and presence:** Redis, consistent-hashed, primary + replica per shard; ephemeral by design — total loss costs reconnects, not data.
+- **Replication:** message store `1 primary + 2 replicas` (semi-sync: an acked message survives AZ loss); registry and presence are ephemeral-AP: availability and partition-tolerance over durability, since both rebuild from reconnects within one heartbeat window.
+- **Gateway placement:** spread across AZs with connection-level draining on deploy: clients reconnect (a normal event in mobile life) and the registry heals.
+
+## 16. Consistency Model
+
+- **Per-conversation total order, strongly assigned:** `seq` is allocated by the single owning shard, atomically — there is exactly one `seq 4,113` in conversation `cv_98214`, on every device, forever. This is the system's linearization point, and scoping it to a conversation keeps it affordable.
+- **Sender read-your-writes:** the sender's `message.ack` carries the assigned `seq` and arrives after persistence — the sender's UI inserts at the correct position immediately, even if fan-out to recipients is still in flight.
+- **Delivery/read states: monotonic watermarks, eventually visible:** acks are idempotent and never regress; `state.update` propagation to other participants is eventual (sub-second). Group read receipts are per-recipient watermarks — "read by 12 of 20" is derived, not stored.
+- **Idempotency across reconnects:** client `message_id` + `UNIQUE(conversation_id, message_id)` makes at-least-once client retries safe; duplicate acks are naturally absorbed by max-watermark semantics.
+- **The gap question clients must handle:** a client offline for days reappears with `cursor = 4080` while the conversation is at `4130` — it fetches `afterSeq=4080` in order. But a client that *sees* `4112` then `4114` (two devices, interleaved fan-out) must *not* render `4114` before fetching `4113`: frames carry `seq`, and clients hold back out-of-order frames briefly or refetch the gap. The protocol makes gaps detectable; the client renders only contiguous sequences.
+
+## 17. Failure Handling and Recovery
+
+- **Gateway node death:** its ~`100k` sockets die with it; clients reconnect (mobile clients reconnect aggressively with jittered backoff — the [Retries and Exponential Backoff](/courses/system-design/05-distributed-systems/retries-and-exponential-backoff) discipline) and land on surviving nodes; the registry's `TTL 90 s` clears stale entries automatically. In-flight undelivered messages were already durable — they arrive via the next `message.new` or via sync.
+- **Registry shard loss:** replica promotion; worst case, presence and routing degrade for seconds while sockets stay alive — messages sent during the window fall to the push/sync path rather than being lost.
+- **Message store shard failure:** semi-sync replica promotion in `10–30 s`; sends to conversations on that shard briefly fail with retryable errors. Order is never at risk — `seq` allocation resumes from the promoted replica's committed state.
+- **Fan-out backlog:** Kafka retains; delivery SLA (`p99 500 ms`) degrades before correctness does; 1:1 traffic is unaffected because it never touches the queue.
+- **Silent client death (tunnel drop without disconnect):** heartbeat TTL expires the registry entry; the user's presence flips to `OFFLINE` without any cooperation from the dead client.
+- **Push provider outage:** messages queue in the notification service's retry pipeline; users who open the app see everything via sync regardless — push is a convenience layer, never a delivery guarantee.
+
+## 18. Security Considerations
+
+- **Transport:** TLS on every socket (WSS); gateway-to-service calls over mTLS with per-service identity.
+- **Authentication:** session tokens authenticated at socket connect (and re-validated on expiry — a socket held for days must not outlive its credential).
+- **Authorization per message:** membership check on every send *and* on every delivery — a forged `conversationId` in a client frame must fail the membership check, not leak history. Group history fetches always verify `members` rows.
+- **Abuse:** per-user send-rate limits at the gateway (flooding rate limiting — the same token-bucket machinery from the [Rate Limiter case study](/courses/system-design/09-case-studies/rate-limiter)); block/mute lists applied at fan-out; message reporting feeds a moderation pipeline.
+- **Metadata discipline:** presence and typing data is visible only to permitted watchers (bounded subscriptions double as a privacy control); delivery/read receipts respect per-user settings (disabling read receipts suppresses `read_seq` propagation while keeping personal sync working).
+- **Content:** message bodies encrypted at rest; attachments in object storage under per-conversation-scoped keys; bodies are never embedded in push payloads (push providers are third parties).
+
+## 19. Observability
+
+- **Golden signals:** `ws_connections` per node (page if a node drifts — a slow leak is the classic gateway bug), `connect_accept_rate` and `reconnect_storm` counters, `send_to_persist_ms`, `persist_to_deliver_ms` (the end-to-end delivery budget split), `seq_assignment_errors` (should be zero — any occurrence is an ordering integrity incident).
+- **Fan-out health:** Kafka lag per partition, group fan-out duration `p99` by group size, watermark flusher backlog.
+- **Sync health:** `sync_gap_refetches` (clients reporting holes — the early signal of a fan-out bug), `duplicate_seq_visible` (should be identically zero; any non-zero value is a correctness incident).
+- **Presence:** registry TTL expiry rates vs explicit disconnects (a high expiry ratio means clients are dying silently — coverage problems, or a client bug).
+- **Tracing:** a `message_id` flows from client frame through Kafka headers to push event, so one message's full journey is a single query.
+
+## 20. Trade-Offs and Alternatives
+
+<TradeOffTable
+  title="Chat Architecture Trade-Offs"
+  caption="Ordering, fan-out, and state tracking each trade latency, cost, and consistency."
+>
+
+| Design Dimension | Chosen Approach | Alternative Considered | Trade-Off & Justification |
+| :--- | :--- | :--- | :--- |
+| **Ordering** | Per-conversation `seq` from the owning shard | Global timestamps / Lamport clocks | Shard-local `seq` is cheap, gap-free, and exactly paginates; timestamps disagree across devices, and logical clocks make sync cursors meaningless. Costs one serialized increment per message on a single shard. |
+| **Delivery path** | Inline for 1:1, queued for large groups | Queue everything / inline everything | Inline 1:1 keeps the common case at ~`100 ms`; queues protect sends from 512-way fan-out stalls. Two paths cost code complexity in exchange for two different SLAs. |
+| **Delivery states** | Per-member watermarks | Per-message per-recipient receipt rows | Watermarks collapse state writes by orders of magnitude and make unread counts arithmetic; cost: states are batch-accurate ("through seq N"), not per-message exact. |
+| **Presence** | Heartbeat + TTL + bounded subscriptions | Full-graph broadcast, clean disconnects only | TTL-based liveness survives silent deaths; bounded subscriptions cap amplification; cost: `~30–90 s` staleness and false-offline blips on flaky links. |
+| **Gateway state** | Sticky sockets + registry; gateways are dump pipes | Stateful gateways owning user logic | Dump-pipe gateways deploys and scale freely; the registry is the only rendezvous point; cost: one extra hop on every message. |
+| **Push** | External notification service, sync-only payload | Inline push from message service | The notification pipeline already solves provider fallback, throttling, and quiet hours (see the Notification Service case study); costs an integration boundary and slightly slower first push. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Production Chat Architecture"
+  caption="Sticky WebSocket gateways front a registry-backed message service; sequence-ordered storage shards by conversation; Kafka carries group fan-out and push decisions; watermarks drive delivery states, unread counts, and reconnect sync."
+>
+```mermaid
+flowchart LR
+  Clients["Mobile / Web Clients (WSS, heartbeats, cursors)"] -->|"sticky connect"| Gateways["Gateway Fleet - 120 nodes, 100k sockets each"]
+  Gateways -->|"register / heartbeat (TTL 90s)"| Registry["Redis: Connection Registry + Presence"]
+  Gateways -->|"message.send / acks"| MsgSvc["Message Service (seq assign, dedup, persist)"]
+  MsgSvc -->|"sharded by conversation_id"| Store["Message Store (conversations, members, messages, watermarks) - 1 primary + 2 replicas"]
+  MsgSvc -->|"recipient lookup"| Registry
+  MsgSvc -->|"1:1: push frame via recipient gateway"| Gateways
+  MsgSvc -->|"groups: message.stored event"| Kafka["Kafka"]
+  Kafka --> Fanout["Group Fan-Out Workers"]
+  Fanout -->|"batch watermark updates + frames"| Gateways
+  Kafka --> PushDecide["Push Decision Worker"]
+  PushDecide -->|"offline user: push event"| NotifySvc["Notification Service (push channel)"]
+  Registry -.->|"presence transitions"| PresenceAgg["Presence Aggregator"]
+  PresenceAgg -->|"presence.update to bounded watchers"| Gateways
+  Clients -->|"REST: history, sync afterSeq"| HistSvc["History / Sync API"]
+  HistSvc --> Store
+```
+</ArchitectureDiagram>
+
+**Verified real-world context:** production chat systems publicly describe WebSocket/gateway fleets with connection registries (Discord and Slack engineering talks discuss exactly this shape), server-assigned per-conversation sequence numbers for ordering and sync (XMPP-era systems and modern proprietary protocols alike), and heartbeat/TTL-based presence. WhatsApp's record-scale single-system design is covered in its own case study; the architecture here is the general-purpose teaching synthesis those systems converge on.
+
+## 22. Requirement Verification
+
+| Requirement | Target | How the Final Design Satisfies It |
+| :--- | :--- | :--- |
+| Online delivery latency | `p99 &lt;= 500 ms` | Inline 1:1 path is one registry lookup and one frame write; group path adds bounded queue latency while keeping the sender's ack immediate. |
+| Ordering | Identical on all devices | Single-shard atomic `seq` per conversation; clients render only contiguous sequences; sync is `afterSeq` cursor-exact. |
+| No duplicates / no loss | Exactly-once *visible* | `message_id` uniqueness + max-watermark acks + durable-before-ack persistence + cursor sync. |
+| Delivery states | Checkmarks within `p99 1 s` | Watermark acks collapse bursts; `state.update` fan-out to participants is async and monotonic. |
+| Presence | Near-real-time within `~5 s` | Heartbeats + TTL expirations + bounded watcher subscriptions; silent client deaths handled by expiry. |
+| Offline users | Push, then perfect sync | Push-decision worker emits to the notification service; reconnect sync from the device cursor can never miss a message. |
+| Availability | `99.99%` send/receive | Stateless services, replicated store, self-healing registry, reconnect-tolerant clients; gateway loss costs reconnects, not messages. |
+
+## 23. Interview Follow-Up Questions
+
+1. **Why not let clients assign the sequence or order by timestamps?**
+   Clients cannot agree: two offline devices both draft message "seq 500" and conflict, and clock skew orders the same conversation differently on different phones. Timestamps are presentation metadata; `seq` from the conversation's owning shard is the single source of order. If the interviewer pushes on "what about sending while offline?" — the client queues locally and submits with its `message_id` on reconnect; the *server* still assigns the `seq` at acceptance time, and the UI reconciles via the ack.
+2. **How do you handle a user with 512-member groups where 511 members are online and getting throttled on slow connections?**
+   Fan-out is decoupled: the sender is acked at persistence, and delivery to each member is independent (per-member watermarks mean one slow phone never delays others' checkmarks). Slow-client backpressure is per-connection: gateways buffer bounded write queues per socket and drop to push + sync when a socket cannot keep up — delivery *quality* per recipient adapts, ordering never changes.
+3. **How would you extend this to multi-device sync (phone + laptop on the same account)?**
+   The primitives already carry it: the registry maps `user_id` to multiple `(gateway_node, device_id)` entries; delivery fans to all live devices; each device keeps its own `DeviceCursor` and syncs independently; and read watermarks are per-user with a "read on one device marks read on all" policy resolved at the member row. The genuinely hard extension is *end-to-end encryption with multi-device keys*, which is exactly where the WhatsApp case study takes over.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Two users with 4-second clock skew message the same conversation rapidly. Why do their devices nonetheless show identical message order, and what piece of the architecture guarantees it?"
+  options={[
+    "The clients negotiate a clock offset before messaging",
+    "The message service assigns a per-conversation sequence number atomically on the conversation's owning shard, and both devices order by seq, not by timestamp",
+    "Messages are ordered by whichever client sent first, and the other device fetches corrections later",
+    "NTP keeps all devices within a few milliseconds, making timestamps reliable",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>Wall-clock timestamps are <em>presentation</em> data — useful to render "10:15 AM" — but ordering must come from a single authority. The conversation's owning shard allocates <code>seq</code> atomically, so there is exactly one total order per conversation, identical everywhere, regardless of device clocks, network paths, or retry timing. The NTP answer is a trap: NTP is best-effort, device clocks drift by seconds-to-minutes, and *no* achievable synchronization bound is tight enough to order rapid-fire messages correctly — the order must be assigned, not measured.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A gateway node holding 100,000 sockets crashes instantly. Trace what happens over the next 60 seconds for: (a) the users whose sockets died, (b) users sending messages to them, and (c) the fleet as a whole."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>(a) The disconnected users:</strong> their clients detect the dead socket within seconds (heartbeat timeout), reconnect with jittered backoff, and land on healthy nodes, re-registering in the connection registry. Their apps sync each active conversation via <code>afterSeq</code> cursors — messages sent while they were down arrive in perfect order, with no duplicates and no gaps.</p>
+    <p><strong>(b) Senders messaging them:</strong> during the outage window, the registry still lists the dead node until TTL expiry (up to ~90 s). Messages sent in that window find "no reachable recipient" — they are durable and acked (<code>SENT</code>), and the push-decision worker emits a push notification (phones are still online even if our socket died). On reconnect, sync delivers everything; if a push was already shown, sync dedupes naturally because the client has the message by <code>seq</code>.</p>
+    <p><strong>(c) The fleet:</strong> the load balancer removes the node; its 100k connections redistribute (a reconnect storm — jittered backoff exists precisely for this). No in-flight message is lost because delivery was never the durability point — persistence was. The main risks are reconnect-storm load on surviving gateways and a brief presence flap (everyone on that node shows offline then online), both bounded and monitored.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="advanced"
+  prompt="Compare the storage write cost of per-message receipt rows versus watermarks for a group of 512 members receiving 100 messages during a busy hour, then compute the per-member ack cost under the watermark model."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Per-message receipt rows:</strong> 100 messages x 512 recipients = <code>51,200</code> receipt rows written, plus up to <code>102,400</code> state-flip updates (delivered + read) — on the order of 150k writes per 100 messages in one conversation.</p>
+    <p><strong>Watermark model:</strong> the 100 messages cost 100 message rows plus fan-out inbox bookkeeping; each member's client acks in batches — a member who opens the app once and has received all 100 messages sends <em>one</em> <code>delivery.ack upToSeq</code> and one <code>read.ack</code>: <code>2</code> watermark updates per member per session instead of ~200 per-message flips. For the group: ~<code>512 x 2 = 1,024</code> watermark writes versus ~<code>150,000</code> receipt writes — roughly a <code>100x</code> reduction, and the sender's checkmark UI is derived arithmetically from watermarks at render time. The trade to state explicitly: watermarks cannot answer "was message #57 alone delivered to member X 10 minutes before the others?" — batch-accuracy is the accepted cost.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Chat is a **stateful-connection routing problem**, not a CRUD problem: the connection registry (user to gateway node, TTL'd by heartbeat) is the load-bearing component that makes a fleet of gateways behave like one logical server.
+- **Ordering must be assigned, never measured**: per-conversation sequence numbers from the conversation's owning shard give every device the same total order, exact cursor sync (`afterSeq`), and gap detection for free.
+- **Idempotency is structural**: client `message_id` uniqueness plus monotonic watermarks make at-least-once retries and reconnects invisible to users.
+- **Watermarks turn delivery states and unread counts into arithmetic**: one `upToSeq` ack covers a whole batch — roughly 100x fewer writes than per-message receipt rows — at the cost of batch-level (not per-message) state precision.
+- **Presence must be bounded or it melts the fleet**: heartbeat/TTL liveness plus subscription-scoped fan-out; typing indicators are throwaway signals, and degrading them first is the correct load-shedding order.
+- **Offline delivery is push plus perfect sync**: push is a convenience layer through the notification service; the reconnect cursor is the actual delivery guarantee.
+</KeyTakeaways>

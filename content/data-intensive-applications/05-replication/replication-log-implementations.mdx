@@ -1,0 +1,202 @@
+---
+title: "Replication Log Implementations: Statements, WAL Shipping, Logical Logs, and Triggers"
+description: "What the leader actually sends to followers: statement-based, write-ahead-log shipping, logical (row-based), and trigger-based replication — how each works, how nondeterminism and schema drift break them, and which trade-offs each makes."
+module: "05-replication"
+order: 2
+difficulty: "intermediate"
+readingTime: 14
+prerequisites: ["single-leader-replication", "log-structured-storage-engines", "b-trees", "schema-evolution"]
+tags: ["replication", "wal", "logical-replication", "statement-based-replication", "change-data-capture"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Describe the four ways a leader can describe changes to followers — as statements, as physical write-ahead log records, as logical row-level records, and via application-level triggers — and trace a single write through each format.
+- Explain the failure modes of each: nondeterministic functions and statement ordering, storage-engine coupling and version-lock in WAL shipping, log verbosity in row-based replication, and overhead plus fragility in trigger-based replication.
+- Reason about zero-downtime upgrades, and why log format determines whether leader and followers can run different database versions.
+- Choose a replication mechanism for use cases like cross-version rolling upgrades and change data capture into external systems.
+
+## Introduction
+
+The [previous lesson](/courses/data-intensive-applications/05-replication/single-leader-replication) established that the leader sends followers a stream of changes, and that followers apply those changes in the same order the leader processed them. It stayed silent about the *format* of that stream — what bytes actually describe "this row changed." That detail looks like an implementation trivia question until you hit one of the problems that only exist at this layer: a replica that diverges because a replicated statement executed differently, a rolling upgrade that requires downtime because the log format changed, or a data pipeline that cannot parse the replication stream.
+
+The log formats you learned in [log-structured storage engines](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines) and [B-trees](/courses/data-intensive-applications/03-storage-and-retrieval/b-trees) are the raw material here. A database already maintains a log of every write — the only question is which log it ships to followers: the physical storage-engine log, a logical row-level log, or the original SQL statements themselves.
+
+## The Problem Before the Solution
+
+Your team runs a five-node PostgreSQL cluster and needs to upgrade to the next major version during business hours with zero write downtime. The standard plan is a rolling upgrade: upgrade the followers one at a time, then fail over to an upgraded follower, then upgrade the old leader. The catch: if the replication protocol transmits storage-engine internals, an upgraded follower cannot understand the old leader's stream, and the whole exercise collapses into a weekend maintenance window.
+
+A second problem arrives the same week: the analytics group wants every change to the `orders` table delivered to the data warehouse within minutes. They are asking to consume your replication stream — which raises the same question from the other side: is your replication log something a non-database program can parse and act on? Both problems turn on the choice of log format, so let us look at what each option actually contains.
+
+## First-Principles Explanation
+
+### Statement-based replication
+
+The simplest approach: the leader logs every write request (statement) it executes and sends the statement log to followers. In a relational database, every `INSERT`, `UPDATE`, and `DELETE` is forwarded verbatim, and each follower parses and executes the SQL as if a client had sent it directly. The log is compact and human-readable.
+
+The approach breaks down in three characteristic ways:
+
+- **Nondeterministic functions.** A statement calling `NOW()` or `RAND()` produces a different value when re-executed on each follower, so the replicas quietly diverge from the leader and from each other.
+- **Order dependence.** Statements using auto-incrementing columns or updates whose effect depends on existing data (`UPDATE ... WHERE` some condition) must execute in exactly the same order on every replica. With multiple concurrently executing transactions, that constrains the concurrency-control design.
+- **Side effects.** Triggers, stored procedures, and user-defined functions fire again on each follower and must be absolutely deterministic to reproduce the same effects.
+
+These can be patched — the leader can replace nondeterministic calls with fixed values when logging, and databases like VoltDB make statement replication safe by requiring transactions to be fully deterministic. Determinism is hard to guarantee in general, though, which is why MySQL abandoned statement-based replication as its default (before version 5.1 it had no choice) and now switches to row-based logging automatically whenever a statement is nondeterministic.
+
+### Write-ahead log shipping
+
+From [B-trees](/courses/data-intensive-applications/03-storage-and-retrieval/b-trees) you know that every modification is first appended to a write-ahead log (WAL) so the index can be restored after a crash; log-structured engines use their log as the primary storage. Either way, the WAL is an append-only sequence of bytes describing every write. The cheapest replication scheme reuses it: besides writing the log to disk, the leader ships it to followers, and a follower that processes the log ends up with a byte-for-byte copy of the leader's data files.
+
+PostgreSQL and Oracle use WAL shipping among their replication options. The strength is efficiency — the log already exists, so replication is nearly free — and the guarantee that the follower is an exact physical copy. The weakness is that the WAL describes data at a very low level: which bytes changed in which disk blocks. That couples replication to the storage engine's on-disk format. If the database changes its storage layout between versions, an old leader cannot feed a new follower. The operational consequence is real: **you cannot run different software versions on leader and followers**, so a zero-downtime rolling upgrade — the scenario from our opening problem — is off the table. Upgrades require downtime.
+
+### Logical (row-based) log replication
+
+The fix is to decouple the replication log from the storage engine: use a *logical* log for replication, distinct from the physical WAL. For a relational database, a logical log is a sequence of records at the granularity of rows:
+
+- An inserted row is logged as the new values of all its columns.
+- A deleted row is logged with enough information to identify it — normally the primary key; if the table has none, the old values of all columns.
+- An updated row is logged with the row's identifier plus the new column values (at minimum the changed ones).
+
+A transaction touching several rows generates several row records followed by a commit record. MySQL's row-based binlog works this way (kept separately from the WAL), and PostgreSQL implements logical replication by decoding its physical WAL into row-level insert/update/delete events.
+
+Because the logical log says nothing about disk blocks or page layouts, it stays backward compatible across database versions: the leader and followers can run different versions — enabling the rolling upgrade — or even, in principle, different storage engines. A second dividend: external programs can parse a row-level log far more easily than a WAL. That is the foundation of **change data capture (CDC)**, where the stream of changes feeds a data warehouse, a search index, or a cache — the analytics group's requirement. We return to CDC in the [stream processing module](/courses/data-intensive-applications/11-stream-processing/databases-and-streams).
+
+### Trigger-based replication
+
+The three mechanisms so far live entirely inside the database. Sometimes you need application-level control: replicate only a subset of data, replicate from one database engine to a different one, or apply custom conflict-resolution logic. The answer is to move replication up into the application layer using triggers and stored procedures. A trigger registers application code that runs whenever a data change occurs; the trigger writes a record of the change into a separate table, and an external process reads that table, applies whatever logic is needed, and propagates the change elsewhere. Tools in this family include Oracle's Databus and Bucardo for PostgreSQL; Oracle GoldenGate occupies a related niche by reading the database log and exposing changes to application code.
+
+Trigger-based replication is flexible — the change records can carry arbitrary metadata and route anywhere — but it costs more per write (the trigger fires synchronously in the transaction path), and it is more prone to bugs and limitations than the database's own battle-tested mechanisms. Treat it as the escape hatch, not the default.
+
+```mermaid
+flowchart TD
+  W["Client write"] --> L["Leader"]
+  L --> P["Physical WAL\nbytes and disk blocks"]
+  L --> G["Logical log\nrows: keys and values"]
+  L --> S["Statement log\nSQL text"]
+  P -->|"WAL shipping\nsame version only"| F1["Follower (identical copy)"]
+  G -->|"row-based\nversion-flexible"| F2["Follower or CDC consumer"]
+  S -->|"re-execution\nmust be deterministic"| F3["Follower (re-executes SQL)"]
+  L --> T["Trigger\nwrites change to shadow table"]
+  T -->|"external process"| F4["Different database\nor custom logic"]
+```
+
+## Practical Worked Examples
+
+### One write, four log formats
+
+Suppose a user renames themselves: `UPDATE users SET name = 'Priya' WHERE id = 42;`. Watch what each replication format records.
+
+<WorkedExample title="The same UPDATE expressed in four replication log formats">
+Statement-based: the log contains the SQL text itself. Followers execute it again — safe only if the statement is deterministic and executes in the same order everywhere.
+
+WAL shipping: the log contains the physical page modifications — for example, "page 3712, offset 148: replace 5 bytes with 'Priya'" — plus index page updates. A follower applying these bytes reconstructs the leader's exact disk state.
+
+Logical (row-based): the log contains a row-level record — table `users`, key `id = 42`, new value of `name`: 'Priya' — plus a commit marker. Nothing about pages, files, or block layouts; any engine that understands the schema can apply it.
+
+Trigger-based: a trigger on `users` fires, inserting into `users_changes` a row such as `('users', 42, 'name', 'Priya', change_ts, txn_id)`. An external worker polls that table and forwards the change — to any destination, in any format the application chooses.
+</WorkedExample>
+
+### Why nondeterminism silently corrupts replicas
+
+<Calculation title="Divergence from a nondeterministic statement" summary="One RAND() call is enough to make followers permanently disagree with the leader.">
+Step 1 — The leader executes: INSERT INTO promo_codes (code) VALUES (RAND-derived token). The leader generates token A7X9 and acknowledges the client.
+Step 2 — The statement ships to two followers. Follower 1 re-executes the statement and generates token B3K2. Follower 2 generates token M8Q4.
+Step 3 — The leader holds A7X9; follower 1 holds B3K2; follower 2 holds M8Q4. Three different values, all believed committed by the client.
+Step 4 — No error was raised anywhere: each node faithfully executed the statement it was given. The corruption is silent and, without row-level checksums, may only surface when a failover promotes a follower holding "wrong" data.
+Conclusion: statement-based replication is safe only when every executed statement is a deterministic function of prior state — which is why modern MySQL auto-switches such statements to row-based logging.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Revisit the two opening problems, now with the decision framework in hand:
+
+1. **Zero-downtime upgrade.** Choose a database whose replication log is logical (row-based), not physical. Upgrade followers one at a time; each upgraded follower keeps consuming the old leader's logical stream because the format is version-stable. Fail over to an upgraded follower, then upgrade the former leader. With WAL shipping, stop at step one — the version coupling makes the plan impossible, and you schedule a maintenance window instead.
+2. **Feeding the warehouse.** Use the logical log as the CDC source: a decoder process translates row-level insert/update/delete records into warehouse events. No triggers, no double-writes from application code, and the warehouse stays within minutes of the source. Trigger-based replication would also work — and may be forced on you if you need filtering or cross-engine delivery — but budget for its per-write overhead and its extra moving parts.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Choosing a replication log format: coupling, flexibility, and failure modes."
+  headers={["Approach", "Pros", "Cons"]}
+  rows={[
+    ["Statement-based", "Very compact log; human-readable; works across engines that share SQL", "Nondeterministic functions and side effects cause silent divergence; strict ordering constraints; auto-increment and NOW-style calls are traps"],
+    ["WAL shipping", "Reuses an existing log, so overhead is minimal; follower is an exact physical copy; battle-tested in PostgreSQL and Oracle", "Tightly coupled to storage-engine format; leader and followers must run the same software version; not parseable by external consumers"],
+    ["Logical (row-based)", "Decoupled from storage engine; enables zero-downtime version upgrades and rolling restarts; easily parsed for CDC", "Larger log for wide-row updates; a second log to manage (MySQL binlog, PostgreSQL decoding); more moving parts than WAL shipping"],
+    ["Trigger-based", "Maximum flexibility: filter subsets, cross database engines, custom conflict logic", "Highest per-write overhead; fires synchronously in the transaction path; most prone to bugs; duplication of what the engine already does"]
+  ]}
+/>
+
+Two cross-cutting considerations sharpen the choice. First, **schema drift**: row-based logs reference columns by name or position, so an incompatible schema change (dropping a column followers still expect) can stall replication across the fleet — the evolution rules you met in [schema evolution](/courses/data-intensive-applications/04-encoding-and-evolution/schema-evolution) apply to replication streams too. Second, **operational surface**: a physical log is opaque when it breaks (you repair by rebuilding the replica), while a logical log can be inspected, replayed selectively, and truncated — but every one of those powers is a new way to misconfigure it.
+
+## Real-World Engineering Context
+
+- **MySQL** historically replicated statements; since 5.1 it defaults to row-based binlog and falls back to statement mode only when a statement is provably deterministic (mixed mode). Its binlog coordinates and GTIDs — the log positions from the [previous lesson](/courses/data-intensive-applications/05-replication/single-leader-replication) — are positions in this logical log.
+- **PostgreSQL** ships both: physical WAL streaming (an exact copy, same-version only) and logical replication built on WAL decoding, which crosses major versions and can filter by table — the mechanism behind major-version rolling upgrades.
+- **Oracle** offers physical (Redo log shipping in Data Guard) and logical (GoldenGate) paths; GoldenGate is also the classic heterogeneous-replication tool between different vendors' databases.
+- **VoltDB** shows the deterministic endgame: it uses statement (command log-style) replication and makes it safe by requiring that transactions be deterministic, in the tradition of state machine replication.
+- **CDC ecosystems** (Debezium is the best-known open-source example) sit on the logical-log idea: decode row changes and publish them to Kafka, feeding caches, search indexes, and warehouses. That is the [event-driven dataflow](/courses/data-intensive-applications/04-encoding-and-evolution/event-driven-dataflow) pattern realized from the database's own log.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming replication is guaranteed correct because it is automatic">
+Statement-based schemes fail *silently* on nondeterministic statements; WAL-based schemes fail *loudly* on version mismatch; logical schemes stall *visibly* on schema drift — but none of them detect all divergence by default. Run replica consistency checks (for example, row checksum comparisons) routinely; divergence compounds the longer it goes unnoticed.
+</Warning>
+
+<Warning title="Reading the binlog/WAL as a stable API">
+Physical log formats change between versions without notice. Tools that parse them must track the database version exactly. If you need a durable, parseable stream, use the logical log or a CDC tool that abstracts the version churn — not the raw storage engine's file format.
+</Warning>
+
+<Warning title="Reaching for trigger-based replication first">
+Triggers seem like the flexible choice, but they add synchronous work to every write on the leader, and the shadow-table-plus-poller pipeline is a distributed system in its own right. Exhaust the engine's built-in logical replication before building your own.
+</Warning>
+
+## Failure Scenarios
+
+- **Silent divergence (statement-based):** a stored procedure with a timestamp-dependent branch executes differently on a follower. Detection is only via checksums or user reports; recovery means rebuilding the follower from a snapshot.
+- **Version-mismatch stall (WAL shipping):** a follower upgraded one patch ahead rejects the leader's log records; replication halts until versions align. Detection is immediate in logs; recovery is rollback or a full failover.
+- **Schema-drift stall (row-based):** a DDL change applied on the leader references a column position the CDC consumer does not expect, freezing the pipeline. Recovery: re-sync the consumer, or apply back-compatible DDL first — as required by the expansion-contraction discipline from [schema evolution](/courses/data-intensive-applications/04-encoding-and-evolution/schema-evolution).
+- **Trigger storms:** a bulk import fires millions of trigger writes into the shadow table, bloating the leader's transaction log and delaying every write. Mitigate by batching the external reader, throttling bulk loads, or temporarily disabling replication for sanctioned backfills — with the follower rebuilt afterward.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A team wants to upgrade their replicated database to a new major version with zero write downtime, using a rolling follower-then-failover procedure. Which replication implementation must the system support for this to work, and why?"
+  options={["Statement-based, because SQL text is stable across versions", "WAL shipping, because the log is the most complete record", "Logical (row-based), because it is decoupled from the storage-engine format", "Trigger-based, because it is independent of the database"]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Option C.</strong> During the rolling upgrade, a new-version follower must consume an old-version leader's stream. A logical log describes rows (keys and values), not disk blocks, so its format can stay backward compatible across versions — exactly the property PostgreSQL's logical replication exploits for major-version upgrades. WAL shipping fails because the physical format changes between versions; statement-based is not about version compatibility but about determinism hazards; trigger-based adds overhead and its own failure modes rather than solving version coupling.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A replica started returning different results from the leader after a batch job ran overnight. The database uses statement-based replication. The job contained statements like UPDATE sessions SET expires = NOW() + INTERVAL '1 day' WHERE ... and an INSERT using a random token generator. Diagnose the root cause, explain why no error was logged, and prescribe two fixes."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Root cause:</strong> the batch statements are nondeterministic. When followers re-executed them, <code>NOW()</code> evaluated to a different instant and the random generator produced different tokens, so followers applied <em>different effects</em> than the leader for the "same" statements.</p>
+    <p><strong>Why silent:</strong> every node executed its statement successfully. Replication correctness here means "the same input produces the same output," and nothing in the pipeline checks that invariant — the leader has no idea what value followers computed.</p>
+    <p><strong>Fixes:</strong> (1) Move nondeterministic statements to row-based (logical) replication, where the leader logs the concrete values it computed and followers apply them verbatim — MySQL does exactly this automatically when it detects nondeterminism. (2) Keep statement-based replication but make the statements deterministic: have the leader compute the timestamp/token first and write it as a literal in the logged statement. Then rebuild the diverged replica from a fresh snapshot, since its state is already wrong.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways
+  points={[
+    "Statement-based replication ships SQL text; it is compact but safe only when every statement is a deterministic, order-stable function of prior state — otherwise replicas diverge silently.",
+    "WAL shipping reuses the physical storage-engine log: nearly free replication and an exact copy, but leader and followers must run the same software version, blocking zero-downtime rolling upgrades.",
+    "Logical (row-based) replication logs rows as keys and new values, decoupling replication from storage internals — enabling version-mixed fleets and making the stream parseable for change data capture.",
+    "Trigger-based replication moves change capture into application code for maximum flexibility (filtering, heterogeneous targets, custom conflict logic) at the price of per-write overhead and fragility.",
+    "Schema drift is a replication failure mode, not just a development problem: incompatible DDL can stall followers and CDC consumers across the fleet.",
+    "Choose the log format for the operations story you need — rolling upgrades demand logical logs; external consumers demand parseable ones; engines with deterministic transactions can afford statements."
+  ]}
+/>

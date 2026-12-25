@@ -1,0 +1,249 @@
+---
+title: "Consensus in Practice: ZooKeeper, etcd, and Friends"
+description: "What coordination services like ZooKeeper and etcd actually do with consensus — linearizable storage of small data, fencing tokens, sessions and leases, ephemeral nodes, and change notifications — the use cases they serve, embedding a Raft library versus outsourcing coordination, and when consensus is the wrong tool."
+module: "09-consistency-and-consensus"
+order: 5
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["consensus-algorithms", "linearizability", "process-pauses"]
+tags: ["zookeeper", "etcd", "coordination", "fencing-tokens", "leases", "service-discovery"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Describe what ZooKeeper and etcd actually are — consensus-replicated storage for small, slowly changing data — and why they are not general-purpose databases.
+- Implement the three canonical coordination patterns on top of them: locking with fencing tokens, allocating work (shards, partitions, leader roles) to nodes, and membership with automatic failure detection via sessions and ephemeral nodes.
+- Choose between embedding a consensus library (Raft inside your own database) and outsourcing coordination to an external service.
+- Recognize the cases where consensus is overkill — service discovery, configuration distribution — and what to use instead.
+
+## Introduction
+
+The previous lesson built consensus algorithms from first principles. This lesson is about how almost every engineer actually meets them: as a *service* running behind some larger system. Kubernetes users meet consensus through etcd — every object in the cluster, every scheduled pod, passes through it. HBase, YARN, Kafka, and Spark-and-Flink-in-HA mode have historically leaned on ZooKeeper the same way. Few application developers use these services directly, and that is by design: they are not general-purpose databases. They are **coordination services** — small amounts of consensus-replicated data, plus a toolkit of features (atomic operations, fencing, sessions, notifications) that make distributed coordination tractable.
+
+The design ancestry is Google's Chubby lock service: the insight that "things reducible to consensus" — locks, leases, leader election, uniqueness, membership — occur in *every* distributed system, so building them once, correctly, on top of consensus, serves everyone. This lesson covers what those services really provide, the patterns built on them, and — just as important — when *not* to reach for them.
+
+## The Problem Before the Solution
+
+You operate a storage system with 1,000 shards spread over 200 worker nodes. Each shard must be owned by exactly one node; a node that dies must have its shards taken over promptly; a new node joining should be granted shards to rebalance load. Every requirement is a consensus problem wearing work clothes:
+
+- **Exactly one owner per shard** is a uniqueness constraint — the [linearizability lesson](/courses/data-intensive-applications/09-consistency-and-consensus/linearizability) showed those require linearizable CAS storage.
+- **"Node X died"** must be a *decision the cluster agrees on*, not an opinion. [Timeouts cannot distinguish dead from slow](/courses/data-intensive-applications/08-troubles-of-distributed-systems/timeouts-and-failure-detection), so unilateral opinions fork the cluster's world-view.
+- **"Take over promptly"** requires automatic failover — the [failover lesson](/courses/data-intensive-applications/05-replication/failover-and-node-outages) showed human-speed failover means minutes of unavailability, and naive automatic failover means split brain.
+
+Now suppose you propose to run a full Raft consensus over all 200 nodes to decide shard assignments. Majority votes over 200 nodes per assignment change are wildly wasteful — the data being decided ("shard 7 belongs to node 10.1.1.23") changes on a timescale of minutes, but the *cluster membership* doing the deciding is small and stable. The trick is to **factor coordination out of the big cluster**: run consensus on a small fixed set of nodes (three or five), and let the 200 workers *consult* it. That outsourced consensus-plus-state pattern is exactly what ZooKeeper and etcd are.
+
+## First-Principles Explanation
+
+### What ZooKeeper and etcd Actually Provide
+
+Strip away the branding and a coordination service is a modest key-value store with extraordinary guarantees:
+
+- **Consensus-replicated, linearizable writes.** Every write goes through the consensus log (Zab for ZooKeeper, Raft for etcd) and is committed by a quorum. The data set is small — it fits in memory on every node (writes still go to disk for durability), and it is *slowly changing* by design. It is meant for "who is the leader of shard 7," not for data changing thousands of times per second.
+- **Atomic compare-and-set and versioning.** CAS on a key implements locks, leases, and uniqueness constraints. Reads are subtly weaker than writes: by default, ZooKeeper can serve reads from any replica — reads may be stale. For a fresh read, a client calls `sync()` before reading, which waits for the client's session to catch up to the latest log state. etcd v3 makes reads linearizable by default (a quorum read), trading latency for recency.
+- **Total ordering and fencing tokens.** Because every operation is a position in the shared log, the service can hand out monotonically increasing numbers — ZooKeeper's zxid and version counters, etcd's revision. These are the [fencing tokens](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-algorithms) that protect shared resources from zombie leaders: a storage system that checks "only the highest token wins" is immune to a [paused leader](/courses/data-intensive-applications/08-troubles-of-distributed-systems/process-pauses) resuming with stale, confident writes.
+- **Sessions and failure detection.** Clients hold long-lived sessions, kept alive by heartbeats. The session survives transient connection loss or a server failover; only when heartbeats stop for longer than the session timeout does the service declare the client dead.
+- **Ephemeral nodes and change notifications.** Session-scoped keys (ephemeral nodes) vanish automatically when the session dies — automatic lock release, automatic "this node left the cluster." Watches let clients subscribe to changes instead of polling, so a worker learns *immediately* when a shard assignment changes or another node's session expires.
+
+Only the linearizable atomic operations genuinely *require* consensus. But the combination — CAS plus fencing plus sessions plus notifications — is what makes the service useful, and no ordinary database bundles them.
+
+### Pattern 1: Locking with Fencing
+
+Acquiring a lock is a CAS: create `/locks/my-resource` if it does not exist. But a bare lock is not enough, because a lock holder can [pause](/courses/data-intensive-applications/08-troubles-of-distributed-systems/process-pauses) or its lease can expire while it still believes it holds the lock. The robust recipe:
+
+1. Acquire the lock (or a lease with an expiry — leases bound the damage of a holder that dies without releasing).
+2. Attach a **fencing token** from the service (zxid or revision) to every request made under the lock.
+3. Require the downstream resource (a file store, database, external API) to **reject requests carrying a token lower than the highest it has seen**.
+
+The token turns "trust the client's claim of holding the lock" into "verify a globally ordered number" — safe even across process pauses and failovers. Libraries like Apache Curator package this over ZooKeeper's API, but the downstream check is the application's job; skipping step 3 reintroduces the zombie exactly when it matters.
+
+### Pattern 2: Allocating Work to Nodes
+
+The shard-assignment problem dissolves into the toolkit. Each worker announces itself by creating an ephemeral node (`/members/worker-17`), which doubles as liveness: the node disappears when the worker's session dies. The assignment itself is a small state machine driven by CAS operations and watches: a controller (itself elected via a lock, and fenced with a token) reads the member list, computes the desired assignment, and writes it atomically; workers watch their assignment keys and act on changes. Because assignment state lives in the consensus log, there is exactly one authoritative answer to "who owns shard 7" at any time — and the version counter means even the controller itself can be fenced if it goes stale mid-reconfiguration.
+
+Done carefully, this recovers from node failures and joins *without human intervention* — the goal that every manual runbook aspires to eliminate. It is genuinely hard to get right even with the primitives provided, which is precisely the argument for not reimplementing the consensus layer underneath them.
+
+### Pattern 3: Membership and Failure Detection
+
+A **membership service** tells the system which nodes are currently live members — the agreed-upon answer to the health-check question. Individual failure detectors are unreliable (Module 8), but coupling detection with consensus turns flaky opinions into an agreed decision: a node whose session expires is *declared* dead by the same total-order log that everyone reads. The declaration can be wrong about the node's hardware — it may be alive — but it is *consistent*, and as we saw with leader election, consistency about a slightly stale belief beats contradictory honest beliefs. Group-membership research from the 1980s (built for air-traffic-control-grade reliability) is the intellectual ancestor here; ZooKeeper and friends are its industrial descendants.
+
+### Service Discovery: Consensus Is Usually Overkill
+
+Coordination services get used for **service discovery** — "which IP serves the orders API?" — because it is convenient when you already run one. But look at the requirement: consumers tolerate stale answers fine; what they need is *availability and speed*, because if discovery is down, everything is down. That is the opposite of what consensus optimizes. DNS shows the honest answer: heavily cached, not linearizable, perfectly serviceable. If you use a coordination service for discovery anyway, cache aggressively with TTLs, retry with fresh reads on connection failure, and consider read-only replicas: ZooKeeper **observers** receive the log and serve stale-but-available reads without voting — consensus for writes, availability for reads. The related job of distributing configuration (timeouts, pool sizes) similarly needs notifications, not linearizability; polling a URL works too.
+
+### Library Inside vs. Service Outside
+
+There is a second way to consume consensus: embed it. etcd's Raft implementation ships as a library precisely so a database can replicate its own data with Raft directly — etcd itself, TiKV, CockroachDB, and Kafka's KRaft controller all run consensus *inside* the data path, as does Apache Kudu. Choosing between the two integration styles:
+
+- **Embed the library** when the consensus group *is* your data: a database replicating its own shards wants Raft around its own storage engine, one consensus group per shard, tuned to its own workload and deployed as one unit. You own the operational burden: membership changes, monitoring, quorum placement.
+- **Outsource to a coordinator** when many services need *small* coordination facts that change slowly — leadership, assignment, membership — especially when the consuming cluster is far larger than the voting set. You gain battle-tested code and an operations boundary; you pay a network dependency and one more critical system to run.
+
+Either way, the rule from the previous lesson holds: use a proven implementation. Homegrown consensus has a poor historical record, and the failure mode is not "does not work in tests" but "corrupts data during the once-a-year unlucky fault combination."
+
+### When Not to Use Consensus
+
+The cost side of the ledger, consolidated:
+
+- Every operation touches a quorum: no throughput scaling by adding nodes (added voters make it slower), and a partitioned minority is unavailable *by design*.
+- You need at least 3 voting nodes; 5 for tolerating 2 failures — even-sized clusters buy nothing.
+- Timeout tuning under variable delay trades slow failover against election storms.
+- Consensus optimizes *small, slow-changing, must-agree* data. Putting every small application decision through it — feature flags, counters, caches, high-rate metadata — buys the costs and none of the benefits. Multi-leader and leaderless designs without global consensus remain the right answer for data that can branch and merge, and the [next module's](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations) processing systems lean on exactly those weaker guarantees for their data planes.
+
+## Practical Worked Examples
+
+<Calculation title="A Fenced Lock Guarding a File Store" summary="Why the token check saves the day when a holder pauses">
+Setup: workers W1 and W2 process jobs that write to a file store S.
+S enforces: only requests with a token strictly higher than the
+highest token seen so far are accepted. etcd issues revisions.
+
+  t=0   W1 acquires the lock; etcd revision 417 becomes the token.
+  t=1   W1 sends 'write file F with token 417'; S accepts
+        (highest seen: 417), write in flight...
+  t=2   W1's process pauses 8 seconds (GC, VM migration).
+  t=3   W1's session misses heartbeats; session timeout (5 s) fires;
+        the lock's ephemeral key vanishes automatically.
+  t=4   W2 acquires the lock; token 423.
+  t=5   W2 sends 'write file F with token 423'; S accepts
+        (highest seen: 423).
+  t=6   W1 wakes up, unaware of any of this, and re-sends
+        'write file F with token 417'.
+  t=7   S rejects: 417 is LOWER than 423. The zombie's stale
+        write never lands.
+
+Cost accounting: without the token check, S would have accepted
+W1's write at t=7 — interleaved with W2's — corrupting the file.
+With it, the failure window is fully closed by one integer
+comparison. This is why 'we have a lock' is only half a design;
+the other half is making the resource verify the fencing token.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Building the shard-assignment service on a coordinator, step by step:
+
+1. **Run the coordinator small and fixed.** Three or five dedicated nodes running ZooKeeper or etcd — the voting set never grows with the worker fleet, so quorum latency stays constant.
+2. **Announce membership.** Every worker opens a session and creates an ephemeral node under `/members`, carrying its address and capacity. Liveness now equals session liveness.
+3. **Elect a controller.** Workers race to create `/controller-lock`; the CAS winner becomes controller and stamps its fencing token from the log.
+4. **Compute and publish assignments.** The controller watches `/members`, recomputes the shard-to-node assignment on any join, leave, or failure, and writes it under `/assignments` as a single atomic update (a multi-key transaction or versioned write).
+5. **React via watches.** Every worker watches its own assignment key; a change notification delivers the new assignment within milliseconds of the decision — no polling loops.
+6. **Fail over automatically.** When a worker dies, its ephemeral node disappears at session expiry; the controller watch fires; shards are reassigned; downstream storage fencing (Pattern 1) rejects any late writes from the departed node.
+7. **Keep the data plane out.** The shards' actual data — gigabytes, high write rates — lives in the storage system, replicated by its own mechanism. Only the *assignments* live in the coordinator, keeping the consensus data set tiny and slow-changing.
+
+<ArchitectureDiagram
+  title="Outsourced consensus: a large worker fleet consulting a small voting set"
+  caption="The coordination service runs consensus among three to five nodes; hundreds of workers interact only through sessions, watches, and CAS operations."
+>
+```mermaid
+flowchart LR
+  subgraph Fleet["Worker fleet (200 nodes)"]
+    W1["Worker 17 with session"] 
+    W2["Worker 42 with session"]
+    W3["Worker 91 with session"]
+  end
+  subgraph Coord["Coordination service (3-5 voting nodes, e.g. etcd or ZooKeeper)"]
+    C1["Consensus log: members, assignments, locks"]
+  end
+  W1 -->|"ephemeral node, heartbeats"| C1
+  W2 -->|"watches assignment key"| C1
+  W3 -->|"CAS to acquire a lock"| C1
+  C1 -->|"change notifications"| W2
+  W1 -.->|"shard data replicates separately"| DS["Storage system with its own replication"]
+```
+</ArchitectureDiagram>
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Three ways to obtain the guarantees a coordinated system needs."
+  headers={["Approach", "Best for", "Costs and risks"]}
+  rows={[
+    ["External coordinator (ZooKeeper, etcd, Consul)", "Many services needing small, slow-changing agreement facts; cluster larger than a voting set", "One more critical system to operate; network dependency on every decision; stale reads unless configured for linearizability"],
+    ["Embedded consensus library (Raft inside your database)", "The consensus group is your data plane; per-shard groups, one deployment unit", "You own membership changes, monitoring, and quorum placement; consensus operational expertise required in-house"],
+    ["No consensus (multi-leader, leaderless, DNS-style caching)", "Tolerant data: caches, counters, discovery, high-rate metadata", "Branching-and-merging histories; conflicts must be resolved at the application or lost by policy"]
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Verified:** Kubernetes stores all cluster state and configuration in etcd (Raft) — every scheduling decision reads and writes consensus-backed data.
+- **Verified:** HBase, Hadoop YARN, and OpenStack Nova have relied on ZooKeeper for coordination; Kafka historically used ZooKeeper for controller and configuration metadata and has migrated that role to its own Raft-based (KRaft) controller.
+- **Verified:** Apache Curator provides higher-level recipes (leader election, locks, barriers) over ZooKeeper's raw API, acknowledging both the usefulness and the trickiness of the patterns.
+- **Verified:** Apache BookKeeper exists for the complementary problem — replicating the *fast-changing* state of services — which coordination services explicitly refuse to handle.
+- **Verified:** Consul (HashiCorp, Raft) offers the same coordination toolkit with first-class service-discovery and health-check ergonomics, leaning into the cached-reads pattern.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Storing application data in the coordinator">
+The service holds small, slowly changing metadata — memory-sized on purpose. Moving session state, counters, or queues into it converts the consensus quorum into your application's throughput ceiling and drags p99 through quorum latency on every access. Consensus data belongs in a consensus group only when it is small, rare, and must be agreed.
+</Warning>
+
+<Warning title="Acquiring a lock without fencing the resource">
+The lock answers 'who may act'; only a monotonically increasing token checked by the resource answers 'who is acting now'. A paused lock holder that resumes mid-write is indistinguishable from a healthy one at the application layer — the storage must reject its stale token. Locks without fences fail precisely during the faults they exist to survive.
+</Warning>
+
+<Warning title="Assuming default reads are linearizable">
+ZooKeeper's writes are linearizable, but its reads may be served from any replica and can be stale; etcd v3 defaults to linearizable (quorum) reads at a latency cost. Reading leadership or assignment data with the wrong read mode can hand your service a decision from the previous epoch — the same recency bug the linearizability lesson catalogued, now inside your coordination layer.
+</Warning>
+
+## Failure Scenarios
+
+1. **Coordinator minority outage.** Two of five etcd nodes are unreachable: writes continue via the three-node majority, but anything needing linearizable reads served by the cut nodes must retry elsewhere. *Detection:* per-endpoint quorum health checks. *Recovery:* automatic; ensure clients re-resolve endpoints rather than pinning to dead ones.
+2. **Session churn under network jitter.** Heartbeats miss the session timeout during a transient blip; ephemeral nodes vanish; workers lose assignments and locks *while still alive*, and the controller reassigns work that is still running — now fenced away mid-operation. *Detection:* alert on session-expiry rates versus historical baseline. *Recovery:* raise session timeouts to sit well above observed network jitter, and make operations idempotent so re-acquisition after a churn event is safe.
+3. **Watches missed during a reconnect.** A client's watch is registered against its session; a long disconnect can mean the watch fires late or the client must re-read state on reconnect. *Detection:* version-check state on every reconnect (compare the revision you last saw). *Recovery:* never assume silence means no change — re-read and re-watch after session re-establishment.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A worker acquires a distributed lock backed by ZooKeeper, then pauses for longer than its session timeout. Another worker acquires the lock. What prevents the first worker, on waking, from corrupting shared state?"
+  options={[
+    "The lock service revokes the first worker's session, so its next storage write is automatically blocked by ZooKeeper",
+    "Nothing — the first worker still believes it holds the lock and its writes will succeed",
+    "The first worker's ephemeral lock node has expired, so its next attempt to renew the lock fails loudly, and it stops before writing",
+    "If every write carries the lock's zxid-based fencing token and the storage rejects lower tokens, the first worker's stale writes are refused"
+  ]}
+  correctIndex={3}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Answer: D.</strong> The pause scenario is the fencing problem: a process that was suspended wakes with no knowledge of the pause. No amount of lock-service cleverness stops its next write to a system the lock service does not control — only the resource checking a monotonic token does. The second worker's acquisition produces a higher zxid/revision; storage that keeps the highest token seen rejects the zombie's writes.</p>
+    <p>Option A fails because the file store or database is not ZooKeeper — it cannot see sessions. Option B is the honest description of what happens <em>without</em> fencing, which is why fencing is mandatory. Option C assumes the worker notices its own failure, which a resumed process cannot do reliably.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Your microservice platform runs 300 services. A teammate proposes that every service register its address in etcd, and that every request perform a linearizable etcd read to find the target's current address. Critique the design and propose a better one."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Critique:</strong> service discovery does not need linearizability — consumers tolerate slightly stale addresses and recover with a retry. Putting a linearizable quorum read on every request's critical path imports consensus latency into every call, and if etcd is unreachable, <em>all</em> 300 services stop — the coordination service became the single point of failure for everything, which inverts its purpose. This is the classic over-application of consensus.</p>
+    <p><strong>Better design:</strong> register addresses in etcd (or Consul) as before, but read them through a local cache refreshed by watches or short TTLs; on a connection failure, re-read with a fresh (possibly non-linearizable) lookup and retry. Stale answers cost one retry; a coordination outage on the request path costs an outage. If read volume still matters, use non-voting replicas — ZooKeeper observers or etcd learners — which serve stale-but-available reads without touching the quorum.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why do coordination services run consensus on a fixed set of three or five nodes even when the system they coordinate has hundreds of nodes? What do the big cluster's nodes do instead of voting?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Why small:</strong> consensus requires a majority vote for every decision, and majority quorums do not scale — more voters mean more round-trip fan-out and slower commits, with no throughput gain (consensus throughput is bounded by the quorum, not the cluster). Meanwhile, the data being coordinated — leadership, membership, assignments — is small and slowly changing, so a three- or five-node voting set has plenty of capacity.</p>
+    <p><strong>What the big nodes do instead:</strong> they hold <em>sessions</em>: heartbeats for failure detection, ephemeral nodes for liveness announcement, CAS operations to acquire roles and locks, and watches to learn about changes. The correctness of those interactions rests on the small voting set's consensus, but the fleet itself never votes — which is also why the fleet can grow to thousands of nodes without touching the coordination service's latency or fault-tolerance math.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- ZooKeeper and etcd are **consensus-backed stores for small, slowly changing data** — linearizable writes, atomic CAS, and total ordering — wrapped with sessions, ephemeral nodes, and change notifications. They are coordination services, not databases.
+- Only the atomic operations *need* consensus; the sessions and watches are what make the patterns practical, because they turn failure detection into an agreed decision and updates into push instead of poll.
+- The canonical patterns are **locking with fencing tokens** (the resource must verify the token, not the client's claim), **work allocation** (ephemeral membership plus watched assignment keys), and **membership/failure detection** (session expiry equals cluster-wide agreement on death).
+- Choose **embedded Raft libraries** when the consensus group is your own data plane, and an **external coordinator** when many services need small agreement facts — either way, use a proven implementation rather than inventing one.
+- Consensus is the wrong tool for **service discovery and configuration distribution**: cache with TTLs, retry on failure, and prefer non-voting read replicas — stale-but-available beats linearizable-but-critical-path.
+- Don't route every small decision through consensus: quorums cap throughput, minorities are unavailable by design, and data that can branch and merge belongs on weaker, faster models.
+</KeyTakeaways>

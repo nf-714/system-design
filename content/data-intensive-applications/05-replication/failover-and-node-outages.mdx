@@ -1,0 +1,193 @@
+---
+title: "Failover and Node Outages: Catch-Up Recovery, Leader Failover, and Split Brain"
+description: "How followers recover from crashes using log positions, the three steps of leader failover (failure detection, election, reconfiguration), and why split brain, discarded writes, and badly tuned timeouts make failover the hardest part of single-leader replication."
+module: "05-replication"
+order: 3
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["single-leader-replication", "replication-log-implementations", "reliability-fault-tolerance-and-humans"]
+tags: ["failover", "high-availability", "split-brain", "leader-election", "fencing"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain follower crash recovery as catch-up from a recorded log position, and quantify the catch-up cost after a long outage.
+- Walk through the three steps of automatic leader failover — failure detection, leader selection, and reconfiguration — including the timeout trade-off in detection.
+- Diagnose the four classic failover hazards: discarded writes, coordination with external systems, split brain, and failover storms caused by over-aggressive timeouts.
+- Apply the operational lessons: pick the most up-to-date follower, fence the old leader, rehearse failover, and know when manual failover beats automatic.
+
+## Introduction
+
+Nodes go down constantly — unexpectedly from faults, but just as often deliberately, for a kernel security patch or a rolling upgrade. The whole point of replication is that the *system* keeps running while individual nodes reboot. Follower failures are the easy case; leader failure is where single-leader replication earns its complexity budget: someone must promote a follower, redirect clients, re-point the other followers, and somehow keep the old leader from resurrecting mid-transaction.
+
+Failover is also where replication collides with the hardest problems in distributed systems — telling a dead node from a slow one, and getting a majority to agree on anything during a network fault. For an operations-focused companion view (topologies, health checks, promotion checklists), see the [failover lesson in the system design course](/courses/system-design/05-distributed-systems/failover); this lesson stays close to the database mechanics. The deep theory — why electing a leader is a consensus problem — arrives in the [consensus module](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-algorithms) later in the course.
+
+## The Problem Before the Solution
+
+It is 03:12 and the leader of your five-node MySQL cluster dies mid-write — an intermittent motherboard fault that takes the machine's disks with it. You have four healthy followers, each a few milliseconds behind. The next morning, you are paged for three distinct reasons:
+
+1. The cluster promoted a follower automatically, but clients saw 30 seconds of write errors while the failure detector timed out and the promotion ran.
+2. Rows written in the last half-second before the crash are gone. Orders confirmed to customers do not exist, and two of them re-used primary keys issued by the old leader.
+3. Worse, the "dead" leader came back from the repair bench an hour later, still convinced it was in charge — and for ninety seconds, two leaders accepted writes.
+
+Every one of those symptoms is a *known, structural* property of failover, not a bug in your monitoring. This lesson is about understanding why each happens and what you can and cannot do about it.
+
+## First-Principles Explanation
+
+### Follower failure: catch-up recovery
+
+Each follower keeps a log of the data changes it has received from the leader — the same log positions you met when [setting up new followers](/courses/data-intensive-applications/05-replication/single-leader-replication). If a follower crashes and restarts, or the network to it is briefly cut, recovery is conceptually simple: from its log, the follower knows the last change it processed before the fault. It connects to the leader and requests everything that happened while it was disconnected, applies the backlog, and resumes live streaming.
+
+The simplicity hides two performance realities. First, a catch-up loads *both* machines: the follower replays writes as fast as it can while the leader re-sends the backlog alongside its live traffic. A follower that was down for six hours under heavy write load may take substantial time to catch up — and the longer the catch-up, the longer the follower is unusable as a read replica. Second, the leader faces a disk-space dilemma: it may delete its log of old writes only after *all* followers confirm processing them. If one follower is down for a long time, the leader must either retain the log (risking disk exhaustion) or delete the un-acknowledged portion — in which case the recovering follower can no longer catch up from the log and must be rebuilt from a snapshot instead. Operationally, this is why log retention policies, follower lag monitoring, and snapshot automation are one feature, not three.
+
+### Leader failure: the failover sequence
+
+Failover — promoting a follower to leader and redirecting the system to it — can be manual (an administrator performs the steps) or automatic. The automatic sequence has three steps, each with its own failure modes:
+
+1. **Detect the failure.** There is no foolproof way to distinguish a crashed leader from a slow or unreachable one, so most systems use a timeout: nodes exchange heartbeats, and a leader that stops responding for, say, 30 seconds is presumed dead. (A planned shutdown can skip detection entirely by handing over leadership cleanly.)
+2. **Choose a new leader.** Election — the remaining replicas vote, a majority picks the winner — or appointment by an external controller node. The best candidate is the replica with the most up-to-date data from the old leader, to minimize data loss. Getting every node to agree on one leader is a consensus problem, which is why production systems either build a consensus protocol in (Raft and friends) or accept the risks of simpler election schemes.
+3. **Reconfigure the system.** Clients send writes to the new leader; other followers consume changes from it. And the moment of greatest danger: if the old leader returns, it may still believe it is the leader. The system must ensure the old leader steps down and becomes a follower of the new one — it cannot be trusted to notice on its own.
+
+```mermaid
+sequenceDiagram
+  participant Ops as Operator/Tooling
+  participant F as Followers
+  participant L as Old Leader
+  participant L2 as New Leader
+  L->>L: crashes (stops responding)
+  F->>F: heartbeat timeout expires (e.g. 30s)
+  F->>F: elect most up-to-date follower
+  Note over L2: promotion; unreplicated writes discarded
+  L2->>L2: begins accepting writes
+  Ops->>L2: clients + followers re-pointed to new leader
+  L->>L2: old leader returns, must be fenced and demoted
+  L2->>L: fencing token invalidates old leader's writes
+```
+
+### The four things that go wrong
+
+**Discarded writes.** With asynchronous replication, the newly promoted follower may not have received the old leader's final writes. If the old leader rejoins, those un-replicated writes usually are simply *discarded* — the common solution, and a direct violation of what clients were told: writes acknowledged as committed turn out not to have been durable. The [durability math](/courses/data-intensive-applications/05-replication/single-leader-replication) from the first lesson tells you exactly how big this hole is: throughput times lag at the moment of failure.
+
+**Inconsistency with external systems.** Discarding writes inside the database is bad; discarding them when *other* systems have already acted on those writes is worse. In a well-known 2012 GitHub incident, an outdated MySQL follower was promoted during a failover. Its auto-increment counter lagged behind the old leader's, so it re-issued primary keys the old leader had already handed out. Those keys were also used in a Redis cluster, and the reuse made records point at the wrong owners — exposing private data to the wrong users. The lesson generalizes: if identifiers issued by the database leak into caches, queues, or other databases, a failover can silently corrupt those references too.
+
+**Split brain.** In certain fault scenarios — the classic one is a network partition inside the cluster — two nodes each believe they are the leader. If both accept writes and nothing reconciles them, data is lost or corrupted. The standard safety net is *fencing*: a mechanism that detects double leadership and shuts one node down (the blunt form is known in hardware circles as STONITH — shoot the other node in the head). But fencing has its own traps: a poorly designed detector may shut down *both* nodes, converting a failover into a full outage; and by the time split brain is detected, both leaders may already have accepted conflicting writes — shutting one down does not undo the damage. We return to fencing tokens, the more civilized form of fencing, in the [distributed locks lesson](/courses/data-intensive-applications/09-consistency-and-consensus/linearizability).
+
+**Failed failovers and timeout storms.** The detection timeout is a genuine trade-off with no free setting. Longer means slower recovery when the leader really dies. Shorter means *unnecessary* failovers: a load spike that pushes response times past the timeout, or a network glitch delaying heartbeats, triggers promotion of a perfectly healthy system. And an unnecessary failover during a bad moment — the system already struggling with load or network trouble — makes everything worse: catch-up CPU on the new leader, connection churn on clients, cache stampedes. Under pathological conditions, clusters oscillate: failover, overload, timeout, failover again. Whole clusters have been known to take themselves down this way.
+
+## Practical Worked Examples
+
+<Calculation title="Data-loss exposure across promotion candidates" summary="Which follower you promote determines how many acknowledged writes vanish.">
+Setup: the leader handled 400 acknowledged writes per second. It died abruptly. Current log positions of the four followers, relative to the leader's last position:
+- Follower A: 20 ms behind (8 writes missing)
+- Follower B: 200 ms behind (80 writes missing)
+- Follower C: 2 s behind (800 writes missing)
+- Follower D: 15 minutes behind (in catch-up from a restart)
+Step 1 — Promote Follower A: about 8 acknowledged writes are discarded. Probably survivable.
+Step 2 — Promote Follower B: 80 acknowledged writes vanish, and every foreign key or cache entry derived from them is now dangling.
+Step 3 — Promote Follower C: 800 writes lost — orders, payments, messages customers saw confirmed.
+Step 4 — Promote Follower D: 15 minutes of writes lost, i.e., 400/s x 900 s = 360,000 acknowledged writes.
+Conclusion: the promotion rule — always pick the follower with the highest log sequence number (or the synchronous one, if you run semi-synchronous) — is not an optimization; it is the single most important decision in the entire failover, and it is worth an entire monitoring dashboard just to enforce it.
+</Calculation>
+
+<WorkedExample title="Reading a timeout: 10 seconds vs 60 seconds">
+A cluster averages 50 ms heartbeat responses, but during a garbage-collection pause or a backup flood, responses occasionally spike to 8 seconds. With a 10-second detection timeout, each spike looks like leader death: the cluster fails over, redirects hundreds of clients, and starts a catch-up storm — while the leader, merely slow, comes back and must be fenced. With a 60-second timeout, the spike passes unnoticed, but a genuine leader death costs a full minute of write unavailability (on top of client retry storms). Neither number is right; the resolution is to attack the *spike* (pause the world less, isolate backup I/O) and choose the timeout from measured tail latencies — the same reasoning as the [percentile-based SLOs](/courses/data-intensive-applications/01-foundations-of-data-systems/describing-performance-and-percentiles) from the foundations module.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Designing the failover posture for a five-node cluster serving an orders database:
+
+1. **Replication mode first.** Run semi-synchronous replication with one sync follower. The promotion candidate is then always the last synchronous follower, and the discarded-writes window shrinks to approximately zero for single-node failures.
+2. **Detection.** Measure heartbeat tail latencies for a week; set the failure-detection timeout to several multiples of the observed p99, not a round number. Alert on heartbeats *before* the timeout so humans see degradation that the automation would escalate.
+3. **Election policy.** Promote the follower with the highest log position, rejecting any follower whose lag exceeds a promotion threshold (say, more than 5 seconds behind). A lagging follower must never win an election just because it answered fastest.
+4. **Fencing.** Require the new leader to hold a fencing token (an epoch number, or a lock leased from a quorum) that makes the old leader's writes rejectable by other nodes. Verify the fencing path in game days — a fencing mechanism that has never fired is a hypothesis, not a control.
+5. **Rehearse.** Run a scheduled failover monthly: kill the leader in staging, measure time-to-recovery, inspect the discarded-writes count, and check that external systems (caches, queues, search indexes) re-sync correctly afterward.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Failover design choices: every option trades one production risk for another."
+  headers={["Choice", "Pros", "Cons"]}
+  rows={[
+    ["Automatic failover", "Recovers at 3 a.m. without humans; bounded recovery time", "A misjudged timeout promotes healthy leaders and can storm; split-brain risk if fencing is weak"],
+    ["Manual failover", "Human judgment avoids false positives; safer during load incidents", "Recovery time depends on paging; mistakes under pressure; does not meet strict availability targets"],
+    ["Short detection timeout", "Fast recovery from real leader death", "Frequent unnecessary failovers under load spikes; each one risks lost writes and client churn"],
+    ["Long detection timeout", "Tolerates GC pauses and transient spikes", "Writes unavailable for the full window when the leader really is dead; stale reads linger"],
+    ["Fencing on split brain", "Prevents two active leaders from corrupting data", "Badly built fencing can shut down both nodes; adds an always-on mechanism to operate"]
+  ]}
+/>
+
+The pattern across the whole table: failover decisions are made under uncertainty by automation, and every knob you turn buys certainty on one axis by paying risk on another. That is why some operations teams — especially those burned by a failover storm — deliberately choose manual failover even when the software supports automatic, and why the consensus-based systems in the [consensus module](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-algorithms) exist: they spend protocol complexity to make failover *safe by construction* rather than safe by tuning.
+
+## Real-World Engineering Context
+
+- **PostgreSQL** historically shipped no built-in automatic failover; the ecosystem provides tools (Patroni is the widely used one) that manage leader election, typically backed by a distributed lock store such as etcd. Patroni's default practice of *not* promoting lagging replicas and of fencing the old leader before rejoining it encodes the lessons above.
+- **MySQL/MariaDB** ecosystems have long used orchestrators (the aptly named Orchestrator tool, MHA before it) that enforce topology-aware promotion; the GitHub incident above predates mature tooling and is a large part of *why* that tooling matured.
+- **Consensus-replicated systems** — etcd, TiKV/TiDB, CockroachDB, RabbitMQ quorum queues — do failover as part of the protocol: a Raft cluster elects a new leader only with a majority's vote, which structurally prevents split brain (a minority-side "leader" cannot commit). The cost is that any partition without a majority cannot serve writes — the CP choice from the [CAP theorem](/courses/system-design/05-distributed-systems/cap-theorem).
+- **SQL Server Always On** and **Oracle Data Guard** (Fast-Start Failover) offer automatic failover with explicit data-loss-mode configuration — the vendor's honest admission that some deployments will choose availability over the last few milliseconds of writes.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Believing automatic failover removes humans from the loop">
+Automation executes the plan; it does not choose it. Bad timeout, weak fencing, and a promotion threshold of zero are all human configuration errors that automation will faithfully execute at the worst possible moment. Rehearse failover the way you rehearse fire drills.
+</Warning>
+
+<Warning title="Promoting whoever answers the phone first">
+Elections that favor the fastest responder or the lowest node ID can promote a badly lagging follower, converting a failover into a mass write loss (see the calculation above). Election must rank by log position, with a hard lag ceiling.
+</Warning>
+
+<Warning title="Assuming the old leader will quietly accept demotion">
+The returning leader's memory says it is in charge. Without fencing, it may re-accept client writes for seconds or minutes. Every component that accepts writes from a leader must be able to reject writes that carry an obsolete fencing token.
+</Warning>
+
+## Failure Scenarios
+
+- **The returning leader (split brain):** two leaders accept writes; both sets of clients receive commit acknowledgments; one set is silently discarded later. Detection: fencing-token mismatches, duplicate-key alarms. Recovery: fence the old leader, reconcile or discard its writes, audit any external systems that acted on them.
+- **Failover storm under load:** leader slows; timeout fires; promotion triggers client reconnect stampede and catch-up load; new leader slows; timeout fires again. Detection: oscillating leadership metrics in a short window. Recovery: raise the timeout, shed load, and throttle client reconnects — and afterward fix the latency spikes that started it.
+- **Discarded writes with external side effects:** promoted leader re-issues keys that a cache or queue already holds (the GitHub pattern). Detection: primary-key collision monitors and referential cross-checks between stores. Recovery: repair or evict stale external entries; long-term, generate identifiers that cannot collide across generations (for example, include an epoch or use time-sortable IDs allocated in ranges).
+- **Follower that cannot catch up:** the leader already deleted the log the long-down follower needed. Detection: follower stuck requesting a log position below the leader's retention floor. Recovery: rebuild from a snapshot — which is why snapshot automation from the [first lesson](/courses/data-intensive-applications/05-replication/single-leader-replication) is part of your failover posture.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A five-node cluster with fully asynchronous replication must fail over. Follower A is 10 ms behind, follower B is 45 minutes behind, and the election picked B because it responded to the election request first. Roughly how much acknowledged data was lost if write throughput was 600 writes/s, and what rule would have prevented it?"
+  options={["About 6 writes; nothing needed fixing", "About 1.6 million writes; elections must rank candidates by log position, not response speed", "Nothing was lost; followers resume from the old leader's log", "About 45 minutes of reads; elections should prefer the fastest responder"]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer &amp; Reasoning">
+    <p><strong>Option B.</strong> The loss window equals throughput times lag: 600 writes/s x 45 min = 600 x 2,700 s = 1,620,000 acknowledged writes discarded when B was promoted. (Follower A would have lost only about 600 x 0.01 = 6 writes.) The prevention rule is structural: candidate selection must rank followers by replication log position — the highest log sequence number, or the last synchronous follower in a semi-synchronous setup — and must refuse to promote any follower beyond a maximum-lag threshold, regardless of which node answered the election message first.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="During a network partition inside the cluster, node X is promoted by one side while the old leader Y keeps running on the other side. After 4 minutes the partition heals. Describe what state each side may be in, why shutting down Y at that point may not fix the damage, and the two mechanisms that would have prevented the problem."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>State after healing:</strong> both X and Y spent four minutes accepting and acknowledging writes to disjoint sets of clients. At best one side is a strict prefix of the other's history; at worst the write sets conflict (same keys, different values). When Y is fenced and demoted, its final four minutes of writes are typically discarded — clients that saw them confirmed now discover they never happened.</p>
+    <p><strong>Why shutting Y down is not enough:</strong> fencing stops <em>future</em> divergence, but cannot undo writes already acknowledged, and cannot repair external systems (caches, queues, other databases) that already acted on Y's writes — the GitHub-style cross-system inconsistency.</p>
+    <p><strong>Prevention:</strong> (1) Majority-quorum election (a consensus protocol such as Raft): a leader can only be elected with a majority vote, so two sides of a partition cannot both produce a valid leader — the minority side cannot commit and the split brain never starts. (2) Fencing tokens (epochs) issued with each leadership: every write carries an epoch, and followers, clients, and storage reject writes with a stale epoch, so even a confused old leader can do no durable damage. The two work best together; quorum prevents the split brain, fencing contains any leftover window.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways
+  points={[
+    "Follower crashes are the easy case: each follower records its log position, requests the changes it missed, and catches up — at the cost of load on both machines and a log-retention dilemma on the leader.",
+    "Leader failover has three steps — timeout-based failure detection, election of the most up-to-date follower, and reconfiguration of clients and followers — and every step can go wrong.",
+    "The single most important failover decision is promoting the follower with the highest log position; lost writes scale linearly with the promoted follower's lag.",
+    "Split brain — two nodes both believing they are leader — is fenced by shutting down or invalidating one side, but fencing cannot undo writes already acknowledged, and a bad fencing design can kill both nodes.",
+    "Detection timeouts are a genuine trade-off: too long stretches outages, too short causes unnecessary failovers that can storm the cluster into a full outage during already-bad conditions.",
+    "Because failover is fragile by construction, some teams choose manual failover; consensus-based systems (Raft and friends) make it safe by design, at the price of majority-only write availability."
+  ]}
+/>

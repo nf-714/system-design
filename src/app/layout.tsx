@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import { Geist, Geist_Mono, Geist_Pixel } from "next/font/google";
 import "./globals.css";
 import { getNavCourses } from "@/lib/curriculum";
 import { ThemeProvider } from "@/components/providers/theme-provider";
@@ -16,6 +16,12 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+const geistPixel = Geist_Pixel({
+  variable: "--font-pixel",
+  weight: "400",
+  subsets: ["latin"],
+});
+
 export const metadata: Metadata = {
   title: {
     default: "Engineering Curriculum — Interactive Self-Hosted Courses",
@@ -29,15 +35,16 @@ const themeInitScript = `
 (function() {
   try {
     var stored = localStorage.getItem('gsd-theme');
-    var theme = (stored === 'light' || stored === 'dark')
-      ? stored
-      : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    var theme = stored === 'light' ? 'light' : 'dark';
     if (theme === 'dark') {
       document.documentElement.classList.add('dark');
     } else {
       document.documentElement.classList.remove('dark');
     }
     document.documentElement.style.colorScheme = theme;
+    if (localStorage.getItem('gsd-sidebar') === 'closed') {
+      document.documentElement.dataset.sidebar = 'closed';
+    }
   } catch (e) {}
 })();
 `;
@@ -53,7 +60,7 @@ export default function RootLayout({
     <html
       lang="en"
       suppressHydrationWarning
-      className={`${geistSans.variable} ${geistMono.variable}`}
+      className={`${geistSans.variable} ${geistMono.variable} ${geistPixel.variable}`}
     >
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />

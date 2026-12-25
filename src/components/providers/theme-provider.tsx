@@ -21,17 +21,13 @@ const STORAGE_KEY = "gsd-theme";
 const listeners = new Set<() => void>();
 
 function resolveClientTheme(): Theme {
-  if (typeof window === "undefined") return "light";
+  if (typeof window === "undefined") return "dark";
   try {
-    const stored = window.localStorage.getItem(STORAGE_KEY);
-    if (stored === "light" || stored === "dark") {
-      return stored;
-    }
-    return window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "dark"
-      : "light";
+    return window.localStorage.getItem(STORAGE_KEY) === "light"
+      ? "light"
+      : "dark";
   } catch {
-    return "light";
+    return "dark";
   }
 }
 
@@ -48,20 +44,14 @@ function applyThemeToDom(theme: Theme) {
 
 function subscribeTheme(listener: () => void) {
   listeners.add(listener);
-  const media = window.matchMedia("(prefers-color-scheme: dark)");
-  function onMediaChange() {
-    listener();
-  }
   function onStorage(e: StorageEvent) {
     if (e.key === STORAGE_KEY) {
       listener();
     }
   }
-  media.addEventListener("change", onMediaChange);
   window.addEventListener("storage", onStorage);
   return () => {
     listeners.delete(listener);
-    media.removeEventListener("change", onMediaChange);
     window.removeEventListener("storage", onStorage);
   };
 }
@@ -70,7 +60,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const theme = useSyncExternalStore(
     subscribeTheme,
     resolveClientTheme,
-    () => "light" as Theme,
+    () => "dark" as Theme,
   );
 
   useEffect(() => {

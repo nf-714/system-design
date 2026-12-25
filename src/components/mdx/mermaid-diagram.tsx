@@ -3,7 +3,52 @@
 import { useEffect, useId, useState } from "react";
 import { Maximize2, Minimize2, AlertTriangle } from "lucide-react";
 import { useTheme } from "@/components/providers/theme-provider";
+import { usePresence } from "@/components/motion/use-presence";
 import { cn } from "@/lib/utils";
+
+/** Mermaid needs concrete colours, so these mirror the tokens in globals.css. */
+const DIAGRAM_COLORS = {
+  dark: {
+    background: "#242424",
+    primaryColor: "#333333",
+    primaryBorderColor: "#6a6a6a",
+    primaryTextColor: "#f2f2f0",
+    secondaryColor: "#2c2c2c",
+    tertiaryColor: "#1f1f1f",
+    lineColor: "#a3a3a0",
+    textColor: "#cbcbc8",
+    clusterBkg: "#1d1d1d",
+    clusterBorder: "#444444",
+    edgeLabelBackground: "#242424",
+    noteBkgColor: "#3a3226",
+    noteTextColor: "#f2f2f0",
+    noteBorderColor: "#7a6540",
+  },
+  light: {
+    background: "#f6f6f4",
+    primaryColor: "#ffffff",
+    primaryBorderColor: "#a5a5a0",
+    primaryTextColor: "#171716",
+    secondaryColor: "#efefed",
+    tertiaryColor: "#fafaf9",
+    lineColor: "#5c5c59",
+    textColor: "#3b3b39",
+    clusterBkg: "#ececea",
+    clusterBorder: "#cfcfcb",
+    edgeLabelBackground: "#f6f6f4",
+    noteBkgColor: "#fdf3dc",
+    noteTextColor: "#171716",
+    noteBorderColor: "#d9bd80",
+  },
+};
+
+/** Wide diagrams scroll instead of shrinking below this share of natural size. */
+const MIN_SCALE = 0.75;
+
+function naturalWidth(svg: string): number {
+  const viewBox = /viewBox="[-\d.]+ [-\d.]+ ([\d.]+)/.exec(svg);
+  return viewBox ? Number(viewBox[1]) : 0;
+}
 
 interface MermaidDiagramProps {
   chart: string;
@@ -17,6 +62,7 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
   const [svg, setSvg] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const dialog = usePresence(expanded);
 
   useEffect(() => {
     let cancelled = false;
@@ -27,7 +73,11 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: "loose",
-          theme: theme === "dark" ? "dark" : "neutral",
+          theme: "base",
+          themeVariables: {
+            darkMode: theme === "dark",
+            ...DIAGRAM_COLORS[theme],
+          },
           fontFamily:
             'var(--font-sans), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
           flowchart: {
@@ -78,13 +128,13 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
     return (
       <div
         role="alert"
-        className="my-4 rounded-lg border border-amber-300 bg-amber-50/70 p-4 text-sm text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-100"
+        className="my-4 rounded-lg border border-warn/30 bg-warn/10 p-4 text-sm text-fg"
       >
         <div className="mb-2 flex items-center gap-2 font-medium">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <span>Diagram render warning: {error}</span>
         </div>
-        <pre className="overflow-x-auto rounded bg-white/80 p-3 font-mono text-xs dark:bg-zinc-900">
+        <pre className="overflow-x-auto rounded bg-panel p-3 font-mono text-xs">
           {chart}
         </pre>
       </div>
@@ -94,7 +144,7 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
   const diagramCanvas = (
     <div
       className={cn(
-        "relative w-full overflow-x-auto rounded-lg border border-zinc-200 bg-zinc-50/60 p-4 dark:border-zinc-800 dark:bg-zinc-900/50",
+        "relative w-full rounded-2xl bg-raised p-4 pt-12",
         className,
       )}
     >
@@ -102,7 +152,7 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
         aria-label={expanded ? "Close expanded diagram" : "Expand diagram"}
-        className="absolute right-2.5 top-2.5 z-10 inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white/90 px-2 py-1 text-xs font-medium text-zinc-600 shadow-xs transition hover:bg-zinc-100 hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 dark:border-zinc-700 dark:bg-zinc-900/90 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+        className="press absolute right-2.5 top-2.5 z-10 inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2 py-1 text-xs font-medium text-muted transition hover:bg-hover hover:text-fg"
       >
         {expanded ? (
           <>
@@ -118,52 +168,57 @@ export function MermaidDiagram({ chart, className }: MermaidDiagramProps) {
       </button>
 
       {svg ? (
-        <div
-          className="mermaid-svg flex min-w-0 justify-center [&_svg]:h-auto [&_svg]:max-w-full"
-          dangerouslySetInnerHTML={{ __html: svg }}
-        />
+        <div className="enter-fade overflow-x-auto">
+          <div
+            className="mermaid-svg flex justify-center [&_svg]:h-auto"
+            style={{ minWidth: naturalWidth(svg) * MIN_SCALE }}
+            dangerouslySetInnerHTML={{ __html: svg }}
+          />
+        </div>
       ) : (
-        <div className="flex h-36 items-center justify-center text-xs text-zinc-500 dark:text-zinc-400">
+        <div className="flex h-36 items-center justify-center text-xs text-muted">
           Rendering architecture diagram...
         </div>
       )}
     </div>
   );
 
-  if (expanded) {
-    return (
-      <>
-        {diagramCanvas}
+  return (
+    <>
+      {diagramCanvas}
+      {dialog.mounted ? (
         <div
           role="dialog"
+          data-open={expanded}
+          inert={!expanded}
+          {...dialog.exitProps}
           aria-modal="true"
           aria-label="Expanded architecture diagram"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/70 p-4 backdrop-blur-xs"
+          className="overlay-fade fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
           onClick={() => setExpanded(false)}
         >
           <div
-            className="relative max-h-[90vh] w-full max-w-6xl overflow-auto rounded-xl border border-zinc-200 bg-white p-6 shadow-2xl dark:border-zinc-800 dark:bg-zinc-950"
+            className="overlay-modal relative max-h-[90vh] w-full max-w-6xl overflow-auto rounded-xl border border-line bg-panel p-6 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex justify-end">
               <button
                 type="button"
                 onClick={() => setExpanded(false)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                className="inline-flex items-center gap-1.5 rounded-md border border-line px-3 py-1.5 text-xs font-medium text-soft hover:bg-hover"
               >
                 <Minimize2 className="h-3.5 w-3.5" />
                 <span>Close (Esc)</span>
               </button>
             </div>
             <div
-              className="mermaid-svg flex justify-center [&_svg]:h-auto [&_svg]:max-w-full"
+              className="mermaid-svg flex justify-center [&_svg]:h-auto"
+              style={{ minWidth: naturalWidth(svg) }}
               dangerouslySetInnerHTML={{ __html: svg }}
             />
           </div>
         </div>
-      </>
-    );
-  }
-
-  return diagramCanvas;
+      ) : null}
+    </>
+  );
 }

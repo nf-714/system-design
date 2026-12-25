@@ -27,37 +27,37 @@ const CALLOUT_STYLES: Record<
 > = {
   info: {
     wrapper:
-      "border-blue-200 bg-blue-50/50 text-zinc-800 dark:border-blue-900/60 dark:bg-blue-950/25 dark:text-zinc-200",
+      "border-accent/30 bg-accent/10 text-fg",
     icon: Info,
-    iconClass: "text-blue-600 dark:text-blue-400",
+    iconClass: "text-accent",
     defaultTitle: "Engineering Note",
   },
   note: {
     wrapper:
-      "border-zinc-200 bg-zinc-50/80 text-zinc-800 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-200",
+      "border-line bg-raised text-fg",
     icon: BookmarkCheck,
-    iconClass: "text-zinc-600 dark:text-zinc-400",
+    iconClass: "text-muted",
     defaultTitle: "Note",
   },
   tip: {
     wrapper:
-      "border-emerald-200 bg-emerald-50/50 text-zinc-800 dark:border-emerald-900/60 dark:bg-emerald-950/25 dark:text-zinc-200",
+      "border-ok/30 bg-ok/10 text-fg",
     icon: Lightbulb,
-    iconClass: "text-emerald-600 dark:text-emerald-400",
+    iconClass: "text-ok",
     defaultTitle: "Practical Insight",
   },
   important: {
     wrapper:
-      "border-indigo-200 bg-indigo-50/50 text-zinc-800 dark:border-indigo-900/60 dark:bg-indigo-950/25 dark:text-zinc-200",
+      "border-info/30 bg-info/10 text-fg",
     icon: Info,
-    iconClass: "text-indigo-600 dark:text-indigo-400",
+    iconClass: "text-info",
     defaultTitle: "Important",
   },
   warning: {
     wrapper:
-      "border-amber-300 bg-amber-50/60 text-zinc-900 dark:border-amber-900/70 dark:bg-amber-950/30 dark:text-zinc-100",
+      "border-warn/30 bg-warn/10 text-fg",
     icon: AlertTriangle,
-    iconClass: "text-amber-600 dark:text-amber-400",
+    iconClass: "text-warn",
     defaultTitle: "Warning",
   },
 };
@@ -73,7 +73,7 @@ export function Callout({ type = "info", title, children }: CalloutProps) {
         style.wrapper,
       )}
     >
-      <div className="mb-1.5 flex items-center gap-2 font-semibold text-zinc-950 dark:text-zinc-50">
+      <div className="mb-1.5 flex items-center gap-2 font-semibold text-fg">
         <Icon className={cn("h-4 w-4 shrink-0", style.iconClass)} />
         <span>{title ?? style.defaultTitle}</span>
       </div>
@@ -106,12 +106,12 @@ export function KeyTakeaways({
   children: ReactNode;
 }) {
   return (
-    <section className="my-8 rounded-xl border border-emerald-200/90 bg-emerald-50/40 p-5 dark:border-emerald-900/60 dark:bg-emerald-950/20">
-      <div className="mb-3 flex items-center gap-2 text-base font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
-        <CheckCircle2 className="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400" />
+    <section className="my-8 rounded-xl border border-ok/30 bg-ok/10 p-5">
+      <div className="mb-3 flex items-center gap-2 text-base font-semibold tracking-tight text-fg">
+        <CheckCircle2 className="h-4.5 w-4.5 text-ok" />
         <span>{title}</span>
       </div>
-      <div className="text-sm leading-relaxed text-zinc-800 dark:text-zinc-200 [&>ul]:my-0 [&>ul]:space-y-1.5 [&>p:last-child]:mb-0">
+      <div className="text-sm leading-relaxed text-fg [&>ul]:my-0 [&>ul]:space-y-1.5 [&>p:last-child]:mb-0">
         {children}
       </div>
     </section>

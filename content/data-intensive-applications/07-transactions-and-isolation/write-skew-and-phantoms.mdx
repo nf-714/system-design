@@ -1,0 +1,367 @@
+---
+title: "Write Skew and Phantoms"
+description: "Meet the race conditions that snapshot isolation cannot stop: write skew via the on-call doctors example, why check-then-act transactions are unsafe, phantoms that defeat row locking, and the escape hatches of materialized conflicts, predicate locks, and index-range locks."
+module: "07-transactions-and-isolation"
+order: 4
+difficulty: "advanced"
+readingTime: 16
+prerequisites: ["transactions-and-acid-meaning", "weak-isolation-and-read-committed", "snapshot-isolation-and-mvcc"]
+tags: ["write-skew", "phantoms", "snapshot-isolation", "predicate-locking", "index-range-locking", "materializing-conflicts"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Recognize **write skew**: two transactions read the same rows, make a decision based on what they saw, and write to *different* rows — silently violating an application invariant that each transaction individually checked for.
+- Explain why neither [read committed](/courses/data-intensive-applications/07-transactions-and-isolation/weak-isolation-and-read-committed) nor [snapshot isolation](/courses/data-intensive-applications/07-transactions-and-isolation/snapshot-isolation-and-mvcc) prevents write skew, and why the lost-update defenses you already know do not help.
+- Define **phantom reads**, show how a write in one transaction changes the result of another transaction's search query, and explain why `SELECT ... FOR UPDATE` cannot lock rows that do not exist yet.
+- Evaluate the four mitigations — explicit locking, database constraints, materializing conflicts, and true serializable isolation — and know when each is the right call.
+
+## Introduction
+
+In the previous lessons we climbed the isolation ladder from read committed to snapshot isolation, fixing dirty reads, dirty writes, read skew, and lost updates along the way. Snapshot isolation is genuinely excellent: readers never block writers, writers never block readers, and long-running queries see a consistent point-in-time view. After all those fixes, you would be forgiven for believing that the remaining anomalies are exotic.
+
+They are not. Snapshot isolation has a blind spot that shows up in ordinary application code — the *check-then-act* transaction: read some rows, make a decision in application logic, write the decision back. Every booking system, every "is this name taken?" signup, every "can I afford this?" payment flow follows this shape. When two such transactions run concurrently and each writes to a *different* row, snapshot isolation sees no conflict at all, and both commit. The invariant both transactions checked — at least one doctor on call, no double-booked room, a unique username, a non-negative balance — is broken with no error raised by the database.
+
+This anomaly is **write skew**. Its search-query-shaped cousin is the **phantom**. This lesson works both from first principles, because they are the reason the rest of this module exists: [two-phase locking](/courses/data-intensive-applications/07-transactions-and-isolation/two-phase-locking) and [serializable snapshot isolation](/courses/data-intensive-applications/07-transactions-and-isolation/serializable-snapshot-isolation) are two very different answers to the problem this lesson poses.
+
+If you want a gentler refresher on transactions and ACID terminology first, the system design course has an accessible treatment in [transactions and ACID](/courses/system-design/03-databases/transactions-and-acid).
+
+## The Problem Before the Solution
+
+A hospital runs an on-call scheduling application. The business rule is simple: for every shift, **at least one doctor must remain on call**. Doctors can release their shift — say, when they fall sick — as long as the rule is preserved.
+
+On a rainy Tuesday, shift `1234` has exactly two doctors on call: Aaliyah and Bryce. Both wake up feeling ill, and both open the app to go off call at nearly the same moment. Each request runs as a transaction:
+
+1. Count the on-call doctors for shift `1234`.
+2. If the count is **two or more**, it is safe to go off call — set your own `on_call` flag to `false`.
+3. Commit.
+
+The database runs at snapshot isolation, exactly as we studied in the MVCC lesson. Both transactions start nearly simultaneously, so both take their snapshots while both doctors are still on call. Both counts return `2`. Both transactions pass their check, update *their own* row, and commit. The shift now has **zero** doctors on call — precisely the outcome the application logic was written to prevent — and no transaction saw an error, a rollback, or even a warning.
+
+Worse, nothing about this is timing-contrived. The window between "check" and "write" is the entire duration of the transaction — milliseconds in a fast service, or hundreds of milliseconds if the check is followed by application-side work. Two doctors clicking within that window is a Tuesday-morning coincidence, not a once-a-year event. And an attacker who understands the pattern can deliberately fire concurrent requests to exploit it — concurrency bugs in financial systems have bankrupted a Bitcoin exchange and triggered audits, not because the systems lacked transactions, but because their isolation level was too weak to stop write skew.
+
+## First-Principles Explanation
+
+### Characterizing Write Skew
+
+Write skew is the anomaly where two transactions read the same objects, and then each updates a *different* object, invalidating the premise of the other's decision. In the doctors example, both transactions read the same two doctor rows, but Aaliyah's transaction writes only Aaliyah's row and Bryce's writes only Bryce's row.
+
+That is why write skew is best understood as a **generalization of the lost-update problem**:
+
+- Two transactions read the same objects and then update them. If they update the *same* object, you get a dirty write or a lost update — the anomalies the previous lessons already fixed.
+- If they update *different* objects among those they read, you get write skew — which none of our fixes so far addresses.
+
+### Why Snapshot Isolation Cannot Stop It
+
+Recall from the MVCC lesson how snapshot isolation detects conflicts: it uses write locks to prevent dirty writes, and if your implementation does first-committer-wins or lost-update detection, it checks whether two concurrent transactions *wrote to the same row*. In the doctors example the two write sets are completely disjoint — Aaliyah's row and Bryce's row respectively — so no write-write conflict ever occurs, and nothing is detected.
+
+Each transaction reads from a consistent snapshot frozen at its start, so neither ever sees the other's uncommitted change either. The count `2` was true when each snapshot was taken; the invariant just is not something any single row can express. This is not an implementation shortcoming of your particular database — it is inherent to the level:
+
+- **Atomic single-object operations** do not help — multiple objects (rows) are involved.
+- **Automatic lost-update detection** (as in PostgreSQL's repeatable read or SQL Server's snapshot isolation) does not help — it only fires when two transactions write the same object, which is what makes lost updates *detectable*. Write skew's writes never touch.
+- **Snapshot consistency** does not help — both transactions' views were perfectly consistent *at the time each read them*.
+
+Only a genuinely serializable isolation level prevents write skew automatically. If you cannot use one, you must intervene manually, which brings us to the mitigation list below.
+
+### The Check-Then-Act Family of Bugs
+
+Write skew shows up wherever a transaction's decision depends on the *absence* or *count* of matching rows. A few canonical cases:
+
+- **Meeting room booking:** before inserting a booking for room `123` from 12:00 to 13:00, the transaction counts existing bookings that overlap that window. If the count is zero, it inserts. Two concurrent bookings for the same slot both count zero and both insert — a double-booked room.
+- **Claiming a username:** signup checks whether a username exists; if not, it creates the account. Two concurrent signups for the same name both see "not taken."
+- **Multiplayer game move:** the lock that prevents two players moving the *same* figure does not prevent two players moving *different* figures onto the same square.
+- **Double spending:** a spending service inserts a tentative debit, lists the account's items, and checks that the sum stays non-negative. Two concurrent debits each see a positive sum; together they overdraw the account.
+
+Notice the shared skeleton: a `SELECT` checks a search condition, application code branches on the result, and a write follows whose effect *changes the answer the first query would give*. That observation is the bridge to phantoms.
+
+### Phantom Reads
+
+A **phantom read** occurs when a write in one transaction changes the *result set* of a search query in another transaction. Snapshot isolation prevents the straightforward, read-only version of this anomaly: because each transaction reads from an immutable snapshot, a `SELECT` repeated within the transaction returns the same rows regardless of what other transactions commit in the meantime.
+
+But in the read/write transactions above, the phantom bites in a subtler way. The check query in the booking example searches for rows matching an overlap condition and finds *none* — the conflicting booking does not exist yet. The write then inserts exactly such a row. Between the two transactions, each one's write materializes the other one's phantom: neither check saw the row that the other was about to create, so both decisions were made on a premise that the pair jointly invalidates.
+
+This is what makes phantoms so much nastier than the row-level anomalies we have fixed so far. In the doctors example, the row each transaction updated *did exist* at check time — it was one of the rows the count query returned. That means we can fix the doctors case with row locking:
+
+```sql
+BEGIN TRANSACTION;
+
+SELECT * FROM doctors
+  WHERE on_call = true
+    AND shift_id = 1234
+  FOR UPDATE;  -- lock every row the check depends on
+
+UPDATE doctors
+  SET on_call = false
+  WHERE name = 'Aaliyah' AND shift_id = 1234;
+
+COMMIT;
+```
+
+With `FOR UPDATE`, the first transaction locks both on-call doctor rows. The second transaction's `SELECT ... FOR UPDATE` now blocks until the first commits; when it proceeds, it re-reads the table and sees only **one** on-call doctor, so the application rejects the second leave request. Invariant preserved.
+
+But in the booking, username, and double-spend cases, the check searches for rows matching a condition and finds *nothing to lock*. `FOR UPDATE` attaches locks to the rows a query returns; when the query returns zero rows, it attaches zero locks. The conflicting data does not exist yet — it is a phantom. Row locking is powerless against it, and this is precisely the gap that [two-phase locking's predicate locks](/courses/data-intensive-applications/07-transactions-and-isolation/two-phase-locking) and [SSI's read tracking](/courses/data-intensive-applications/07-transactions-and-isolation/serializable-snapshot-isolation) are designed to close.
+
+### Materializing Conflicts
+
+If the problem is that there is no object to lock, one brute-force answer is to *invent* objects to lock. In the meeting room case, create a `room_slots` table where each row represents one room for one fixed time period — say, every 15-minute slot for every bookable room, pre-created for the next six months. A booking transaction locks the slot rows covering its requested window, then performs its overlap check and insert:
+
+```sql
+BEGIN TRANSACTION;
+
+SELECT * FROM room_slots
+  WHERE room_id = 123
+    AND slot_start >= '2025-01-01 12:00'
+    AND slot_start <  '2025-01-01 13:00'
+  FOR UPDATE;  -- lock the 4 concrete slot rows for this window
+
+-- overlap check against bookings, then INSERT the booking
+COMMIT;
+```
+
+Because every booking for that room and window must pass through the same slot rows, concurrent bookings serialize on a lock conflict that *does* exist. The slot table stores no booking data at all — it is pure lock material. This technique is called **materializing conflicts**: it converts a phantom into a lock conflict on a concrete set of rows.
+
+It works, but it leaks the database's concurrency-control machinery into your data model: you must enumerate every conflict dimension ahead of time (rooms × time slots, usernames, square coordinates), pre-populate them, and size the granularity (15-minute slots? 5-minute?). Getting it wrong is easy, and it is ugly to maintain. Treat materializing conflicts as a last resort when a serializable isolation level is genuinely unavailable.
+
+### Predicate Locks and Index-Range Locks
+
+The principled fix for phantoms is to let the lock belong to the *search condition itself*. A **predicate lock** — a concept dating back to the same 1976 System R work that gave us the isolation levels — is a shared or exclusive lock on *all objects that match a search condition, including objects that do not exist yet*:
+
+- If transaction A runs a query matching a condition (say, room `123` with an overlapping time range), it acquires a **shared-mode predicate lock** on that condition. If another transaction holds an exclusive lock on any object matching it, A waits.
+- If a transaction wants to insert, update, or delete an object, it checks whether the object's old or new value matches any predicate lock held by another transaction. If so, it waits until that transaction commits or aborts.
+
+Because the second rule applies to values that would match the predicate *after* the write, a predicate lock blocks the phantom insert before the row even exists. If every transaction's reads and writes are covered this way, all write skew vanishes and the resulting isolation is serializable.
+
+Predicate locks as described are elegant but expensive: with many active locks, checking every new write against every outstanding predicate becomes costly. Production databases therefore approximate them with **index-range locks** (also known as next-key locking). The idea: it is always *safe* to widen a predicate, because anything matching the original condition also matches the wider one. So instead of locking "room 123, 12:00 to 13:00," lock room 123 at *any* time — by attaching a shared lock to the `room_id = 123` entry in the index the query used — or lock *all rooms* during that hour by locking a range of the time index. A concurrent insert affecting room 123 must update the same index entry, encounters the lock there, and waits.
+
+Index-range locks are coarser than true predicate locks, so they may block more than strictly necessary, but their overhead is far lower, which is why they are the practical compromise in real 2PL implementations. We develop both fully, including their costs and deadlock behavior, in the [two-phase locking lesson](/courses/data-intensive-applications/07-transactions-and-isolation/two-phase-locking).
+
+## Practical Worked Examples
+
+### Worked Example: The Doctors Shift, Step by Step
+
+Shift `1234`, snapshot isolation, both transactions started at the same instant:
+
+| Step | T1 (Aaliyah goes off call) | T2 (Bryce goes off call) |
+| :-- | :-- | :-- |
+| Snapshot taken | Sees both doctors on call | Sees both doctors on call |
+| Check | `COUNT(*) WHERE on_call` returns 2 | `COUNT(*) WHERE on_call` returns 2 |
+| Decision | 2 is at least 2, safe to leave | 2 is at least 2, safe to leave |
+| Write | `UPDATE` Aaliyah's row: `on_call = false` | `UPDATE` Bryce's row: `on_call = false` |
+| Conflict check | Write set: aaliyah_row — no overlap | Write set: bryce_row — no overlap |
+| Commit | Succeeds | Succeeds |
+
+Final state: zero doctors on call. Every single guarantee of snapshot isolation was honored; every row read was committed data; no write was lost. The invariant broke *between* the rows.
+
+Contrast the same run under the `FOR UPDATE` version: T1 locks both on-call rows before deciding. T2's checking `SELECT ... FOR UPDATE` blocks on those locks; when T1 commits and T2 finally runs, its count returns **1**, the application rejects Bryce's request, and the invariant survives. The fix costs nothing but a lock wait on a collision — and it *only* works because the rows involved in the decision actually exist.
+
+### Worked Example: Sizing a Materialized-Conflict Table
+
+<Calculation title="Pre-Populating Room Slots for Six Months" summary="Materializing conflicts trades design effort and storage for serializability at a weak isolation level">
+Assume a room_slots table with 15-minute slots, bookable hours 09:00 to 17:00 (8 hours), 20 rooms, six months (about 180 days) of pre-created slots.
+
+Slots per room per day:
+  8 hours x 4 slots per hour = 32 slots
+
+Slots per room over the horizon:
+  32 x 180 days = 5,760 rows
+
+Total lock-material rows for 20 rooms:
+  5,760 x 20 = 115,200 rows
+
+A 12:00-13:00 booking for one room must lock:
+  4 slot rows (12:00, 12:15, 12:30, 12:45)
+
+Costs to note:
+  - Every booking inserts/updates real rows, so slot churn touches
+    115,200 pre-created rows' worth of table space.
+  - Finer granularity (5-minute slots = 96 per room-day) means
+    96 x 180 x 20 = 345,600 rows: fewer false conflicts, more rows to
+    pre-create and lock.
+  - The check itself now takes 4 lock acquisitions instead of 0.
+</Calculation>
+
+The arithmetic shows why materializing conflicts is a last resort: correctness is bought with schema design, storage, and lock traffic — and any change to bookable hours or the room inventory means migrating the lock table.
+
+## Step-by-Step Walkthrough
+
+The anatomy of every write-skew bug is the same three-beat pattern. Walk through it once more with the doctors, watching exactly where each defense fails and where the invariant breaks:
+
+<ArchitectureDiagram
+  title="Write Skew Under Snapshot Isolation: The On-Call Doctors"
+  caption="Both transactions check the same invariant on consistent snapshots, write to disjoint rows, and commit — leaving the shift uncovered."
+>
+```mermaid
+sequenceDiagram
+  participant T1 as T1 (Aaliyah off call)
+  participant DB as Database (snapshot isolation)
+  participant T2 as T2 (Bryce off call)
+  T1->>DB: BEGIN (snapshot sees both on call)
+  T2->>DB: BEGIN (snapshot sees both on call)
+  T1->>DB: SELECT COUNT(*) doctors on_call
+  DB-->>T1: 2 (safe to leave)
+  T2->>DB: SELECT COUNT(*) doctors on_call
+  DB-->>T2: 2 (safe to leave)
+  T1->>DB: UPDATE aaliyah SET on_call = false
+  T2->>DB: UPDATE bryce SET on_call = false
+  T1->>DB: COMMIT (ok)
+  T2->>DB: COMMIT (ok)
+  Note over DB: Zero doctors on call - invariant broken, no error raised
+```
+</ArchitectureDiagram>
+
+1. **The read.** Each transaction queries the rows that encode the invariant. Snapshot isolation makes this read perfectly consistent — both see two on-call doctors, and both are right, *for their snapshot*.
+2. **The decision.** Application code branches: "two or more on call, so my leaving is safe." The decision is a function of the read; the database cannot see the dependency.
+3. **The write.** Each transaction writes a *different* row, so write-set overlap checks, first-committer-wins, and lost-update detection all pass silently.
+4. **The break.** The two decisions were jointly incompatible. The invariant was a property of the *set* of rows, and each transaction validated it against a world that was about to change.
+
+The general lesson: any transaction whose writes depend on the result of a query is unsafe below serializability unless you explicitly lock everything the query covered — and if the query's answer is "zero rows," even that is not enough without predicate-style locking or materialized conflicts.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Mitigations for write skew and phantoms, from application-level patches to full serializability."
+  headers={["Mitigation", "Pros", "Cons"]}
+  rows={[
+    ["Atomic operations / lost-update detection", "Free where applicable; already covered in earlier lessons", "Useless here - write skew writes disjoint objects"],
+    ["Explicit locking (SELECT FOR UPDATE)", "Works when the checked rows exist; available at weak isolation levels in most databases", "Easy to forget a query; risks deadlocks; powerless against phantoms where zero rows match"],
+    ["Database constraints and triggers", "Enforced for every code path; cannot be forgotten", "Most multi-row invariants (at least one on call) are not expressible as built-in constraints; triggers are hard to test and debug"],
+    ["Materializing conflicts", "Closes the phantom gap without serializable isolation", "Leaks locking into the data model; pre-population and sizing effort; last resort"],
+    ["Serializable isolation (2PL or SSI)", "Prevents all race conditions automatically; no per-query discipline needed", "Performance cost and retry burden, covered in the next two lessons"]
+  ]}
+/>
+
+The deeper trade-off is organizational. Explicit locks and materialized conflicts push correctness into every developer's hands: one missed `FOR UPDATE` reintroduces the bug. Serializable isolation pushes correctness into the database and pays with throughput, latency variability, and a mandatory retry loop in the application. Which side you pick depends on how much you trust your code review process versus your latency budget.
+
+## Real-World Engineering Context
+
+- **Verified — weak defaults in mainstream databases:** PostgreSQL, MySQL/InnoDB, Oracle, and SQL Server all default to (or most commonly run at) isolation levels below serializability. At those levels, every check-then-act transaction in this lesson is unsafe by default, and none of these databases' snapshot-style levels detect write skew — including PostgreSQL's repeatable read, MySQL/InnoDB's repeatable read, Oracle's "serializable" (which is actually snapshot isolation), and SQL Server's snapshot isolation level.
+- **Verified — real incidents:** concurrency bugs of exactly this family have caused documented financial losses, including the collapse of a Bitcoin exchange and investigations by financial auditors; public post-mortems led to the recurring advice "use an ACID database for financial data," which as we have seen is not sufficient on its own — the isolation *level* is what matters, and some of these bugs have been deliberately triggered by attackers sending concurrent request bursts.
+- **Verified — ORM exposure:** object-relational mappers are prone to generating exactly the check-then-act SQL patterns described here, so teams that assume "the ORM handles transactions" routinely ship write-skew-prone code.
+- **Verified — unique constraints as the cheap fix:** for the username-claiming case, a unique constraint is the correct, complete solution: the second insert aborts with a constraint violation, and no isolation-level reasoning is needed. Whenever your invariant can be expressed as a single-object constraint, prefer it over any locking scheme.
+- **Hypothetical teaching example:** the hospital on-call system is invented for clarity; substitute any invariant over a *set* of rows — quota, capacity, uniqueness of a derived value — that your own services check with a `SELECT` before writing.
+
+## Code Example
+
+Below is a TypeScript sketch of the on-call check-then-act transaction, showing the unsafe version and the locked version side by side. Inputs: a database client and a doctor; outputs: success or rejection. Limitation: it models one shift and one rule; real schedulers need the same treatment for every invariant.
+
+```ts
+// UNSAFE at snapshot isolation: two concurrent calls both see count = 2
+async function goOffCallUnsafe(db, doctorId: string, shiftId: number) {
+  return db.transaction(async (tx) => {
+    const rows = await tx.query(
+      "SELECT * FROM doctors WHERE on_call = true AND shift_id = $1",
+      [shiftId]
+    );
+    if (rows.length < 2) {
+      throw new Error("cannot go off call: nobody would remain");
+    }
+    await tx.execute(
+      "UPDATE doctors SET on_call = false WHERE id = $1 AND shift_id = $2",
+      [doctorId, shiftId]
+    );
+  });
+}
+
+// SAFE when the checked rows exist: lock them for the whole transaction
+async function goOffCallLocked(db, doctorId: string, shiftId: number) {
+  return db.transaction(async (tx) => {
+    const rows = await tx.query(
+      "SELECT * FROM doctors WHERE on_call = true AND shift_id = $1 FOR UPDATE",
+      [shiftId]
+    );
+    if (rows.length < 2) {
+      throw new Error("cannot go off call: nobody would remain");
+    }
+    await tx.execute(
+      "UPDATE doctors SET on_call = false WHERE id = $1 AND shift_id = $2",
+      [doctorId, shiftId]
+    );
+  });
+}
+// Note: FOR UPDATE works here because the counted rows exist. A check
+// for the ABSENCE of rows (room bookings, usernames) needs a
+// constraint, materialized conflicts, or serializable isolation.
+```
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming snapshot isolation plus lost-update detection is serializable">
+Adding `FOR UPDATE` where you remember, atomic operations where the database offers them, and first-committer-wins gives you a patchwork that must be applied *per query*, forever, by every developer who touches the code. One unguarded check-then-act path reintroduces write skew. Snapshot isolation plus all the lost-update defenses still permits write skew by design.
+</Warning>
+
+<Warning title="Believing FOR UPDATE fixes every check-then-act transaction">
+`SELECT ... FOR UPDATE` locks the rows a query returns. When the invariant is about rows that *do not exist yet* — an empty overlap window, a free username — the query returns nothing, attaches locks to nothing, and the phantom walks straight through. Row locking is only a complete answer when every object the decision depends on is present in the database.
+</Warning>
+
+- **Confusing write skew with lost updates.** Lost updates are two writes to the *same* object; databases can detect and abort them mechanically. Write skew is two writes to *different* objects coordinated only by application logic — the database cannot see the coordination, which is why nothing below serializability catches it.
+- **Testing sequentially and shipping concurrently.** Write skew requires two transactions inside the same check-to-commit window. A sequential test suite will never reproduce it; only deliberate concurrent interleaving tests (or a serializable database) will.
+- **Reaching for materialized conflicts first.** It is tempting because it works at your current isolation level, but it entombs concurrency control in your schema. Prefer: a built-in constraint if the invariant fits one; a serializable isolation level if performance allows; materialized conflicts only when both are genuinely unavailable.
+
+## Failure Scenarios
+
+1. **The uncovered shift.** Two doctors release a shift concurrently; the invariant breaks silently and is discovered only when a page goes unanswered. *Detection:* periodic integrity checks that assert invariants directly against the data (a cron query for shifts with zero on-call doctors). *Recovery:* alert and manually restore coverage; fix the code path with explicit locking or serializable isolation.
+2. **The double-booked room.** Two users book the same room and time; both get confirmations, and the collision surfaces when both show up. *Detection:* post-hoc overlap queries; user reports. *Recovery:* compensate one party (rebook, refund); add a unique or exclusion constraint over the time range if the database supports one — PostgreSQL's exclusion constraints over a range type are exactly a materialized constraint enforced by the storage engine.
+3. **The overdrawn account.** Two concurrent debits each validated against a snapshot balance both commit; the balance goes negative. *Detection:* balance invariant checks in reconciliation. *Recovery:* reverse one debit, contact the customer; enforce the invariant with serializable isolation or pre-committed holds rather than read-then-write validation.
+4. **The exploited race.** An attacker (or a burst of legitimate traffic) intentionally overlaps requests to claim a username, redeem a one-shot coupon, or double-spend points. *Detection:* anomaly alerts on repeated aborts or duplicate-looking entities. *Recovery:* deduplicate after the fact; prefer constraints and serializable isolation so the race cannot pay out in the first place.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A hospital scheduling app runs at snapshot isolation with automatic lost-update detection. Two doctors concurrently release the same shift after each transaction checks that at least one doctor would remain on call; the shift ends up uncovered. Why did the database not abort either transaction?"
+  options={[
+    "Snapshot isolation does not prevent dirty writes, so both writes dirtied each other",
+    "The two transactions wrote to different rows, so their write sets never overlapped and no write-write conflict was detected",
+    "Lost-update detection only fires at read committed, not at snapshot isolation",
+    "One of the transactions should have been blocked by a predicate lock, which snapshot isolation lacks"
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Write skew is defined by disjoint write sets: each transaction updates a different doctor's row, so first-committer-wins and lost-update detection — which compare <em>write sets</em> — find no conflict. Option A is wrong because snapshot isolation does prevent dirty writes; option C is wrong because lost-update detection exists precisely at snapshot-family levels; option D describes a real gap, but predicate locks are a mechanism of two-phase locking, not the reason the abort failed here.</p>
+    <p>The invariant "at least one on call" is a property of a <em>set</em> of rows, validated by a <code>SELECT</code> the database cannot connect to the later <code>UPDATE</code>. That invisible read-to-write dependency is exactly what only serializable isolation can see.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain what a phantom read is, why snapshot isolation prevents phantoms in read-only transactions but not in check-then-act read/write transactions, and why SELECT FOR UPDATE cannot help when the checking query returns zero rows."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A phantom occurs when a write in one transaction changes the <em>result set</em> of a query in another transaction — typically by inserting a row that matches the other transaction's search condition where none existed before.</p>
+    <p>Snapshot isolation gives each transaction a frozen, consistent snapshot, so a read-only transaction that repeats its query always gets the same answer; phantoms from concurrent commits are invisible to it. But in a check-then-act transaction, the phantom is created by the transaction's <em>own write</em> interacting with a concurrent transaction's check: both transactions count zero conflicting rows, both insert a row matching that condition, and each one's write invalidates the premise of the other's decision.</p>
+    <p><code>SELECT ... FOR UPDATE</code> can only lock rows that exist and are returned by the query. If the check finds zero overlapping bookings, zero locks are attached, so the concurrent insert that should have been blocked sails through untouched. This is the gap that predicate locks, index-range locks, materialized conflicts, or serializable isolation must fill.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your product team wants three features: (1) claiming a unique username at signup, (2) booking meeting rooms by the hour, (3) letting at least one manager stay on-call per rotation. The database offers read committed, snapshot isolation, and serializable isolation, but the DBA says serializable throughput is too tight for the signup firehose. Which mitigation do you choose for each feature and why?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>1. Username claiming — a unique constraint.</strong> The invariant is single-object: the username column. A <code>UNIQUE</code> constraint makes the second concurrent insert abort with a constraint violation, at essentially zero cost, with no isolation-level requirement and no way for a developer to forget it.</p>
+    <p><strong>2. Room booking — serializable isolation for the booking path, or materialized conflicts if that is unavailable.</strong> The check is for the <em>absence</em> of overlapping rows, so row locking cannot protect it. Bookings are far less frequent than signups, so reserving the serializable budget for this low-volume path is usually affordable. If it truly is not, a pre-created slot table (materialized conflicts) closes the phantom gap at the cost of leaking locking into the schema.</p>
+    <p><strong>3. On-call rotation — SELECT FOR UPDATE.</strong> The checked rows (the on-call managers) all exist when the check runs, so explicit locking serializes the decisions correctly even at snapshot isolation. It requires care that every code path takes the lock, and deadlock retry handling, but it keeps the hot scheduling path off the serializable level entirely.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Write skew occurs when two transactions read the same objects, decide based on what they saw, and write to different objects — silently breaking an invariant that both checked for. It is the generalization of lost updates to disjoint write sets.",
+    "Neither read committed nor snapshot isolation prevents write skew: write-set conflict detection sees no overlap, and each transaction's snapshot was internally consistent. Only serializable isolation prevents it automatically.",
+    "Every check-then-act transaction (SELECT, decide in application code, write) is vulnerable: room bookings, username claims, game moves, and spending checks all follow the same pattern.",
+    "A phantom read is a write that changes the result of another transaction's search query. Snapshot isolation hides phantoms from read-only transactions but cannot stop two transactions from each creating the other's phantom in check-then-act code.",
+    "SELECT FOR UPDATE is a complete fix only when the checked rows exist. When the check finds zero matching rows, nothing can be locked — hence materializing conflicts (pre-created lock rows), predicate locks (locks on the search condition itself, including future rows), and index-range locks (safe, cheaper approximations attached to index entries).",
+    "Prefer built-in constraints whenever the invariant fits one (uniqueness), explicit locking when the checked rows exist, and serializable isolation otherwise; treat materializing conflicts as a last resort because it embeds concurrency control in your data model."
+  ]}
+/>

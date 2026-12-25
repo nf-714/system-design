@@ -1,0 +1,474 @@
+---
+title: "Design a Distributed Cache"
+description: "Architect an internal cache-as-a-service fabric serving 6M reads/sec across 150 memory nodes: consistent hashing with virtual nodes, replication and failover, hot-key replication, LRU eviction with admission control, versioned invalidation, and cold-miss failure modes."
+module: "09-case-studies"
+order: 5
+difficulty: "advanced"
+readingTime: 22
+prerequisites: ["consistent-hashing", "cache-aside", "cache-eviction-policies", "hot-keys"]
+tags: ["case-study", "distributed-cache", "consistent-hashing", "eviction", "hot-keys", "invalidation", "memcached", "redis"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Individual services adopting caching quickly discover a cross-cutting platform problem: every microservice that wants a Redis or Memcached deployment creates another cluster to provision, patch, monitor, size, and page about — and most of those clusters sit idle at 3 AM while a handful sit saturated at lunch. The natural evolution is a **cache-as-a-service fabric**: one large, shared, multi-tenant in-memory tier that every internal service uses through a client library, the way hyperscalers run their caching infrastructure. This lesson designs that fabric as a standalone system, in contrast to the single-service patterns covered in [Cache-Aside](/courses/system-design/04-caching/cache-aside) and [Redis and Memcached](/courses/system-design/04-caching/redis-and-memcached).
+
+The defining properties of a shared cache fabric are brutal: it is the **fastest tier in the company** (every microsecond is added latency on top of thousands of callers), the **largest key space** (billions of keys across hundreds of tenants), and — crucially — a **derived store whose failure mode is somebody else's database**. A cache node dying is not "the cache is down"; it is "30 million keys just went cold and every one of them will now hit the backing store simultaneously." The design must therefore solve: **consistent hashing and membership** (which node owns a key, and what happens when the fleet changes size), **eviction at multi-tenant scale** (one tenant's batch job must not evict another tenant's working set), **hot keys** (a single viral key can exceed one node's CPU and NIC), **invalidation** (keeping a derived store convergent with hundreds of origins), and **cold-miss failure modes** (node failures, fleet restarts, and the thundering herds they trigger).
+
+Scale targets for this lesson: `6 million` reads/sec average, `18 million` reads/sec peak, a `4 billion`-key working set, all served at sub-millisecond `p50` and under `5 ms` `p99`.
+
+## 2. Clarifying Assumptions
+
+- **Workload:** Read-mostly: `~95%` gets, `~5%` sets/deletes. Average value size `800 bytes` (serialized JSON/protobuf/rows), with a heavy tail up to `100 KB`.
+- **Tenants:** `~500` internal services (namespaces), each with its own key schema, TTL conventions, and backing store. No tenant may degrade another.
+- **Consistency contract:** The cache is **derived state** — correctness is defined by the origin database, and stale reads are bounded by TTL plus invalidation, not by transactions. Services opt into stronger staleness bounds per namespace.
+- **Data lifetime:** Every key must have a TTL (the fabric refuses TTL-less writes by default — unbounded key growth is a fleet killer), with per-namespace maximums (for example, `7 days`).
+- **Availability semantics:** The fabric **fails open**: if a cache node or shard is unreachable, callers fall back to their backing store. The availability target (`99.99%`) is for *decision* availability — every request must get a fast answer, even if that answer is "miss."
+- **Out of scope:** Persistence and backups (a cache is rebuilt from origins by design), cross-region replication (each region runs its own fabric), and session/stateful storage.
+
+## 3. Functional Requirements
+
+1. **Core Operations:** `get`, `set` (with TTL), `delete`, `multi-get` (batched, fanned out across nodes), and compare-and-swap-style `add` for lock-style usage.
+2. **Namespace Isolation:** Every key lives in a service namespace (`svc.profile.user_8821`); a tenant can read and evict only its own namespace, with per-namespace memory weight and policy.
+3. **Membership and Routing:** A membership/config plane tracks node liveness and ring layout; clients route every key deterministically to its owning node(s) without a proxy hop.
+4. **Invalidation Support:** Tenants can publish key-invalidation events (from their write paths) that the fabric propagates to every node and client holding the affected keys within `~1 second`.
+5. **Hot-Key Handling:** The fabric detects keys receiving disproportionate traffic and transparently spreads their load across extra replicas.
+6. **Control Plane:** Per-namespace configuration: memory weight, eviction policy (`LRU` / `LFU` / segmented LRU), default and maximum TTL, hot-key thresholds.
+7. **Origin Protection:** Built-in miss-shaping tools: request coalescing hints and a per-namespace "miss rate circuit breaker" that can degrade to stale values or errors when an origin is being stampeded.
+
+## 4. Non-Functional Requirements
+
+- **Latency:** `get` `p50 &lt;= 1 ms` and `p99 &lt;= 5 ms` including client library overhead; the fabric's value proposition *is* those milliseconds.
+- **Throughput:** `6M` average QPS, `18M` peak QPS, `10x` growth headroom by adding nodes.
+- **Availability:** `99.99%` of requests get a fast response (hit, miss, or degraded answer) through node failures, ring rebalances, and AZ loss. Never hang: worst case is a bounded timeout (default `25 ms`) followed by fail-open.
+- **Hit ratio:** Fleet-wide `>= 90%` on tenant working sets; per-tenant hit ratio is an SLI tenants can alert on.
+- **Isolation (no noisy neighbor):** Per-namespace memory ceilings and eviction fairness; one tenant's 500-key batch import cannot evict another tenant's hot set.
+- **Membership convergence:** Ring changes (node added/removed/unhealthy) reach all clients within `~10 seconds`; during convergence, correctness is preserved by replica reads and fail-open timeouts.
+
+## 5. Capacity Estimation
+
+<Calculation title="Cache Fabric Capacity Estimation" summary="18M peak QPS · 4.2 TB per copy · 150 primary + 150 replica nodes · ~120k ops/s per node at peak">
+1. Traffic:
+   Avg = 6,000,000 QPS; diurnal peak (3x) = 18,000,000 QPS
+   Multi-get batching: clients batch ~10 keys per call →
+   ~600,000 network requests/s avg, ~1.8M/s peak across the fleet.
+
+2. Working Set and Memory:
+   4,000,000,000 keys x 800 B average value = 3.2 TB raw
+   Per-entry overhead (key, hash table slot, LRU list links, allocator):
+   x 1.3 → 4.16 TB ≈ 4.2 TB per logical copy
+   Target peak node occupancy ≤ 75% (skew + working-set growth headroom)
+
+3. Node Sizing and Count:
+   Chosen node: 64 GB RAM, ~50 GB usable for entries (OS + buffers + 20%
+   headroom), 25 GbE NIC, event-driven memcached-style server.
+   Per-node throughput target at p99: 120,000 ops/s
+   Primary nodes needed = 18,000,000 / 120,000 = 150 primaries
+   Memory check: 150 x 50 GB = 7.5 TB ≥ 4.2 TB copy → ~56% occupancy. ✔
+   Replication factor 2 → 150 replicas → 300 nodes total across 2 AZs.
+
+4. Network:
+   Read egress at peak = 18,000,000 x 800 B ≈ 14.4 GB/s ≈ 115 Gbps fleet-wide
+   Per node ≈ 115 / 300 ≈ 0.4 Gbps sustained (multi-get bursts ~2x) —
+   trivial for 25 GbE, meaning CPU (not bandwidth) is the real ceiling.
+
+5. Failure Blast Radius (the number that drives the design):
+   One primary of 150 holds ~1/150 of the keyspace ≈ 27,000,000 keys.
+   If it dies WITHOUT replicas and its keys go cold at the baseline miss
+   rate: extra miss QPS ≈ 18M x (1/150) x (1 - hit_ratio_among_cold_keys)
+   With even 10% of cold keys accessed during the incident window, the
+   backing-store traffic spike is measured in hundreds of thousands of
+   queries per second — aimed at one origin fleet. This single number
+   motivates replication (Section 12, Stage 3).
+</Calculation>
+
+## 6. Core Entities
+
+1. **`CacheEntry`:** The unit of storage — `namespace + key`, `value bytes`, `ttl_expires_at`, `entry_version`, embedded LRU/LFU linkage. Entries are immutable-per-write (a set replaces wholesale; no partial updates).
+2. **`RingMembership`:** The consistent-hash ring layout — `node_id`, `ip`, `port`, `state` (`JOINING` / `ACTIVE` / `DRAINING` / `DEAD`), `virtual_node_slots`.
+3. **`NamespaceConfig`:** Tenant policy — `namespace`, `memory_weight_percent`, `eviction_policy`, `default_ttl_seconds`, `max_ttl_seconds`, `hot_key_threshold_qps`, `auth_token_id`.
+4. **`HotKeyRecord`:** Runtime detection state — `namespace + key`, `recent_qps_estimate`, `replica_count` (how many extra nodes serve it), `detected_at`.
+5. **`InvalidationEvent`:** A propagated invalidate fact — `namespace + key` (or prefix pattern), `reason` (origin write, explicit purge, TTL policy change), `issued_at`.
+6. **`LeaseToken` (miss protection):** A short token granting one caller the right to fill a specific key on a miss (coalescing stampedes, detailed in Section 13).
+
+## 7. Database Schema Design
+
+The data plane has no database — entries live in node memory only. The control plane is small and strongly consistent (PostgreSQL primary/replica, published to clients via a config push):
+
+```sql
+-- Ring membership: the routing truth, versioned as a whole
+CREATE TABLE ring_layouts (
+    layout_version   BIGINT      PRIMARY KEY,
+    hash_seed        BIGINT      NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    published        BOOLEAN     NOT NULL DEFAULT FALSE
+);
+
+CREATE TABLE ring_nodes (
+    layout_version BIGINT      NOT NULL,
+    node_id        BIGINT      NOT NULL,
+    ip             INET        NOT NULL,
+    port           SMALLINT    NOT NULL,
+    zone           VARCHAR(8)  NOT NULL,
+    role           VARCHAR(8)  NOT NULL,   -- PRIMARY | REPLICA
+    state          VARCHAR(10) NOT NULL,   -- JOINING | ACTIVE | DRAINING | DEAD
+    vnode_count    SMALLINT    NOT NULL DEFAULT 1024,
+    PRIMARY KEY (layout_version, node_id)
+);
+
+-- Tenant namespace policy
+CREATE TABLE namespace_configs (
+    namespace        VARCHAR(64) PRIMARY KEY,
+    memory_weight    SMALLINT    NOT NULL DEFAULT 10,  -- percent share
+    eviction_policy  VARCHAR(8)  NOT NULL DEFAULT 'LRU',
+    default_ttl_sec  INT         NOT NULL DEFAULT 300,
+    max_ttl_sec      INT         NOT NULL DEFAULT 604800,
+    hot_key_qps      INT         NOT NULL DEFAULT 20000,
+    owner_team       VARCHAR(64) NOT NULL
+);
+```
+
+**Why the control plane is SQL and the data plane is not:** membership and policy are low-volume, human-audited, and must be consistent (two clients with different ring views route the same key differently — a correctness hazard). Cache entries are billions-per-second derived data. A monolithic "put it all in the database" instinct fails here at both ends. Each client polls `ring_layouts` every `5 seconds` and subscribes to a push topic; during any transition, the version number lets clients detect disagreement deterministically.
+
+## 8. API Design
+
+The primary interface is a **client library** (the data plane speaks a binary protocol, not HTTP); the control plane is a JSON API for operators and tenant consoles.
+
+### Client Library (in-process, per service)
+
+```ts
+// Data plane: typed, namespace-scoped operations
+const profile = cache.namespace("profile");
+
+await profile.set("user_8821", userProto, { ttlSeconds: 300 });
+
+const hit = await profile.get("user_8821");
+// -> { found: true, value: UserProto, entryVersion: 912 }
+
+const users = await profile.multiGet(["user_8821", "user_4410", "user_7712"]);
+// -> single client call; the library fans out to owning nodes in parallel
+
+await profile.delete("user_8821");
+
+await profile.getWithLease("feed_home_8821", { leaseMs: 2000 });
+// -> on miss, grants this caller a lease; concurrent callers wait briefly
+//    or fall through to origin instead of stampeding it (Section 13)
+```
+
+**Inputs/outputs and guarantees:** `set` is a fire-and-forget-friendly operation with a lightweight ack; `get` returns a value plus an opaque `entryVersion` tenants can use for compare-on-invalidate flows. All operations take a client-side deadline (default `25 ms`) and **never throw on unavailability** — they return a miss-shaped result so callers' fail-open logic runs uniformly.
+
+### Control Plane — `GET /v1/namespaces/profile` (operator)
+
+```json
+{
+  "namespace": "profile",
+  "memoryWeight": 12,
+  "evictionPolicy": "LRU",
+  "defaultTtlSeconds": 300,
+  "hotKeyQpsThreshold": 20000,
+  "stats": { "hitRatio7d": 0.93, "p99Ms": 2.1, "evictionsPerSec": 4100 }
+}
+```
+
+### Invalidation Publish — `POST /v1/namespaces/profile/invalidations`
+
+```json
+{
+  "keys": ["user_8821", "user_4410"],
+  "pattern": null,
+  "reason": "ORIGIN_WRITE"
+}
+```
+
+Returns `202 Accepted`; the invalidation pipeline fans events to every node and to subscribed clients within `~1 second` (Section 13). Tenant *write paths* call this (or emit it from CDC) whenever they mutate the underlying row — the fabric never guesses when origin data changed.
+
+## 9. Initial Naive Architecture
+
+Day one, the simplest shared tier: one large Redis (or Memcached) instance that all early services point at.
+
+<ArchitectureDiagram
+  title="Stage 1: Single Shared Cache Node"
+  caption="Every service shares one big memory node — one CPU, one NIC, one fate, and a hard vertical ceiling."
+>
+```mermaid
+flowchart LR
+  SvcA["Service A"] -->|"get / set"| OneNode["Single 256 GB Cache Node"]
+  SvcB["Service B"] --> OneNode
+  SvcC["Service C"] --> OneNode
+  OneNode -.->|"miss"| Origins["Backing Databases"]
+```
+</ArchitectureDiagram>
+
+### Stage 1 Component Responsibilities
+
+- **Single Cache Node:** Holds every namespace in one process; eviction is global LRU across all tenants; one NIC carries all traffic.
+- **Services:** Talk to a well-known address; fail open to their databases on timeout.
+
+## 10. End-to-End Request Flow
+
+1. **Read flow:** Service calls `get("profile:user_8821")` -> node does a hash-table lookup -> hit: return bytes (`~0.2 ms`); miss: service queries its database, then calls `set` with TTL `300 s`.
+2. **Write flow:** Service updates the origin row, then calls `delete("profile:user_8821")` so the next read misses and re-fills fresh data.
+
+## 11. Bottlenecks in the Initial Design
+
+Against the Section 5 targets, the single node fails four ways, each worth understanding precisely:
+
+1. **Vertical ceiling on CPU and NIC:** One node tops out around `~150–250k` ops/s on real hardware. The platform needs `18M` peak — a `~100x` gap no single machine closes. Multi-tenancy makes it worse: peak is the *sum* of all services' peaks.
+2. **Global LRU across tenants (noisy neighbor by eviction):** Service C's nightly scan imports `50 million` cold keys and evicts the hot working sets of Services A and B. In a shared eviction pool, *memory is a commons*, and the tragedy arrives on schedule.
+3. **Single point of failure with a herd attached:** The node dies -> `100%` of keys go cold simultaneously -> every backing database receives its *full* uncached read load within seconds. The databases — sized assuming a `90%` cache in front — fall over. A cache that protects the databases in normal times can destroy them during incidents, and this is the defining failure mode of caching systems.
+4. **Membership churn handled by humans:** Adding a second and third node raises the question *who owns which key* — with naive `hash(key) % N` routing, every node count change reassigns nearly every key, effectively flushing the whole cache on every scaling event.
+
+## 12. Incremental Architectural Evolution
+
+### Stage 2: Consistent-Hash Ring with Smart Clients
+
+Introduce a fleet of peer nodes on a **consistent-hash ring** (the mechanics are covered in [Consistent Hashing](/courses/system-design/03-databases/consistent-hashing)) and a **client library** that routes keys directly:
+
+- Each node occupies `1,024` virtual node slots on the ring, spreading each physical node's load in ~`1,024` fine-grained pieces; measured imbalance across a `150`-node ring stays within `~10%`.
+- Adding or removing a node reassigns only `~1/N` of the keyspace (about `0.7%` per node at `N = 150`) — scaling stops being a flush-everything event.
+- The client library owns: ring layout (polled/pushed from the control plane, versioned), ketama-style hashing, connection pooling, deadlines, and multi-get fan-out.
+- **No proxy tier:** services talk straight to the node that owns the key. A proxy would add a network hop (`+0.3–1 ms`) to *every* operation — for comparison, a proxy tier (like `twemproxy`-style deployments) is easier to operate and can pool connections, but the fabric's latency budget rules it out as the default. This is a genuine trade-off, revisited in Section 20.
+
+**What Stage 2 solves and what still breaks:** throughput now scales linearly with nodes, and ring churn is gentle. But a node failure still colds its `~27M` keys into the origins (Stage 1's problem at `1/N` scale — better, still dangerous), and a single viral key still concentrates all of its traffic on exactly one node's CPU. Both failures were demonstrated in production-scale systems before they were fixed; we fix them next.
+
+### Stage 3: Replication, Failover, and Hot-Key Replicas
+
+**Replication factor 2.** Every primary node streams updates to one replica in a different availability zone (asynchronous, entry-version tagged). Two consequences:
+
+1. **Failover instead of cold misses:** when a primary dies, the control plane marks it `DEAD`, clients fail over reads to the surviving replica, and *no key goes cold*. The promoted replica carries the traffic (its CPU doubles temporarily) until a new primary is warmed; the herd never happens. This is the direct answer to the Section 5 blast-radius calculation: `27M` cold keys become `0` cold keys at the cost of doubling fleet memory.
+2. **Degraded availability math:** RF 2 survives one node failure per replica pair; a simultaneous pair loss is a `1/N` cold event plus an alert — bounded, monitored, and rare (independent AZ failure domains).
+
+**Hot-key replication.** The fabric samples per-key access counters on each node (a `1%`-sampled Count-Min sketch per namespace, aggregated by the control plane every `30 seconds`). Keys crossing the namespace threshold (default `20,000 QPS`) are flagged `HOT` and published to a `hot_keys` ring section: the client library hashes them to `1 + K` nodes (default `K = 8`), round-robin across copies, each entry written by the fill path to all copies. A viral key at `500,000 QPS` now lands `~55,000 QPS` per node. This extends the [Hot Keys](/courses/system-design/04-caching/hot-keys) techniques to fleet scale. Overhead is bounded: at any time, only the crossing keys replicate, and `K` copies of `800 B` keys are trivial memory next to a 4 TB working set.
+
+<ArchitectureDiagram
+  title="Stage 3: Ring with Replication, Failover, and Hot-Key Replicas"
+  caption="Primaries stream to cross-AZ replicas; dead primaries fail over without cold misses; keys flagged HOT spread across additional nodes by the client library."
+>
+```mermaid
+flowchart LR
+  Clients["Service Fleet (smart client library)"] -->|"route by ring hash"| P1["Primary Node A1"]
+  Clients -->|"route by ring hash"| P2["Primary Node A2"]
+  P1 -->|"async entry stream, versioned"| R1["Replica Node B1 (other AZ)"]
+  P2 -->|"async entry stream"| R2["Replica Node B2 (other AZ)"]
+  Clients -.->|"failover reads when primary DEAD"| R1
+  Clients -->|"HOT key: 1 + K copies"| HK["Hot-Key Replica Slice (K = 8)"]
+  ControlPlane["Control Plane (ring layout, namespaces, hot keys)"] -->|"versioned push + 5s poll"| Clients
+  P1 -.->|"sampled per-key counters"| ControlPlane
+```
+</ArchitectureDiagram>
+
+### Consistent Hash Routing and Failover (TypeScript)
+
+```ts
+const VNODES_PER_NODE = 1024;
+
+export class Ring {
+  // Sorted map of hash -> nodeId; replicas of each vnode live in the
+  // metadata so failover is a lookup, not a re-hash.
+  constructor(
+    private readonly slots: ReadonlyArray<{ hash: bigint; primary: string; replica: string }>,
+  ) {}
+
+  private find(hash: bigint): { primary: string; replica: string } {
+    let lo = 0;
+    let hi = this.slots.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.slots[mid].hash < hash) lo = mid + 1;
+      else hi = mid;
+    }
+    const slot = this.slots[lo % this.slots.length];
+    return { primary: slot.primary, replica: slot.replica };
+  }
+
+  route(namespace: string, key: string, hotReplicas: Map<string, string[]>):
+    { nodes: string[] } {
+    const hash = xxhash128(`${namespace}:${key}`);
+    const { primary, replica } = this.find(hash);
+    const hot = hotReplicas.get(`${namespace}:${key}`);
+    if (hot) {
+      // Hot keys: round-robin across K replicas; each has a full copy.
+      const idx = Number(hash % BigInt(hot.length));
+      return { nodes: [hot[idx]] };
+    }
+    return { nodes: [primary, replica] }; // replica used on failover
+  }
+}
+```
+
+**Inputs/outputs and limitations:** `route` maps a namespaced key to the node(s) that may serve it. Binary search over `150 x 1024` slots is ~`17` comparisons — microseconds. The simplification: during ring transitions, `find` may route a key to a node that no longer owns it; nodes answer `NOT_OWNER` and the client re-polls the layout, falling open in the meantime. Real deployments add a **ghost-window** — freshly removed nodes keep serving reads (not writes) for `~60 seconds` — specifically to make ring churn invisible.
+
+## 13. Caching Strategy — the Fabric Orchestrating Itself
+
+The fabric is a cache, so its own strategy section is about the *policies it imposes on tenants* and the *miss-shaping tools it provides*:
+
+- **Cache-aside is the canonical pattern, with coalescing:** tenants fill on miss. To prevent a stampede (the mechanics of which are covered in [Cache Stampedes](/courses/system-design/04-caching/cache-stampedes)), the library's `getWithLease` grants a short token: the first caller to miss a key may fill it while concurrent callers either wait `leaseMs` for the fill or proceed to origin directly — a bounded choice, never a pile-up. Nodes additionally rate-limit `get` bursts on a single recently-expired key (the server-side lease idea publicized by Facebook's memcache engineering).
+- **TTL with jitter, always:** the library auto-jitters TTLs (`±10%`) so synchronized expiry waves from batch writes do not align into a miss spike; every key *must* carry a TTL (namespace-enforced), making TTL the universal backstop for staleness — the safety net beneath invalidation (see [TTL](/courses/system-design/04-caching/ttl)).
+- **Invalidation pipeline:** tenant write paths publish invalidations; the fabric fans them to all nodes (delete or tombstone) and to subscribed clients holding in-process micro-caches. Invalidation is best-effort and fast; TTL is slow but certain. Both, together, bound staleness to roughly `min(TTL, invalidation + propagation)`. The deeper patterns are in [Cache Invalidation](/courses/system-design/04-caching/cache-invalidation); the fabric's contribution is the transport.
+- **Negative caching:** for lookups where "origin says not found" is expensive to repeat, tenants set a short negative TTL (`10–60 s`) so repeated probes for absent keys stop at the fabric.
+- **In-process micro-cache (L1):** the library offers a tiny (`~1,000`-entry, `1–5 s` TTL) local LRU for the very hottest keys of a service instance — viral keys get their `500k QPS` served from process memory rather than the network at all. L1 entries listen to the same invalidation events.
+- **Eviction per policy:** `LRU` default; `LFU` (or segmented LRU with an admission filter in the TinyLFU style) for namespaces with stable hot sets that suffer scan pollution; a scan-heavy namespace gets a smaller admission window so one pass of cold keys cannot evict the hot set (this is [Cache Eviction Policies](/courses/system-design/04-caching/cache-eviction-policies) applied as multi-tenant policy).
+
+## 14. Asynchronous Processing and Queues
+
+1. **Replication streams:** primary-to-replica updates flow over a persistent TCP stream with entry versions; on reconnect, the replica syncs deltas by version, with a full re-sync if the gap is unbounded.
+2. **Invalidation fan-out:** an invalidation service consumes tenant events from a Kafka topic (`invalidations`, partitioned by key hash to preserve per-key ordering), pushes deletes to nodes, and broadcasts to subscribed client libraries. A dead-letter topic catches malformed events; replay is idempotent because deletes are.
+3. **Hot-key detection loop:** nodes export sampled counters to an aggregation stream every `30 s`; the control plane computes crossing keys and publishes a versioned `hot_keys` list. Keys that cool below `25%` of threshold are demoted (with hysteresis so borderline keys do not flap).
+4. **Ring transitions:** node adds are `JOINING` (accept writes, warm via background fill from origins' natural misses) before taking read traffic; removals are `DRAINING` (serve, stop accepting new fills, export nothing) for one TTL window, then `DEAD`. This choreography is itself an async state machine driven by health checks.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Keyspace partitioning:** consistent hashing over `namespace + key` with `1,024` virtual slots per node. Hashing includes the namespace so a tenant's key space never shares slots unevenly with another's hot keys.
+- **Why not hash slots with directories (Redis Cluster style):** slot-directory designs centralize topology discovery in the servers; a fabric this latency-critical prefers client-side routing with a *versioned layout* — simpler failover, zero server-side coordination on the read path.
+- **Replication:** RF `2`, asynchronous, cross-AZ, entry-versioned. Synchronous replication would double write latency for no correctness benefit — entries are derived and TTL-bounded; the worst case of async divergence is a brief stale window inside a TTL bound.
+- **Zone-aware placement:** each primary's replica lives in the other AZ; the ring's slot assignment is AZ-interleaved so one AZ's loss degrades the fabric uniformly (`50%` of pairs) instead of killing a contiguous key range.
+- **Memory:** entries only — no persistence, no disk, no AOF. Node rebuilds are warm (traffic fills them) by design; a "restored" cache is often stale anyway.
+
+## 16. Consistency Model
+
+- **Per-key atomicity:** single-owner (primary) writes make per-key operations linearizable at the node; replicas serve reads that may lag by the replication stream (milliseconds), used only on failover.
+- **Cache-vs-origin: bounded eventual.** Staleness is bounded by `min(TTL, invalidation propagation)`. There is no cross-store transaction; the fabric explicitly rejects `write-through-to-origin` semantics because it does not know what an origin is — that orchestration belongs to the tenant ([Read-Through and Write-Through](/courses/system-design/04-caching/read-through-and-write-through) explains why).
+- **Ring transitions:** during `layout_version` changes, two clients may disagree about the owner of a key. Both are *safe* — one may get a `NOT_OWNER`, or briefly read a stale-but-TTL-valid copy from a draining node's ghost window. The fabric chooses availability with bounded staleness over coordinated layout agreement; the layout version number makes any anomaly diagnosable.
+- **Versioned invalidation:** entries carry `entry_version`; invalidations carry the origin's version at write time, so a delayed invalidation arriving after a *newer* fill is dropped by version comparison — closing the classic "invalidation arrives late and deletes fresh data" race.
+
+## 17. Failure Handling and Recovery
+
+- **Primary node failure:** health checks fail -> control plane marks `DEAD` and publishes a new layout -> clients fail over reads to the replica within the `10-second` convergence window (or instantly via push). A replacement primary joins and re-warms from natural misses. No cold-key herd, per Section 12.
+- **Replica failure:** primary keeps serving; a replacement replica re-syncs. Read availability is unaffected.
+- **AZ loss:** half the pairs lose a primary or replica; survivors carry all traffic at up to `2x` CPU. The fabric remains up; capacity headroom (`56%` occupancy, `120k` of `~200k` real node ops/s) absorbs the doubling.
+- **Mass cold event (power loss / bad deploy):** if an entire fleet comes up empty, the *danger is the origins*. The fabric's answer is shaping: client libraries enable **miss shaping mode** — per-key leases with exponential wait, per-namespace miss-rate circuit breakers that shed to errors, and origin-facing request token buckets pre-negotiated with tenant teams. Databases degrade late and gracefully instead of dying in the first 30 seconds. This playbook is the fabric's most valuable feature and the one most teams forget to build.
+- **Slow node (gray failure):** the client library tracks per-node latency percentiles and pre-emptively routes around a node whose `p99` exceeds a threshold even while health checks pass — gray failures are the most common real-world node state.
+- **Client library bugs:** the ring layout is versioned, so a fleet-wide bad rollout is a rollback to the previous layout version; nodes accept both during a transition window.
+
+## 18. Security Considerations
+
+- **Namespace isolation with auth tokens:** every client authenticates (mTLS + per-namespace token) and can access only its namespace — one service must not read another's cached user data, and a compromised batch job must not be able to dump the whole fabric.
+- **PII policy:** values are often personal data: encryption in transit (mandatory), TTL maximums per namespace (shorter for PII-heavy namespaces), and no cross-region export. Tenants cannot opt out of TTLs — an unbounded, forgotten PII cache is a compliance incident waiting to be discovered.
+- **Control-plane hardening:** ring and namespace changes are privileged operations: change review, staged rollout, and an audit log. A mistyped ring publish is a fleet-wide incident; the control plane requires two-party review for layout changes.
+- **DoS posture:** per-tenant operation-rate and bandwidth quotas at the protocol level protect the shared fleet from a single service's runaway loop (this is the same multi-tenant fairness problem the [Rate Limiter case study](/courses/system-design/09-case-studies/rate-limiter) solves per-user, applied per-tenant).
+
+## 19. Observability
+
+- **Golden signals per namespace and fleet-wide:** `get_latency_ms` (`p50`, `p95`, `p99`), `hit_ratio` (the number tenants care most about — alert at `&lt; 85%` sustained), `evictions_per_sec`, `miss_qps_to_origin` (the *origin protection* SLI), `bytes_stored`, `ops_per_node`.
+- **Ring health:** layout-version skew across clients (clients stuck on old layouts are a routing bug until proven otherwise), replication lag per pair, `NOT_OWNER` rate (should be near zero outside transitions).
+- **Hot-key dashboards:** top keys by QPS, current `K` replica counts, promotion/demotion flaps.
+- **Failure drills as metrics:** time-to-failover (alert if `&gt; 15 s`), miss-shaping activations (each one is a real incident signal), and cold-key counts during transitions (should be zero with RF 2).
+- **Tracing:** every client operation carries the layout version and node ID, so a p99 regression is attributable to a specific ring state within one query.
+
+## 20. Trade-Offs and Alternatives
+
+<TradeOffTable
+  title="Cache Fabric Architectural Trade-Offs"
+  caption="Routing topology, replication, and eviction each trade latency, cost, and failure blast radius."
+>
+
+| Design Dimension | Chosen Approach | Alternative Considered | Trade-Off and Justification |
+| :--- | :--- | :--- | :--- |
+| **Routing** | Client-side consistent hashing (smart library) | Proxy tier (twemproxy-style) | Client routing saves a network hop (~0.3–1 ms on every op) and scales with callers; costs library versioning discipline and slower fleet-wide upgrades. A proxy simplifies ops at the price of the fabric's core product: latency. |
+| **Replication** | RF 2, async, cross-AZ, entry-versioned | No replicas (classic memcached) | Replicas turn node failure from a `27M`-cold-key herd into a failover — the single biggest availability win in the design; costs 2x memory and stream complexity. |
+| **Hot keys** | Sampled detection + `1 + K` client-side replicas | Bigger nodes | Replica slices spread one key's load linearly and on demand; bigger nodes move the ceiling but concentrate more failure behind it. |
+| **Eviction** | Per-namespace policy: LRU default, LFU/segmented for scan-heavy | Global LRU | Per-namespace policy stops the eviction commons; costs bookkeeping and per-tenant tuning. |
+| **Invalidation** | Event-driven delete + TTL backstop + version guards | TTL only | Events give second-scale convergence where TTL alone gives minute-scale staleness; the version guard closes the late-invalidation race. Costs an invalidation pipeline tenants must call correctly. |
+| **Consistency during churn** | Ghost windows + fail-open timeouts | Coordinated layout agreement (consensus) | Coordinated agreement would serialize layout changes fleet-wide for a correctness the TTL bound already approximates; ghost windows get ~99% of the benefit at ~1% of the complexity. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Production Cache Fabric Architecture"
+  caption="Smart clients route by a versioned consistent-hash ring to RF-2 node pairs with hot-key slices; a control plane manages layout, policy, and detection; invalidations flow through Kafka to nodes and clients; miss shaping protects origins during any cold event."
+>
+```mermaid
+flowchart LR
+  Services["Service Fleet (smart client: ring, leases, L1, miss shaping)"] -->|"ops by ring hash"| Ring["Consistent-Hash Ring - 150 Primaries x 1024 vnodes"]
+  Ring --> Replicas["150 Cross-AZ Replicas (failover reads)"]
+  Ring --> HotSlice["Hot-Key Replica Slices (K = 8 per hot key)"]
+  Ring -.->|"miss + lease-gated fill"| Origins["Tenant Origin Databases"]
+  ControlPlane["Control Plane: ring layouts, namespaces, hot keys, quotas"] -->|"versioned push + poll"| Services
+  Nodes["Cache Nodes"] -.->|"sampled counters"| ControlPlane
+  TenantWrites["Tenant Write Paths / CDC"] -->|"invalidate keys"| Kafka["Kafka invalidations topic"]
+  Kafka --> InvalSvc["Invalidation Fan-out Service"]
+  InvalSvc -->|"delete + version guard"| Ring
+  InvalSvc -->|"drop L1 entries"| Services
+```
+</ArchitectureDiagram>
+
+**Verified real-world context:** Facebook's production memcache deployment — documented in their *Scaling Memcache at Facebook* paper — popularized client-side consistent-hash routing, connection pooling, leases for stampede control, and failure-mitigation techniques like the ghost window and miss-rate-based shedding; Netflix's EVCache is a well-documented large-scale replicated memcached fabric with async cross-AZ replication. This lesson's numbers and component names are a teaching synthesis of those patterns, not a description of any specific company's current internals.
+
+## 22. Requirement Verification
+
+| Requirement | Target | How the Final Design Satisfies It |
+| :--- | :--- | :--- |
+| Latency | `p50 &lt;= 1 ms`, `p99 &lt;= 5 ms` | Client-side routing (no proxy hop), event-driven in-memory servers, `~17`-comparison ring lookup, per-node `120k` ops/s headroom. |
+| Throughput | `18M` peak QPS, `10x` growth | `150` primaries scale linearly; hot keys offloaded by `K` replica slices; multi-get batching caps network requests at `1.8M/s`. |
+| Availability | `99.99%` fast answers | RF 2 failover with zero cold keys, gray-failure routing-around, bounded deadlines with fail-open misses, AZ-interleaved rings. |
+| Hit ratio | `>= 90%` | `4.2 TB` of a `7.5 TB` fleet capacity (~56% occupancy), per-namespace eviction fairness, jittered TTL, negative caching. |
+| Isolation | No noisy neighbor | Namespace weights, admission policy for scan-heavy tenants, per-tenant op/bandwidth quotas. |
+| Origin protection | Herd-proof | Leases, server-side key burst limits, miss-rate circuit breakers, warm-in choreography for new nodes. |
+
+## 23. Interview Follow-Up Questions
+
+1. **Why not just run Redis Cluster?**
+   Redis Cluster is an excellent fit for many deployments, and its slot-directory design solves the same partitioning problem. The fabric differs in three deliberate ways: it is multi-tenant with policy isolation (Redis Cluster has no per-namespace eviction fairness), it pushes routing into the client to shave latency (Redis Cluster clients still follow a server-side topology), and its failure playbook centers on *origin protection* (miss shaping, leases, warm-in), which no off-the-shelf store provides out of the box. If an interview asks this, the honest answer is "for one service, use Redis; for a company-wide tier with tenant isolation and origin protection, build the fabric around it."
+2. **How would you support a tenant that demands strongly consistent reads?**
+   You cannot — not through the cache. The correct answer is architectural honesty: strong reads must go to the origin (or a linearizable store), with the fabric reserved for latencies its eventual model permits. What the fabric *can* offer is tighter bounds: sub-second invalidation propagation, version guards, and read-your-writes sessions (pin a session's writes' invalidated keys and route those reads to origin for one TTL window) — stronger, but still not linearizable, and saying so precisely is the point.
+3. **What happens if the control plane itself goes down?**
+   Nothing immediate: clients cache the last layout and keep routing. Ring changes simply stop happening — degraded agility, not degraded serving. That is why the control plane is intentionally not on the data path: its availability requirement is `99.9%`, not `99.99%`, and its outage is boring by design.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A fabric of 150 primary nodes (no replication yet) loses one node. Roughly how many keys go cold, and why is the resulting traffic pattern more dangerous than the raw number suggests?"
+  options={[
+    "About 27 million keys — exactly 1/150 of the 4 billion-key working set — but the danger is that the misses arrive concentrated on the origins of that key range within seconds, as a thundering herd",
+    "Zero keys, because consistent hashing redistributes them to neighbors with their values",
+    "All 4 billion keys, because the ring layout changes when any node dies",
+    "About 27 thousand keys, since each node holds only its own 1,024 virtual slots",
+  ]}
+  correctIndex={0}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: A.</strong></p>
+    <p>Consistent hashing reassigns the dead node's <em>ownership</em> to neighbors, but ownership is empty — the <em>values</em> lived in the dead node's RAM and are gone. So ~<code>4B / 150 ≈ 27M</code> keys go cold. The danger is temporal concentration: those keys' readers were getting ~90% hit ratio a moment ago; now their traffic converts to origin queries in a burst, aimed at whichever tenant databases own those keys — databases sized assuming the cache absorbs 90% of reads. This is precisely why Stage 3 introduces replication: with RF 2, the answer to 'how many keys go cold?' is zero.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="During a datacenter power event, the entire cache fabric restarts empty at the same moment every service's traffic returns. Describe the failure sequence without protection, then explain exactly how the fabric's miss-shaping tools change the outcome."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Without protection:</strong> hit ratio drops from ~90% to 0% instantly; origin read QPS jumps ~10x fleet-wide. Databases exhaust connections and CPU; their latency spikes, which makes service calls time out and retry, adding more load. Within a minute, the origins are down — and the cache, being empty but healthy, looks innocent on its own dashboards while the company is dark.</p>
+    <p><strong>With miss shaping:</strong> as the fleet restarts, client libraries activate per-namespace miss-shaping: (1) per-key leases mean one caller fills a hot key while others wait briefly instead of all hitting origin; (2) miss-rate circuit breakers cap each namespace's origin read rate at a pre-negotiated budget (excess gets errors or stale-if-available values); (3) multi-get batching converts many single-key misses into fewer, larger origin queries. Origin load ramps to the budget ceiling and holds there while the fabric re-warms over minutes. Users see elevated latency, not an outage.</p>
+    <p>The key insight: the cache fabric must be designed <em>for its own failure</em>, because it is the component whose emptiness hurts other systems the most.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="advanced"
+  prompt="A product page's featured-item key reaches 400,000 QPS at peak, while the node capacity target is 120,000 ops/s. Compute how many hot-key replicas are needed, and then reason about what happens to the fill path when the key expires every 60 seconds."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Replica count:</strong> to keep per-node load at or under the 120k target: <code>ceil(400,000 / 120,000) = 4</code>, so the key needs <code>1 + K</code> nodes with <code>K &gt;= 3</code>; the design default <code>K = 8</code> gives <code>400,000 / 8 ≈ 50,000</code> per node — comfortable headroom.</p>
+    <p><strong>Expiry mechanics:</strong> when the key expires, all 8 copies expire together (they share a TTL), so the *fill* path must avoid 8 separate origin round trips and 400k pile-up QPS. The fix: the fabric writes fills to <em>all</em> hot-key copies on the first fill, and the per-key lease ensures exactly one caller does the origin read while others wait — so expiry costs one origin query, then all copies are warm again. Adding TTL jitter (±10%) would be <em>wrong</em> for a replicated hot key: staggered expiry would mean partial availability and multiple fills. The fabric therefore jitters TTLs per key, not per replica copy.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- A distributed cache fabric is **derived state whose failure mode is somebody else's database** — every design decision ultimately serves origin protection, not just cache performance.
+- **Client-side consistent hashing with virtual nodes** scales the data plane linearly and keeps ring churn to ~`1/N` per node change, at the cost of library versioning discipline that a proxy tier avoids.
+- **Replication factor 2 converts node failure from a multi-million-cold-key herd into a zero-cold-key failover** — the highest-leverage availability decision in the design.
+- **Hot keys need sampled detection plus `1 + K` replica slices**; per-key leases keep their expiry/fill path to exactly one origin query.
+- **Multi-tenant eviction is policy, not a global pool**: per-namespace weights and admission control prevent the eviction commons from becoming the noisy-neighbor incident.
+- **Design for the fleet restart**: leases, miss-rate circuit breakers, and warm-in choreography are what separate a cache that recovers gracefully from one that takes its databases down with it.
+</KeyTakeaways>

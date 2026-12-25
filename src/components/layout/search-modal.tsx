@@ -164,15 +164,15 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label="Search curriculum lessons"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-zinc-950/60 px-4 pt-16 backdrop-blur-xs sm:pt-24"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-16 sm:pt-24"
       onClick={handleClose}
     >
       <div
-        className="w-full max-w-2xl overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950"
+        className="w-full max-w-2xl overflow-hidden rounded-2xl border border-line bg-panel shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
-          <Search className="h-4 w-4 shrink-0 text-zinc-400" />
+        <div className="flex items-center gap-3 border-b border-line px-4 py-3">
+          <Search className="h-4 w-4 shrink-0 text-faint" />
           <input
             ref={inputRef}
             type="search"
@@ -183,13 +183,13 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
             }}
             placeholder="Search lessons, case studies, CAP theorem, sharding, Redis..."
             aria-label="Search lessons"
-            className="w-full bg-transparent text-sm text-zinc-950 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-50"
+            className="w-full bg-transparent text-sm text-fg placeholder:text-faint outline-none"
           />
           <button
             type="button"
             onClick={handleClose}
             aria-label="Close search"
-            className="rounded-md p-1 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            className="rounded-md p-1 text-muted hover:bg-hover hover:text-fg"
           >
             <X className="h-4 w-4" />
           </button>
@@ -197,11 +197,11 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
 
         <div className="max-h-[60vh] overflow-y-auto p-2">
           {loading ? (
-            <div className="px-4 py-10 text-center text-sm text-zinc-500">
+            <div className="px-4 py-10 text-center text-sm text-muted">
               Loading lesson search index...
             </div>
           ) : results.length === 0 ? (
-            <div className="px-4 py-10 text-center text-sm text-zinc-500">
+            <div className="px-4 py-10 text-center text-sm text-muted">
               No lessons matched &ldquo;{query}&rdquo;. Try concepts like
               consistent hashing, Kafka, LSM-trees, or Raft.
             </div>
@@ -221,26 +221,21 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
                       className={cn(
                         "flex w-full items-start justify-between gap-3 rounded-lg px-3.5 py-2.5 text-left transition",
                         isSelected
-                          ? "bg-blue-50/90 text-zinc-950 dark:bg-blue-950/40 dark:text-zinc-50"
-                          : "text-zinc-700 hover:bg-zinc-100/70 dark:text-zinc-300 dark:hover:bg-zinc-900",
+                          ? "bg-active text-fg"
+                          : "text-soft hover:bg-hover",
                       )}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate text-sm font-medium">
-                            {hit.title}
-                          </span>
-                          <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-                            {hit.courseTitle
-                              ? `${hit.courseTitle} · ${hit.moduleTitle}`
-                              : hit.moduleTitle}
-                          </span>
-                        </div>
-                        <p className="mt-0.5 line-clamp-1 text-xs text-zinc-500 dark:text-zinc-400">
+                        <p className="truncate text-sm font-medium">
+                          {hit.title}
+                        </p>
+                        <p className="mt-0.5 line-clamp-1 text-xs text-muted">
+                          <span className="text-soft">{hit.moduleTitle}</span>
+                          {" · "}
                           {hit.description}
                         </p>
                       </div>
-                      <div className="flex shrink-0 items-center gap-2 text-xs text-zinc-400">
+                      <div className="flex shrink-0 items-center gap-2 text-xs text-faint">
                         <span className="inline-flex items-center gap-1">
                           <Clock className="h-3 w-3" />
                           {hit.readingTime}m
@@ -255,7 +250,7 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-zinc-200 bg-zinc-50/70 px-4 py-2 text-[11px] text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400">
+        <div className="flex items-center justify-between border-t border-line bg-raised px-4 py-2 text-[11px] text-muted">
           <span>Use ↑ ↓ to navigate, Enter to open</span>
           <span>Esc to close</span>
         </div>

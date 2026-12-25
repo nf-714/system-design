@@ -1,0 +1,243 @@
+---
+title: "Schema Evolution: Backward and Forward Compatibility"
+description: "Define backward and forward compatibility precisely, learn the evolution rules for Protocol Buffers, Avro, and schemaless JSON, understand rolling upgrades and why data outlives code, and see how schema registries gate incompatible changes before deploy."
+module: "04-encoding-and-evolution"
+order: 2
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["data-encoding-formats", "relational-vs-document-trade-offs", "event-sourcing-and-cqrs-models"]
+tags: ["schema-evolution", "backward-compatibility", "forward-compatibility", "rolling-upgrade", "schema-registry"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Define backward and forward compatibility without mixing them up, and determine which direction an API's requests and responses each require.
+- Apply Protocol Buffers' evolution rules (new tags, reserved tags, datatype promotion) and Avro's rules (defaults, unions, aliases) to a proposed schema change and say exactly what breaks.
+- Explain why databases need compatibility in both directions—old and new code read and write the same rows during a rolling upgrade—and why schemaless JSON documents do not escape the problem.
+- Describe what a schema registry does, and how it turns schemas into documentation, type checking, and a pre-deployment compatibility gate.
+
+## Introduction
+
+In the previous lesson we treated an encoding format as a static thing: one schema, one record, one reader. Real systems are not static. Applications change constantly—new fields are captured, old fields are repurposed, business rules shift—and every change to code drags the data format with it. What makes change painful is that in a large system, code changes cannot happen instantaneously:
+
+- **Server-side**, you usually perform a **rolling upgrade** (staged rollout): deploy the new version to a few nodes at a time, watch for problems, and work through the fleet gradually. This gives you zero-downtime releases and makes faulty releases easy to stop early—but for minutes or hours, old and new code run side by side.
+- **Client-side**, you are at the mercy of users who may not install your update for months.
+
+The consequence is a fundamental invariant of distributed systems: **old and new versions of code, and old and new formats of data, coexist in the system at the same time.** Schema evolution is the discipline of changing formats so that this coexistence keeps working. This lesson defines the two directions of compatibility, derives the concrete evolution rules for protobuf, Avro, and JSON-in-a-database, and shows how schema registries operationalize those rules in CI/CD pipelines.
+
+## The Problem Before the Solution
+
+A ride-sharing company stores trip records with a protobuf schema. Product decides every trip should carry an optional `rating` from passenger to driver. A backend engineer adds the field, marks it `required` ("we always want it!"), redeploys the fleet with a rolling upgrade, and the new version rolls out.
+
+Within minutes, the new nodes crash-loop. The reason: a node running new code reads a trip record written by an old node (or written last year, before the field existed); the `required` check fails because the old data does not contain `rating`. Old code reading *new* data would be fine—the old parser skips the unknown tag—but new code reading *old* data is the direction that broke. And because databases hold records written at every point in the past ("data outlives code"), the new code will be reading years-old records for the life of the system.
+
+The engineer's second attempt makes the field optional, and the rollout succeeds—but a week later a data analyst reports that 2% of trips have lost their `surgeMultiplier` field. Investigation shows a different service had decoded trip records into model classes that did not know the new `rating` field, updated one field, and re-encoded the record—dropping every field its model did not model. Both incidents were avoidable with rules this lesson will make precise.
+
+## First-Principles Explanation
+
+### The two directions of compatibility
+
+- **Backward compatibility:** *newer* code can read data written by *older* code. This is the easier direction: you, the author of the new code, know exactly what the old format looked like, and can handle it explicitly—new fields get defaults when absent.
+- **Forward compatibility:** *older* code can read data written by *newer* code. This is harder: the old code has never seen your changes and cannot be modified retroactively, so it must be able to **ignore** additions it does not recognize—for instance, skipping over an unknown field's bytes by reading its length annotation.
+
+For **APIs**, the directions apply per-direction of data flow. If you want an old client to call a new server: the *request* must be backward compatible (new server understands old requests) and the *response* must be forward compatible (old client ignores new response fields). Reversed for a new client calling an old server. Getting this backwards in a design review is one of the most common compatibility mistakes.
+
+### Protocol Buffers: rules built on field tags
+
+Recall from the previous lesson that a protobuf record is a concatenation of fields, each identified by a **tag number** plus a type annotation, and unset fields are simply omitted. The evolution rules follow directly:
+
+- **You may rename fields freely**—encoded data never contains field names. **You may never change or reuse a tag number**: that would silently reinterpret every existing record.
+- **Adding a field** keeps forward compatibility (old code skips the unknown tag using its length) and backward compatibility (new code reading old data fills in a default—the empty string, zero) *provided the new field is optional or has a default*. A newly `required` field breaks backward compatibility, exactly as in the ride-sharing story.
+- **Removing a field** is the mirror image: it keeps backward compatibility (new code ignores the old tag) but the tag must be **reserved** forever, because new code must still recognize and skip it in old data—and reusing it would be catastrophic.
+- **Datatype changes** are sometimes allowed but risky. Promoting a 32-bit integer to 64-bit: new code reads old data fine (pads with zeros), but old code reading new data may **truncate** a value that does not fit 32 bits.
+- In proto2-era schemas, changing a single-valued (`optional`) field to `repeated` is also defined: new code reading old data sees a list of zero or one element; old code reading new data sees only the last element.
+
+### Avro: rules built on writer's and reader's schemas
+
+Avro's resolution machinery (fields matched **by name**, writer-only fields ignored, reader-only fields filled from **declared defaults**) yields a different, stricter rule set:
+
+- You may add or remove **only a field that has a default value** in the schema. Adding a defaultless field breaks backward compatibility (a new reader cannot fill the gap in old data); removing a defaultless field breaks forward compatibility (old readers cannot fill the gap in new data).
+- **Nullability is explicit.** Avro does not make everything nullable. To allow `null`, the field's type must be a **union** (say, of `null` and `long`), and `null` may serve as the default only if it is the *first* branch of the union. Verbose, but deliberate—explicit nullability prevents a class of bugs that "everything is nullable" languages know well.
+- **Adding a union branch** is backward compatible but not forward compatible (an old reader has never heard of the new branch). **Renaming a field** is backward compatible via **aliases** on the reader's schema, but not forward compatible.
+- Because Avro has no tag numbers, Avro is the friendliest format for **dynamically generated schemas**: an exporter that converts a relational table's columns into Avro fields can regenerate the schema on every run, and old and new files still match by field name.
+
+### JSON in databases: schemaless does not mean effort-free
+
+Document databases and JSON columns let you add new fields with no migration at all—the textbook appeal of schema-on-read. Both directions of "compatibility" appear free: old code reading new documents sees an extra key it ignores; new code reading old documents sees a missing key. But two snags remain:
+
+1. **Semantics still evolve.** If `address` used to be a string and becomes an object, every reader must handle both shapes forever—there is no schema registry to tell you which shape a given document has, so discrimination logic scatters through application code.
+2. **Unknown fields can be silently dropped.** The dangerous moment is when *old* code reads a document, updates it, and writes it back: if it decoded the document into model classes that lack the new field, the re-encode drops the field. "Schemaless" only means the *database* does not enforce a schema; your application's object model is a de facto schema, and it just caused data loss.
+
+Relational databases sit at the other extreme: one schema in force at a time, changed via migrations, but with pragmatic leniency—adding a nullable column does not rewrite existing rows; on read, the database fills in nulls for columns missing from old on-disk records. LSM-tree engines rewrite old records into the *latest* format during compaction, so the whole database gradually converges to one schema even though storage contains records from many eras. In both worlds the principle is identical: **the system must tolerate data written under old rules being read by new code and vice versa.**
+
+### Rolling upgrades: why both directions matter
+
+A rolling upgrade is the moment compatibility assumptions are tested in production. As deployment proceeds through the fleet, the database contains rows written by both code versions, and in-flight requests pair old clients with new servers. That is why databases require compatibility in *both* directions, while service APIs can often get away with less (see the next lesson for the servers-first assumption). Rolling upgrades are nonetheless worth their risk: they enable frequent small releases, and a bad version reaches only a few nodes before you halt the rollout.
+
+### Schemas as documentation, type checking, and registries
+
+A schema that is *required for decoding* is documentation that can never go stale—the data is literally unreadable without it. For statically typed languages, code generation from the schema adds compile-time type checking: use the wrong field name and the build fails, not the production run. None of this is true of hand-maintained wiki pages.
+
+The natural next step is to **store schemas centrally**. A **schema registry** holds every schema version and answers two operational questions:
+
+1. **Which writer's schema was used for this data?** Records carry a small version number (or schema fingerprint) instead of the schema itself—embedding the full schema in every record would dwarf the payload. The reader fetches the schema by version ID, then decodes. Confluent's Schema Registry for Kafka and Red Hat's Apicurio work this way.
+2. **Is this change safe to deploy?** The registry can *check compatibility* of a new schema against previous versions before anything ships, applying the format's rules mechanically. A CI pipeline that registers schemas only after compatibility checks passes turns "we hope the old app tolerates the new field" into an enforced invariant.
+
+<Callout type="info" title="Where you will meet registries in the wild">
+Schema registries cluster around event streams—Confluent Schema Registry and Apicurio alongside Kafka—because a broker stores messages for a long time while producers and consumers deploy independently. The same pattern appears inside databases (LinkedIn's Espresso stored Avro records with schema-version IDs) and increasingly as JSON Schema validation in PostgreSQL's `pg_jsonschema` extension and MongoDB's schema validators.
+</Callout>
+
+## Practical Worked Examples
+
+Let's turn the rules into a repeatable review procedure.
+
+<WorkedExample title="Reviewing four proposed changes">
+Given a `Trip` schema with fields tagged 1-5, evaluate:
+
+1. <strong>Add optional field `rating` with tag 6.</strong> Protobuf: safe both directions—old readers skip tag 6, new readers default it when absent. Avro: safe both directions <em>only if</em> a default is declared; without a default, backward compatibility breaks.
+2. <strong>Delete field `surgeMultiplier` (tag 3) and later reuse tag 3 for a new field.</strong> Unsafe. New code that has never seen tag 3's old meaning will read years of old records as the new field—silent corruption. Deleted tags must be reserved forever.
+3. <strong>Rename `dest` to `destination`.</strong> Protobuf: safe (names are not in the bytes). Avro: backward compatible via a reader-side alias; forward compatible only if old readers also declare the alias, so plan the rename in two releases.
+4. <strong>Change `passengers` from int32 to int64.</strong> Backward compatible (new code pads old values), but forward-risky: old 32-bit code reading new data silently truncates values above 2,147,483,647. Promote early, while values are small, or version the field.
+</WorkedExample>
+
+<Calculation title="Rolling Upgrade Exposure Window" summary="Compatibility must hold for the whole mixed-version window, not just the instant of deploy">
+Fleet: 30 nodes. Rolling upgrade: 3 nodes at a time, 10 minutes per batch
+including soak checks.
+
+Number of batches = ceil(30 / 3) = 10
+Upgrade duration = 10 batches x 10 minutes = 100 minutes
+
+During this window the database contains rows written by BOTH versions, and
+requests can pair any client version with any server version:
+  - Rows written by new code and read by old nodes: forward compatibility exercised
+  - Rows written by old code and read by new nodes: backward compatibility exercised
+  - Both directions run concurrently for the full 100 minutes.
+
+Add slow client adoption: mobile clients updating over 30 days means response
+forward compatibility must hold for at least a month, not 100 minutes.
+Consequence: the compat check you run in CI must simulate the OLDEST deployed
+reader, not the previous release.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Here is how a schema change flows through a registry-gated pipeline:
+
+1. **Author.** A developer edits the protobuf or Avro schema locally, updating fields, defaults, and reserved tags.
+2. **Local checks.** Generated code updates; the compiler catches field-name typos and required-field misuse at build time.
+3. **Propose registration.** CI submits the new schema to the registry as a candidate version.
+4. **Compatibility check.** The registry diffs the candidate against the configured compatibility level—backward-only, backward-and-forward, or full-transitive (compatible with *all* prior versions). The check fails loudly on a reused tag (protobuf) or a defaultless added field (Avro).
+5. **Gate on failure.** A failed check blocks deploy: the developer either fixes the change or consciously escalates (e.g., registering under a new subject for a deliberately breaking major version).
+6. **Deploy via rolling upgrade.** Data flows with mixed readers and writers for the duration; both directions of compatibility carry the system through.
+7. **Converge.** Compaction, archive re-encodes, and eventually the retirement of old readers leave the system on the new schema.
+
+```mermaid
+flowchart LR
+  D["Developer edits schema"] --> CI["CI proposes new schema version"]
+  CI --> R["Schema Registry"]
+  R -->|"compatibility check vs older versions"| PASS{Pass?}
+  PASS -->|"yes"| REG["Register version N+1, records store version ID only"]
+  PASS -->|"no: reused tag or missing default"| BLOCK["Block deploy with explicit error"]
+  REG --> RU["Rolling upgrade: old and new code coexist"]
+  RU --> DB["Database or broker holds records from many schema eras"]
+  DB --> RD["Reader fetches writer schema by version ID, then resolves"]
+```
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Each ecosystem answers 'how do we evolve?' with different machinery; pick the rules you can actually enforce."
+  headers={["Approach", "Pros", "Cons"]}
+  rows={[
+    ["Protocol Buffers (tag-based rules)", "Simple mechanical rules; old readers skip unknown fields by length; broad language and tooling support; codegen type checking", "Tag hygiene is manual discipline—reserved lists must be maintained; required fields and tag reuse are footguns; type changes can truncate"],
+    ["Avro (writer/reader resolution)", "Compact; matches by field name—great for dynamically generated schemas; defaults and explicit nulls force careful evolution", "Every record needs a path to its writer's schema (registry, container header, or negotiation); rule violations surface only at read time"],
+    ["Schemaless JSON documents", "Zero-friction adds; popular with document databases and REST APIs; human-readable", "No enforcement of shape; semantic drift handled ad hoc in code; decode/re-encode cycles silently drop unknown fields"],
+    ["Relational migrations (one schema at a time)", "Database-enforced shape; nullable adds are cheap and old rows decode with filled nulls", "Complex changes still need rewrites; migrations couple deploys to data rewrites; slower iteration"],
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Confluent Schema Registry for Apache Kafka** is the canonical registry deployment: producers register Avro/protobuf/JSON schemas under named subjects, and brokers enforce that only compatible schemas are used—verified, widely deployed infrastructure for exactly the CI gate described above.
+- **LinkedIn's Espresso** document store stored records with Avro and per-record schema version IDs, letting different records in the same table use different writer schemas simultaneously.
+- **Protocol Buffers' `reserved` keyword** exists precisely because Google learned the reused-tag lesson internally; the schema language makes the rule mechanically enforceable rather than a convention.
+- **Stripe's public API versioning** takes a different but related approach to the same problem: rather than one global cutover, clients pin an API version server-side and upgrade when ready—effectively running many schema "eras" in parallel, at the cost of indefinite maintenance of old behavior.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Marking a newly added field required">
+A required field breaks backward compatibility the moment new code reads any record written before the field existed—and in a database, that is every historical record. Add new fields as optional-with-default, and enforce presence at the application layer where you control both sides.
+</Warning>
+
+<Warning title="Assuming schemaless means no schema">
+A document database has no enforced schema, but your application's model classes are a schema—one that silently drops fields it does not know during decode/update/re-encode cycles. If old code rewrites documents, unknown fields vanish unless you explicitly preserve them.
+</Warning>
+
+- **Confusing the compatibility directions for APIs:** for old clients to call a new server, requests need *backward* compatibility and responses need *forward* compatibility. Reversing this in review leads to "but old code doesn't need to read new fields" arguments that are exactly backwards.
+- **Testing compatibility only against the previous release:** with 30-day client adoption windows, the reader you must satisfy is the *oldest deployed one*. Transitive compatibility checks in the registry exist for this reason.
+
+## Failure Scenarios
+
+1. **Reused tag silently corrupts history.** An engineer deletes `region_code` (tag 7) and reuses tag 7 for `loyalty_tier`, an enum. Old records from before the deletion now decode with a `loyalty_tier` value scraped from bytes that were never that field—wrong values with no parse error. *Detection:* registry compatibility checks catch reuse at registration time; data-quality assertions catch impossible enum values. *Recovery:* restore the reserved tag, re-decode from source-of-truth copies.
+2. **Consumer re-publish drops fields.** A microservice consumes Kafka messages, decorates them, and republishes to a downstream topic using model classes one version behind; the new field never arrives downstream. *Detection:* end-to-end contract tests comparing producer and consumer schemas; schema-ID logging in message headers. *Recovery:* use a registry-aware serializer that never encodes from stale models, and re-derive the affected topic from retention.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A team using Protocol Buffers deletes field tag 4 and reuses tag 4 six months later for a new string field. What is the most likely production consequence?"
+  options={[
+    "Old records fail to parse with a syntax error, alerting the team immediately",
+    "Old records that contained tag 4 decode successfully but with the new field holding values that were never that field—silent corruption",
+    "Nothing, because protobuf readers reject records containing unknown tags",
+    "The registry automatically renumbers all old records on disk",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct: B.</strong> A protobuf record is a self-describing concatenation of (tag, type, length, value). A reader with the new schema sees tag 4 with type string, reads its length prefix, and decodes the bytes into the new field—there is no error, because the bytes are structurally valid. The reader has no way to know those bytes were written as a different field. That is why deleted tags must be <code>reserved</code> forever, and why registries treat tag reuse as an incompatible change.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="An Avro-based event stream has schema v3. A producer team wants to ship schema v4 that adds a field `coupon` (no default), removes `promo_code` (which has no default in v3), and adds a new branch `decimal` to the union field `total`. Which parts of the change are safe to deploy in one step, and what must be staged?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Adding `coupon` without a default breaks backward compatibility</strong> (new readers cannot read old events lacking the field), so it must ship <em>with a default</em> (e.g., null as the first union branch).</p>
+    <p><strong>Removing `promo_code` (no default) breaks forward compatibility</strong> (old readers cannot read new events without a value to fill in), so removal must wait until all deployed readers carry a schema where the field has a default, or be done in two releases.</p>
+    <p><strong>Adding a union branch is backward compatible but not forward compatible</strong>: old readers encountering a `decimal` value in `total` have no branch to resolve it to. Deploy readers first, then producers.</p>
+    <p>The safe single-step rollout: add `coupon` with a default, leave `promo_code` in place, add the union branch behind a reader-first rollout; stage the rest.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Why does storing data in a database require both backward AND forward compatibility, when a service API usually needs only one direction at a time?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A database is shared storage with no deploy order. During a rolling upgrade, <strong>new code writes rows that old code will read</strong> (forward compatibility required) while <strong>old rows written before the deploy are read by new code</strong> (backward compatibility required). Both situations occur concurrently because the database holds values written from five milliseconds to five years ago.</p>
+    <p>A service call has a controllable deploy sequence: you can update all servers first and clients second. That ordering means requests only need backward compatibility (new servers understand old requests) and responses only need forward compatibility (old clients ignore new fields)—a simplifying assumption the next lesson explores in detail.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Backward compatibility: new code reads old data. Forward compatibility: old code reads new data. Rolling upgrades and slow client adoption guarantee both situations occur, sometimes for weeks.",
+    "Protocol Buffers evolve by tag numbers: add optional fields with fresh tags, reserve deleted tags forever, rename freely—never change or reuse a tag.",
+    "Avro evolves through writer/reader schema resolution: add or remove only fields with defaults, express nullability as unions, use aliases for renames—ideal for dynamically generated schemas.",
+    "Schemaless JSON avoids migrations but not the problem: application models act as implicit schemas and decode/re-encode cycles can silently drop unknown fields.",
+    "Databases need compatibility in both directions because data outlives code; LSM compaction and nullable-column defaults let old records converge to new schemas lazily.",
+    "Schema registries store versioned schemas, answer 'which writer's schema wrote this record,' and mechanically gate incompatible changes before deploy—turning schema drift from a postmortem topic into a CI failure.",
+  ]}
+/>

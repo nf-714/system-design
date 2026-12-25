@@ -1,0 +1,439 @@
+---
+title: "Design a Rate Limiter"
+description: "Architect a standalone distributed rate-limiting service making token-bucket decisions for 1B API requests/day using atomic Redis Lua scripts, local token leases, hot-key sharding, and explicit fail-open vs fail-closed policy."
+module: "09-case-studies"
+order: 3
+difficulty: "intermediate"
+readingTime: 20
+prerequisites: ["rate-limiting", "redis-and-memcached", "load-balancers", "capacity-estimation"]
+tags: ["case-study", "rate-limiter", "token-bucket", "redis", "lua", "sliding-window", "fail-open"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Unlike the conceptual treatment of algorithms in [Rate Limiting](/courses/system-design/05-distributed-systems/rate-limiting), this lesson designs a **standalone rate-limiting service**: a shared platform component that every API in the company calls to answer one binary question per request — *allow or deny?* — in under a millisecond. Real platforms run dozens of APIs (search, checkout, login, uploads, partner feeds), and each one needs protection against accidental loops, misbehaving clients, credential-stuffing floods, and runaway internal batch jobs. Rather than re-implementing limits inside every service, we build a **central Rate Limiter Service (RLS)** that owns counters, quota rules, and the admission decision.
+
+The core engineering challenge is that this tiny question becomes the single hottest code path in the company. If the platform serves `1 billion` API requests/day, the rate limiter must make `~11,600` decisions per second on average and `~58,000` per second during peaks — **every one of them adding single-digit milliseconds of latency to a request that already has its own work to do**. The service must be atomic across concurrent requests (a limit of `10 requests/sec` must not admit `10,000` when `10,000` replicas of a crashing retry loop all check at once), resilient to its own failures (what happens when the Redis holding counters dies?), and flexible enough to express per-user, per-API-key, per-IP, and per-endpoint rules simultaneously.
+
+The design pillars we will develop: a **distributed token bucket in Redis evaluated by an atomic Lua script**, **local caches and token leases** that absorb most checks without touching the network, **hot-key handling** for enterprise clients whose single API key generates more traffic than entire shards can serve, and a deliberate, per-rule **fail-open vs fail-closed** policy.
+
+## 2. Clarifying Assumptions
+
+Before sketching components, pin down product and operational boundaries:
+
+- **Scale:** `100 million` registered users; `20 million` Daily Active Users (DAU). The platform serves `1 billion` API requests/day, and **every request** requires at least one rate-limit decision.
+- **Rule dimensions:** Limits are enforced per `user_id` (authenticated), per `api_key` (partner tier), per `IP` (anonymous abuse control), and per `endpoint` (a login endpoint gets far tighter limits than a read-only search endpoint).
+- **Quota examples:** Default authenticated tier: `1,000` requests/hour with burst capacity `100`. Anonymous IP: `100` requests/minute. Partner API keys: contract-specific, from `10,000`/day to `100,000,000`/day.
+- **Latency budget:** The limiter must add **`p99 <= 5 ms`** to any API call, with `p50 <= 1 ms` on the local-cache hit path.
+- **Availability:** `99.99%` for the decision path — but *what the limiter does when it is down* is itself a product decision (Section 16 and Section 12 cover this).
+- **Accuracy:** Limits may overshoot slightly under failure (admitting a few percent more than the quota) but must **never under-admit systematically** for well-behaved clients.
+- **Out of scope:** DDoS scrubbing at the network edge (handled by CDN/WAF tiers) and billing-grade metering — our decisions feed the metering pipeline, but invoicing uses its own reconciled counts.
+
+## 3. Functional Requirements
+
+1. **Check Request (`allow/deny`):** Given a request identity tuple `(user_id, api_key, ip, endpoint, cost)`, return an allow/deny decision plus remaining quota and a `Retry-After` hint on denial.
+2. **Rule Management:** Authenticated administrators create, update, and version limit rules — per tier, per endpoint, per client class — with staged rollout (for example, `1%` of users first).
+3. **Quota Response Headers:** On every allowed response, the API returns `X-RateLimit-Remaining` and `X-RateLimit-Reset` headers sourced from the limiter decision.
+4. **Usage Telemetry:** Record per-rule consumption events asynchronously so product and security teams can audit traffic patterns and detect abuse without touching the decision path.
+5. **Client Quota Inspection:** An authenticated `GET /v1/quota` endpoint lets a client see its current usage and limits for transparency.
+
+## 4. Non-Functional Requirements
+
+- **Ultra-low latency:** Decision `p50 &lt;= 1 ms`, `p99 &lt;= 5 ms`. The limiter sits in front of *every* request, so it multiplies the platform's worst-case latency profile.
+- **High availability (`99.99%`):** No single node, shard, or availability zone may take down admission control. The degradation mode (fail-open vs fail-closed) must be **per rule**, not global.
+- **Atomicity (single-key linearizability):** Concurrent checks against the same counter must be serialized. A bucket with `10` tokens must never admit `10,000` simultaneous requests.
+- **Horizontal scalability:** Decision throughput must scale to `10x` current peak (`~580,000 QPS` worst-case growth) by adding Redis shards and limiter replicas.
+- **Config freshness:** Rule changes must propagate to all decision points within `30 seconds` without redeploying services.
+- **Observability:** Every denial is attributable — the response identifies *which* rule denied the request.
+
+## 5. Capacity Estimation
+
+Size the decision traffic, counter memory, and Redis write load with exact numbers.
+
+<Calculation title="Rate Limiter Capacity Estimation" summary="11.6k avg decision QPS · 58k peak QPS · ~24 GB counter RAM · ~6k Redis ops/s after local absorption">
+1. Decision Traffic (QPS):
+   Daily decisions = 1,000,000,000 (one per API request, minimum)
+   Avg decision QPS = 1,000,000,000 / 86,400 ≈ 11,574 QPS
+   Diurnal peak (3x) ≈ 34,722 QPS
+   Event burst (5x) ≈ 57,870 QPS
+
+2. Distinct Counters (Token Buckets in Memory):
+   20M DAU x 4 rule dimensions (global, per-endpoint, per-IP, per-device)
+   ≈ 80,000,000 active counters (worst case; true hot set is smaller because
+   most users touch only 2 of 4 dimensions per day)
+   Per counter: key ≈ 48 bytes + value (tokens float + last_refill_ms) ≈ 32 bytes
+   + Redis hash overhead ≈ 70 bytes → ≈ 150 bytes/counter
+   Raw memory = 80,000,000 x 150 B = 12 GB
+   With 2x burst headroom = 24 GB live → provision 8 shards x 16 GB (primary)
+   plus 8 replicas = 256 GB total cluster RAM (generous, elastic).
+
+3. Redis Operation Load (Naive vs Optimized):
+   Naive (every decision hits Redis): peak 57,870 HMSET/HMGET pairs/s — feasible
+   for Redis, but every API call pays a network round trip (0.5–2 ms), and any
+   Redis hiccup stalls the whole platform's p99.
+   Optimized (local leases + decision cache absorbing ~90%):
+   Redis ops/s at peak ≈ 57,870 x 0.10 ≈ 5,787 ops/s (trivial for 8 shards).
+
+4. Token Lease Math (the core optimization):
+   Lease batch size = 50 tokens per refill round.
+   A client consuming quota steadily at 10 req/s causes:
+   - Naive: 10 Redis writes/sec per active client.
+   - Leased: one Redis write per 50 requests → 0.2 writes/sec per client.
+   20M DAU x 10 req/s would be 200,000,000 naive writes/sec — clearly
+   impossible. Leased: 20M x 0.2 = 4,000,000/sec at full concurrency burst;
+   with typical 5% simultaneously-active clients ≈ 200,000 ops/s across
+   8 shards ≈ 25,000 ops/s/shard — well within a single Redis shard's
+   ~100,000+ simple ops/sec capability.
+</Calculation>
+
+The numbers expose the central tension immediately: **Redis alone can handle the raw op volume, but the network round trip on every decision, the blast radius of a Redis outage, and hot keys make the naive design operationally unacceptable.** Local caches are not an optimization luxury here — they are the architecture.
+
+## 6. Core Entities
+
+1. **`RateRule`:** A versioned limit definition — `rule_id`, `subject` (`USER_TIER`, `API_KEY`, `IP`, `ENDPOINT`), `subject_value`, `endpoint_pattern`, algorithm parameters (`capacity`, `refill_rate_per_sec`), `degradation_mode` (`FAIL_OPEN` / `FAIL_CLOSED`), and `rollout_percent`.
+2. **`TokenBucket` (runtime state):** The live counter for one `(rule, subject)` pair — `tokens` (float), `last_refill_ms`. Stored as a Redis hash; never persisted to SQL on the hot path.
+3. **`Lease`:** A block of tokens pre-allocated to one limiter replica for one bucket — `tokens_leased`, `lease_expires_at`. Leases make global accuracy slightly loose in exchange for a 50x reduction in Redis round trips.
+4. **`DecisionEvent`:** Append-only telemetry record — `timestamp`, `rule_id`, `subject_hash`, `allowed`, `cost`, `remaining`. Emitted asynchronously for analytics, never on the critical path.
+5. **`ClientTier`:** The subject's quota class (`ANONYMOUS`, `FREE`, `PRO`, `ENTERPRISE`) that resolves which rules apply before any counter is touched.
+
+## 7. Database Schema Design
+
+Hot-path state lives in Redis; the rule configuration — small, strongly consistent, human-edited — lives in PostgreSQL:
+
+```sql
+-- Versioned limit rules (config plane, low write volume, strong consistency)
+CREATE TABLE rate_rules (
+    rule_id            BIGINT       PRIMARY KEY,
+    subject_type        VARCHAR(16)  NOT NULL,      -- USER_TIER | API_KEY | IP | ENDPOINT
+    subject_value       VARCHAR(64)  NOT NULL,      -- 'FREE', 'key_8821', '*', '/v1/login'
+    endpoint_pattern    VARCHAR(128) NOT NULL DEFAULT '*',
+    algorithm           VARCHAR(16)  NOT NULL DEFAULT 'TOKEN_BUCKET',
+    capacity            DOUBLE PRECISION NOT NULL,  -- burst size (tokens)
+    refill_rate         DOUBLE PRECISION NOT NULL,  -- tokens per second
+    cost_weight         DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    degradation_mode    VARCHAR(12)  NOT NULL DEFAULT 'FAIL_OPEN',
+    rollout_percent     SMALLINT     NOT NULL DEFAULT 100,
+    version             BIGINT       NOT NULL,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    active              BOOLEAN      NOT NULL DEFAULT TRUE,
+    UNIQUE (subject_type, subject_value, endpoint_pattern, version)
+);
+
+-- Tier assignment for authenticated subjects
+CREATE TABLE client_tiers (
+    subject_id   BIGINT      PRIMARY KEY,
+    tier         VARCHAR(16) NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+**Why rules live in SQL and buckets live in Redis:** rules change a few times a day by humans and need audit, transactions, and unique constraints; buckets change millions of times per second and need single-digit-millisecond atomic operations. Conflating the two planes forces either a relational database to survive impossible write rates or a key-value store to fake the referential integrity that rule management demands. The runtime loads the entire rule set (a few thousand rows, a few MB) into each limiter replica's memory at startup and subscribes to a Redis Pub/Sub `rules.changed` channel for invalidation, so **no decision ever queries the config database**.
+
+## 8. API Design
+
+The limiter exposes a gRPC interface to internal services (sub-millisecond serialization, no HTTP overhead) and a small JSON admin surface:
+
+### Check Request — `Check(rpc)`
+
+**Request:**
+```json
+{
+  "subject": { "userId": "u_88213", "apiKey": "key_p_4471", "ip": "203.0.113.9" },
+  "endpoint": "/v1/search",
+  "cost": 1,
+  "idempotencyKey": "req_01J9ZK7M2"
+}
+```
+
+**Response (`allowed`):**
+```json
+{
+  "decision": "ALLOW",
+  "ruleId": "9001",
+  "remaining": 73,
+  "resetAfterMs": 4200,
+  "headers": {
+    "X-RateLimit-Limit": "100",
+    "X-RateLimit-Remaining": "73",
+    "X-RateLimit-Reset": "4"
+  }
+}
+```
+
+**Response (`denied`):**
+```json
+{
+  "decision": "DENY",
+  "ruleId": "9001",
+  "remaining": 0,
+  "retryAfterMs": 6200,
+  "headers": {
+    "X-RateLimit-Retry-After": "7"
+  }
+}
+```
+
+The calling API translates a deny into an HTTP `429 Too Many Requests` with the supplied headers; the limiter never speaks HTTP to end users directly. The `idempotencyKey` lets a client retry a *failed* limiter call without double-charging the bucket (a bounded in-memory window of recently seen keys per replica absorbs retries within `~10 seconds`).
+
+### Create Rule — `POST /v1/rules` (admin)
+
+```json
+{
+  "subjectType": "ENDPOINT",
+  "subjectValue": "/v1/login",
+  "capacity": 20,
+  "refillRate": 0.1,
+  "degradationMode": "FAIL_CLOSED",
+  "rolloutPercent": 1
+}
+```
+
+Returns `201 Created` with the assigned `ruleId` and `version`. A `PATCH /v1/rules/{ruleId}/rollout` call walks the staged rollout from `1%` to `100%` of subject traffic. Note the `FAIL_CLOSED` choice: a login endpoint is a security boundary, so when the limiter itself is unreachable, the protected API should reject rather than admit unbounded credential-stuffing traffic.
+
+### Inspect Quota — `GET /v1/quota?endpoint=/v1/search`
+
+Returns `200 OK` with the caller's current limits and remaining tokens, read from the same Redis counters (a read-only variant of the Lua script that refills without consuming).
+
+## 9. Initial Naive Architecture
+
+Day one, the simplest possible deployment: limiter logic embedded as a library in each API service, with every decision doing a `GET` then `SET` against one Redis instance.
+
+<ArchitectureDiagram
+  title="Stage 1: Embedded Library Rate Limiter with Naive GET-then-SET"
+  caption="Each API replica independently reads a counter, decides, and writes it back — a classic read-modify-write race across every concurrent request."
+>
+```mermaid
+flowchart LR
+  Clients["API Services"] --> Lib["In-Process Limiter Library"]
+  Lib -->|"GET tokens"| Redis["Single Redis"]
+  Redis -->|"value"| Lib
+  Lib -->|"Decide locally"| Lib
+  Lib -->|"SET tokens - 1"| Redis
+```
+</ArchitectureDiagram>
+
+### Stage 1 Component Responsibilities
+
+- **In-Process Limiter Library:** Loads rules from the config DB, reads the bucket with `GET`, computes refill and admission in application code, writes the bucket back with `SET`.
+- **Single Redis Instance:** Holds every bucket as a plain string key.
+
+## 10. End-to-End Request Flow
+
+Tracing the Stage 1 decision path exposes where correctness and latency go wrong:
+
+1. **Check flow:** API calls `Check` in-process -> library does `GET rl:u_88213:9001` -> computes `tokens = min(capacity, tokens + elapsed_seconds x refill_rate)` -> if `tokens >= cost`, decrements and `SET`s the new value -> returns allow/deny.
+2. **Rule load:** On first use, the library queries PostgreSQL for the matching rule; rules are cached in-process for `60 seconds`.
+
+## 11. Bottlenecks in the Initial Design
+
+Testing Stage 1 against the Section 5 numbers surfaces four fatal flaws:
+
+1. **The Read-Modify-Write Race (correctness):** Two concurrent requests both `GET tokens = 5`, both decide "allow", both `SET 4` — ten requests can pass a 5-token gate in one instant. Under `11,600` QPS with clients sharded unevenly, a single hot user's parallel requests consistently over-admit. The guarantee "capacity 100, refill 0.278/s" silently becomes "capacity ~= 100 x concurrency".
+2. **Two Network Round Trips per Decision (latency):** `GET` plus `SET` doubles the network cost; at `p99` this alone adds `4–8 ms` to every API call, blowing the `5 ms` budget before the API does any real work.
+3. **Single Redis Is a Platform-Wide SPOF (availability):** When Redis restarts, *every* API in the company simultaneously loses its limiter with no defined behavior — each embedded library version improvises its own fallback.
+4. **Hot Keys and Skewed Subjects:** One enterprise API key doing `50,000 QPS` hashes every decision to a single Redis shard's CPU, while other shards idle. Meanwhile the config DB is queried by every API replica independently.
+
+## 12. Incremental Architectural Evolution
+
+We fix each demonstrated failure in sequence, watching what changes.
+
+### Stage 2: Central Limiter Service with Atomic Lua Decisions
+
+Extract the library into a dedicated, stateless **Rate Limiter Service** behind a load balancer, and make the entire read-refill-decrement-write sequence **one atomic operation** by moving it into a Redis Lua script. Redis executes scripts single-threaded per shard, so the race disappears entirely: no two decisions for the same bucket can interleave. One round trip replaces two.
+
+<ArchitectureDiagram
+  title="Stage 2: Stateless Limiter Fleet with Atomic Lua Token Buckets"
+  caption="A dedicated service owns the decision; a Lua script makes refill-consume-write atomic inside one Redis round trip."
+>
+```mermaid
+flowchart LR
+  APIs["Platform APIs"] -->|"gRPC Check"| LB["Load Balancer"]
+  LB --> RLS1["Limiter Replica 1"]
+  LB --> RLS2["Limiter Replica 2"]
+  RLS1 -->|"EVALSHA atomic script"| Redis["Redis Cluster (consistent-hash shards)"]
+  RLS2 -->|"EVALSHA atomic script"| Redis
+  RLS1 -.->|"batched decisions"| Kafka["Kafka Usage Events"]
+  RLS2 -.-> Kafka
+  Admin["Admin / Rule Console"] -->|"CRUD + version"| RulesDB["PostgreSQL Rule Store"]
+  RulesDB -->|"full reload + pub/sub invalidation"| RLS1
+```
+</ArchitectureDiagram>
+
+**What Stage 2 solves and what still breaks:** decisions are now race-free and cost one round trip; a shared service with one codebase means one fallback policy instead of a dozen. But every decision still crosses the network to Redis; a Redis outage still stalls the entire platform; and a single enterprise key still concentrates `50,000 QPS` on one shard. Latency `p50` sits at `0.8–1.5 ms` (network-bound) — acceptable, but the blast radius is unacceptable.
+
+### Stage 3: Local Token Leases and Decision Cache
+
+Push the bucket *toward the traffic*. Each limiter replica keeps a small in-process LRU of buckets and supports two local modes:
+
+1. **Token lease:** For small-bucket subjects, the replica asks Redis for a *block* of tokens (for example, `min(50, capacity)`) in one atomic script call. The replica then serves up to `50` decisions from local memory with zero network I/O, decrementing its lease. Refund unspent tokens back to Redis on eviction or lease expiry (`PEXPIRE` on the lease key bounds the worst case). This is the same batch-allocation idea a URL shortener uses for its key pool — amortize a coordination cost over many operations.
+2. **Decision cache:** For very high-rate subjects, cache the *decision* for `10–50 ms` so a burst of `1,000` requests inside the window costs one Redis call. Bound the cache by subject so a cached "allow" can overshoot by at most `rate x window` requests.
+
+**Accuracy accounting:** a lease of `50` tokens shared across `N` replicas can theoretically admit up to `50 x N` extra requests during a refill window for a single subject. With `64` limiter replicas that is a bounded overshoot of `3,200` requests per rule per lease period — for a `1,000/hour` free-tier user, leases are capped at `min(10, remaining)` so the overshoot never exceeds `1%` of the quota. Enterprise keys get per-replica sub-buckets precisely because their quotas are large enough to absorb approximation.
+
+### Stage 4: Hot-Key Sub-Buckets and Federated Fallback
+
+An enterprise key at `50,000 QPS` still overloads whichever shard owns its bucket. The fix is **key-space splitting for known-hot subjects**: the rule engine can mark a subject `HOT`, and the limiter maps it to `K` (say, `16`) *sub-bucket* keys, each an independent token bucket holding `capacity / K` with `refill_rate / K`, assigned round-robin per request. Admission becomes approximate — a sub-bucket can empty while others still hold tokens — but the aggregate limit stays within `~10%` because refill is continuous. Shards now share the load evenly.
+
+Finally, embed the **degradation policy** in every replica as executable config: on Redis timeout or circuit-breaker trip, each rule's `degradation_mode` decides the outcome. `FAIL_OPEN` (consumer APIs) serves requests with a local conservative static cap; `FAIL_CLOSED` (login, payment, admin endpoints) rejects with `503`. Section 16 quantifies the trade.
+
+## 13. Caching Strategy
+
+- **Rule set (L1, in-process):** Every replica holds the full rule table in memory (a few MB), refreshed on `rules.changed` Pub/Sub messages and reconciled with a `60-second` poll. No decision path reads a database.
+- **Bucket leases (L1, in-process):** Local token blocks (`min(50, capacity)` tokens, `30-second` lease TTL) turn most decisions into pure memory operations. On graceful shutdown, replicas return unspent leases to Redis so capacity is not stranded.
+- **Decision cache (L1, in-process):** For `HOT` subjects, a `10–50 ms` TTL cache of the last decision absorbs microbursts; the overshoot bound is `refill_rate x TTL` per replica.
+- **Sub-bucket hot keys (L2, Redis):** `K` independent buckets spread a single subject's traffic across `K` shards. Buckets use `PEXPIRE` = `2 x capacity / refill_rate` seconds, so dormant buckets vanish and idle memory is reclaimed automatically.
+- **Negative behavior:** Denials are *not* cached aggressively — a client in a retry loop must see its `Retry-After` tick down, and caching denials would mask successful refills.
+
+## 14. Asynchronous Processing and Queues
+
+1. **Usage telemetry:** Replicas append `DecisionEvent` records to a bounded in-process buffer flushed every `200 ms` or `500` events to a Kafka topic `rls.decisions` (partitioned by `subject_hash`). The buffer is *lossy by policy*: if Kafka lags, telemetry is dropped, never the decision. Downstream consumers aggregate per-rule, per-tenant usage into an OLAP store for dashboards and abuse detection.
+2. **Anomaly detection:** A streaming consumer watches for subjects consuming above `90%` of quota persistently and emits alerts — often catching broken client retry loops before customers notice.
+3. **Lease reconciliation:** A low-priority job diffs un-returned leases after replica crashes (crashed replicas cannot refund), logging the theoretical over-admission and feeding it into quota accuracy dashboards.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Bucket partitioning:** Consistent hashing (with `1,000+` virtual nodes per physical shard) maps `hash(rule_id:subject)` to a Redis shard. Consistent hashing minimizes remapping during resharding — a scale-out from `8` to `10` shards moves only `~20%` of keys (versus nearly `100%` under naive `hash % N`), and the moved buckets rebuild from zero refill state rather than corrupting live counters. This is the same technique introduced in [Consistent Hashing](/courses/system-design/03-databases/consistent-hashing).
+- **Replication:** Each shard runs `1 primary + 1 replica` in a distinct availability zone. Replication is asynchronous — buckets are *derived* state, so losing the last few hundred milliseconds of token decrements on failover slightly over-admits but never loses the rule definition or the platform.
+- **Config plane:** PostgreSQL with synchronous-standby replication: rules are few, human-authored, and must never be lost or duplicated — the exact opposite profile of the bucket plane.
+
+## 16. Consistency Model
+
+- **Per-bucket: strongly consistent (linearizable single key).** The Lua script makes refill-consume-write atomic on the bucket's owning shard. This is the non-negotiable guarantee: concurrent requests must be serialized against one counter.
+- **Cross-replica leases: bounded eventual.** Token leases intentionally trade exact global accuracy for locality. The design contract states: *quota overshoot per subject is bounded by `lease_size x replica_count` within any lease window*, and leases are sized per rule so the bound stays under `1%` of quota for tight rules. For enterprise subjects where exactness matters commercially, rules opt out of leases (`EXACT` mode) and pay the Redis round trip per decision.
+- **Fail-open vs fail-closed:** when the counter plane is unreachable, the two modes are a deliberate CAP choice per rule. **Fail-open is AP**: the login page keeps serving users during a Redis incident at the risk of elevated abuse; **fail-closed is CP**: the protected endpoint refuses traffic until the counter plane returns, guaranteeing an attacker cannot exploit the limiter's outage. The correct answer is not one mode but a **rule-scoped policy matrix**: `FAIL_OPEN` for read-heavy consumer endpoints (a few percent over-quota is invisible), `FAIL_CLOSED` for login, payment, and admin endpoints (an outage of protection is a security incident, and those endpoints have far less traffic to lose). Local static fallback caps (for example, "deny after `200` requests/minute/replica") bound fail-open abuse without any shared state.
+
+## 17. Failure Handling and Recovery
+
+- **Limiter replica crash:** Stateless; the load balancer drains it in `5–10 seconds`. Its leases die with it — un-returned tokens are re-acquired by refill over time; the lease TTL prevents permanent capacity loss because the Redis-side bucket never stopped refilling during the lease window.
+- **Redis shard failure:** Replica promotes in `10–30 seconds`. During promotion, requests whose buckets lived on that shard fall back to per-rule degradation mode. The promotion itself must be fenced (a stale primary must not accept writes) — the distributed-locking techniques from [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks) apply to Redis sentinel failover fencing.
+- **Config database failure:** No effect on decisions — replicas keep serving the last-loaded rule set (config is *cached state*, by design), and admin changes queue up.
+- **Clock skew:** Token refill uses Redis's own `TIME` command inside the Lua script, never the limiter replica's local clock — so refill rate cannot be manipulated or skewed by replica clocks drifting.
+- **Cascade prevention:** Every replica wraps Redis calls in a circuit breaker (`~50 ms` timeout, `50%` failure threshold over `10 seconds`). Without it, a slow Redis converts the limiter from a `1 ms` component into a `50 ms` tax on literally every platform request.
+
+## 18. Security Considerations
+
+- **Tenant isolation:** One subject's traffic must not be able to flush another's counters — subjects are hashed into distinct keys, and no API exposes raw counter access.
+- **Subject spoofing:** The limiter only trusts identity assertions from the API gateway's validated `user_id`/`api_key` (mTLS between internal services), never client-supplied headers directly.
+- **Cost as a fairness primitive:** expensive endpoints (`cost = 10` or `50`) make expensive-search-abuse and pagination-scraping cost-proportional rather than request-count-proportional.
+- **Rule-change safety:** Rule edits are versioned and staged (`rollout_percent`), so an operator typo tightening `/v1/search` to `1 request/hour` is caught on `1%` of traffic before it becomes a global outage.
+- **Privacy:** IP addresses are hashed with a daily-rotating salt before being used as subject keys or logged in telemetry.
+
+## 19. Observability
+
+- **Golden signals:** `decision_latency_ms` (`p50`, `p95`, `p99`) split by path (`L1_LEASE`, `L1_CACHED`, `REDIS`); `deny_rate` per rule (a deny-rate jump to `100%` is the signature of a broken client loop or a mis-shipped rule); `redis_timeout_rate`; `circuit_breaker_state` per shard.
+- **Accuracy SLIs:** `quota_overshoot_percent` (measured from telemetry: tokens consumed minus theoretical allowance) and `lease_stranded_tokens` per replica crash.
+- **Distributed tracing:** Every propagated trace includes the `ruleId` that adjudicated it, so an API team debugging mysterious `429`s can trace a specific denial to a specific rule version in one query.
+- **Alerting:** Page if `p99 decision latency > 5 ms` for `5 minutes` (the limiter is now harming every request), if `circuit_breaker open` persists `> 1 minute`, or if `deny_rate > 80%` on any consumer rule (customers are being locked out).
+
+## 20. Trade-Offs and Alternatives
+
+<TradeOffTable
+  title="Rate Limiter Architectural Trade-Offs"
+  caption="Each counter-plane decision trades accuracy, latency, and blast radius differently."
+>
+
+| Design Dimension | Chosen Approach | Alternative Considered | Trade-Off and Justification |
+| :--- | :--- | :--- | :--- |
+| **Algorithm** | Distributed token bucket (Lua, Redis `TIME`) | Fixed window / sliding-window log | Token bucket allows controlled bursts and smooth refill in one counter; fixed windows admit `2x` at window edges; sliding-window logs cost `O(requests)` memory per subject. |
+| **Decision locality** | Local token leases + decision cache | Every decision to Redis | Leases cut Redis round trips by `~50x` and shrink the Redis blast radius, at the cost of bounded quota overshoot (`lease x replicas`). |
+| **Correctness plane** | Atomic Lua script per bucket | Application-level GET-then-SET | The Lua script is the only correct choice: read-modify-write across the network is racy at any concurrency, and races are precisely what a rate limiter exists to prevent. |
+| **Failure policy** | Per-rule fail-open / fail-closed matrix | One global policy | Security-sensitive rules get CP-style protection; consumer rules get AP-style availability — a global choice mis-serves one class or the other. |
+| **Hot keys** | `K` sub-buckets for `HOT` subjects | Single bucket, bigger shard | Sub-buckets spread load linearly across shards; exact-mode limits require waiting for round-robin refill, accepting `~10%` admission error on enormous quotas. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Production Rate Limiter Architecture"
+  caption="Platform APIs consult stateless limiter replicas that decide mostly from local leases, fall back atomically to consistent-hashed Redis shards, and stream decisions asynchronously to Kafka."
+>
+```mermaid
+flowchart LR
+  APIs["Platform APIs (gRPC clients)"] -->|"Check"| LB["Load Balancer"]
+  LB --> RLS["Stateless Limiter Fleet (Rule Cache + Lease Pool + Decision Cache + Circuit Breaker)"]
+  RLS -->|"~90% served locally"| RLS
+  RLS -->|"EVALSHA lease or single decision"| RedisCluster["Redis Cluster - 8 Shards x Primary/Replica, Consistent Hash, Sub-Bucketed Hot Keys"]
+  Admin["Rule Console"] --> RulesDB["PostgreSQL Rules (sync replica)"]
+  RulesDB -->|"pub/sub invalidation"| RLS
+  RLS -.->|"buffered DecisionEvents"| Kafka["Kafka rls.decisions"]
+  Kafka --> OLAP["Usage Analytics + Abuse Detection"]
+```
+</ArchitectureDiagram>
+
+**Verified real-world context:** Redis Labs documents the token-bucket-based `redis-cell` module and the general Lua-script pattern for atomic limiting; Stripe and GitHub have both published engineering descriptions of Redis-backed rate limiters serving API traffic at scale. The **local lease / sub-bucket architecture** here is a teaching synthesis — production platforms typically combine embedded libraries, API-gateway limits, and shared services rather than one canonical topology.
+
+## 22. Requirement Verification
+
+| Requirement | Target | How the Final Design Satisfies It |
+| :--- | :--- | :--- |
+| Decision latency | `p99 &lt;= 5 ms` | `~90%` of decisions resolve from local leases in microseconds; Redis fallback is one atomic round trip (~`1–2 ms`). |
+| Atomicity | No over-admission via races | Single-key linearizable Lua execution per bucket; leases are atomic block allocations. |
+| Availability | `99.99%` decision path | Stateless replicas across AZs, replicated Redis shards, circuit breakers, and a per-rule fail-open/fail-closed policy that degrades predictably. |
+| Config freshness | `&lt;= 30 s` | Pub/Sub invalidation plus `60-second` reconciliation poll on an in-memory rule set. |
+| Scale headroom | `10x` peak (`~580k QPS`) | Local absorption keeps Redis at `~1/10` of decision traffic; adding shards and sub-bucket counts scales linearly. |
+
+## 23. Interview Follow-Up Questions
+
+1. **How would you make limits exact for a paying enterprise client that contractually requires precision?**
+   Mark the rule `EXACT`: no leases, no decision cache — every decision is one atomic Lua round trip, giving a linearizable per-key guarantee. Then handle the throughput problem with sub-buckets: `K` exact sub-counters each refill at `rate / K`, with a thin coordination layer that refills the emptiest sub-bucket from the fullest on read. The client gets a hard aggregate cap with `~5–10%` admission noise, or a single bucket if their peak QPS fits one shard.
+2. **The limiter itself becomes a bottleneck at 10x growth — what breaks first?**
+   The Redis shard count, then the local lease pool memory. Because decisions are ~90% local, replica CPU is the real ceiling; the service is stateless, so it scales horizontally until Kafka telemetry or the load balancer caps out. The interesting failure is subtler: at extreme scale, per-replica lease overshoot grows with replica count, so `EXACT` rules or smaller leases become necessary — accuracy degrades *because* you scaled.
+3. **Why not use a sliding-window counter (two-window weighted estimate) instead of a token bucket?**
+   A sliding-window counter is cheaper than a log and smoother than a fixed window, but it cannot express burst-and-sustain quotas naturally ("100 instantly, then 0.278/sec") and it has no notion of per-request cost. Token buckets model cost as fractional tokens and refill as time — one number pair per subject covers both dimensions.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A limiter replica implements the check as a Redis GET, a local computation, then a Redis SET (no Lua). Under 200 concurrent requests for the same subject with a 100-token bucket, roughly how many requests can be admitted in one instant, and why?"
+  options={[
+    "Exactly 100, because Redis serializes commands per key",
+    "Up to roughly 100 x 200 = 20,000 in the worst case, because every concurrent request reads the same pre-decrement value and writes back a value computed from it",
+    "Exactly 1, because Redis locks the key during GET",
+    "Exactly 200, one per concurrent request regardless of bucket state",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p><code>GET</code> and <code>SET</code> are individually atomic, but the <em>sequence</em> read-modify-write is not. If all 200 requests issue their <code>GET</code> before any <code>SET</code> lands, every one of them observes <code>tokens = 100</code>, every one decides it may admit, and every one writes back some value near 99. The admitted count for that instant is therefore bounded by concurrency, not by capacity — the limit silently becomes <code>capacity x concurrent_requests</code>. The fix is not a better client; it is making the whole sequence atomic server-side (a Lua script), which is exactly why Stage 2 exists.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Redis goes down for 90 seconds. Walk through what happens to (a) a read-only search API whose rule is FAIL_OPEN with a local fallback cap of 200 requests/minute/replica, and (b) a login endpoint whose rule is FAIL_CLOSED. Which users notice, and what risk did each choice accept?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>(a) Search, FAIL_OPEN:</strong> the circuit breaker trips after a few timeouts, replicas begin admitting from the local fallback cap. Users see normal service; the accepted risk is that an abusive client could exceed its true quota by up to the local cap during the outage — a few hundred extra requests per subject, bounded and temporary.</p>
+    <p><strong>(b) Login, FAIL_CLOSED:</strong> replicas deny with <code>503</code>. Users cannot log in for the outage duration — a visible availability loss. The accepted risk is the opposite: no traffic at all, but an attacker cannot exploit the limiter outage to run an unbounded credential-stuffing attack. This is the CAP trade per rule — availability for consumer surfaces, consistency of protection for security boundaries.</p>
+    <p>A global policy would have been wrong in both directions: global fail-open exposes login; global fail-closed takes down search for a security non-event.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="advanced"
+  prompt="A free-tier user has a quota of 1,000 requests/hour (refill ~0.278 tokens/sec, capacity 100). The limiter fleet has 64 replicas, each leasing up to 50 tokens per subject bucket. Compute the worst-case over-admission for this user in one lease window, then propose a lease-size rule that keeps overshoot under 1% of the hourly quota."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Worst case with a 50-token lease:</strong> each replica can hold up to 50 un-accounted tokens, so over-admission is bounded by <code>50 x 64 = 3,200 requests</code> per lease window (plus refill), which is <code>3,200 / 1,000 = 320%</code> of the hourly quota — completely unacceptable for a tight rule.</p>
+    <p><strong>Keeping overshoot under 1%:</strong> 1% of 1,000 is 10 requests per hour across the whole fleet, so the total leased across all replicas must be at most 10 tokens — i.e., a lease size of <code>floor(10 / 64) = 0</code>. Zero is impractical (it disables leasing), so in practice you cap leases as <code>min(lease_size, remaining_quota / replica_count)</code> and accept that tight rules effectively run in EXACT mode (direct Lua calls), while loose rules — enterprise quotas of millions — lease freely. This is why lease size must be a per-rule property, never a global constant.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- A shared rate limiter turns a per-service concern into the platform's hottest path: every design choice is dominated by the `p99 &lt;= 5 ms` decision budget and the blast radius of the counter store.
+- Correctness comes from **atomicity, not application logic**: read-modify-write across the network is always racy; a Redis Lua script (or equivalent single-key atomic op) is the minimum viable correctness plane.
+- **Local token leases and decision caches** cut Redis load by ~50x and bound failure blast radius, at the cost of a per-rule-quantified accuracy overshoot.
+- **Hot enterprise keys need sub-bucket splitting** to spread one subject's traffic across shards; a single key can out-scale an entire cluster otherwise.
+- **Fail-open vs fail-closed is a per-rule CAP decision**: AP for consumer surfaces, CP-style protection for security boundaries — never one global policy.
+</KeyTakeaways>

@@ -1,0 +1,245 @@
+---
+title: "Dataflow Through Services: REST and RPC"
+description: "How services move encoded data over the network: REST's maturity and the OpenAPI ecosystem, the fundamental reasons a network call is not a function call, gRPC-style binary RPC, and how to version an API without breaking clients you do not control."
+module: "04-encoding-and-evolution"
+order: 3
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["data-encoding-formats", "schema-evolution", "scalability-and-maintainability"]
+tags: ["rest", "rpc", "grpc", "api-versioning", "microservices", "openapi"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain what a service is, how it differs from a database as an API surface, and why microservices raise the stakes on data compatibility.
+- Describe REST as a design philosophy built on HTTP's features, and how IDLs like OpenAPI and protobuf definitions document and generate service code.
+- Enumerate the specific ways a network request differs from a local function call—partial failure, the timeout blind spot, retry-induced duplicates, latency variance, and payload translation.
+- Decide between REST/JSON and gRPC-style binary RPC for a given integration, and version an evolving API without breaking clients.
+
+## Introduction
+
+Encoding formats matter only where bytes cross process boundaries, and the most engineered of all such boundaries is the **service**. A service is a server process exposing an API over the network: your backend for the mobile app, the payment gateway your checkout calls, and—in a microservices architecture—dozens of services owned by different teams calling each other. Dataflow through a service has a strict shape: the client **encodes** a request, the server **decodes** the request and **encodes** a response, the client **decodes** the response. Four translations, and every one of them is a compatibility seam of the kind we formalized in the previous lesson.
+
+This lesson covers the two dominant styles for building that boundary—REST, the philosophy that grew out of HTTP, and RPC, the older idea of making remote calls look local—and the practical engineering of keeping the boundary evolvable: frameworks, IDLs, load balancing and discovery, and API versioning. If you want a networking-first treatment of HTTP itself, read the companion lesson on REST APIs at `/courses/system-design/02-networking/rest-apis`; here we focus on the data-encoding and evolution consequences.
+
+## The Problem Before the Solution
+
+An e-commerce company decomposes its monolith into services: catalog, cart, checkout, inventory. Each team ships weekly. Six months in, painful patterns emerge:
+
+1. The inventory team renames a JSON field from `qty` to `quantity`. The checkout service—written by another team, deployed on another schedule—starts reading `undefined`. Nothing failed at compile time because JSON responses are schema-free; the failure was at 2 a.m. in production.
+2. The cart team's service becomes overloaded. Callers retry after 2 seconds—directly into a service that is already saturated, amplifying the load. Worse, some "failed" calls had actually succeeded; the retries double-charged a handful of gift cards, because charge and response were not atomic.
+3. A new intern, told to "just call the inventory service like a local function," writes code that blocks a request-handling thread for 30 seconds waiting for a reply that will never come, cascading thread exhaustion through the caller.
+
+All three incidents come from treating the network as if it were a function call. The formats from earlier lessons are necessary, but not sufficient: the *style of communication* must acknowledge the network's failure modes. That is what REST's maturity and modern RPC frameworks both attempt.
+
+## First-Principles Explanation
+
+### Services are encapsulated APIs, not databases
+
+A service resembles a database—clients submit and query data—but with a crucial restriction: where a database accepts arbitrary queries, a service exposes an **application-specific API** whose inputs and outputs are predetermined by business logic. This restriction is the point. Encapsulation lets the service enforce fine-grained rules about what clients can do, which is exactly what a microservices architecture needs: each service owned by one team, released frequently, **without coordinating with other teams**. That last phrase is the compatibility requirement in disguise—independent deployability is only possible if the request/response encodings remain compatible across versions, as we established in the schema evolution lesson.
+
+### REST: a philosophy, not a protocol
+
+REST is not a protocol but a design philosophy layered on HTTP's existing features: **URLs identify resources**, HTTP methods carry verb semantics, and built-in mechanisms handle **cache control, authentication, and content-type negotiation**. An API built this way is called RESTful. Its maturity shows up in the ecosystem: every mainstream language has HTTP tooling, you can exercise any endpoint with `curl` or a browser, and caches, proxies, load balancers, and monitoring all speak HTTP natively. REST's quiet genius, relevant to this module, is that it does *not* pretend a network transfer is a function call—it keeps the network visible.
+
+REST's history is also a story about RPC's failure: the previous generation of enterprise technologies—SOAP with the WS-* stack, CORBA, DCOM, Java RMI—tried to make remote calls look like local objects, and their complexity and compatibility failures (CORBA explicitly lacked backward/forward compatibility guarantees) pushed the industry toward the simpler, more honest style.
+
+### Describing services: OpenAPI and protobuf IDLs
+
+To call a service, a client must know which endpoints exist and what data shapes to send and expect. Modern practice is to write that contract in an **interface definition language**:
+
+- **OpenAPI** (formerly Swagger) describes REST endpoints, parameters, and JSON models in YAML or JSON—endpoints, documentation, versioning, and response schemas in one file.
+- **Protocol Buffers** serve as the IDL for gRPC services, with the schema machinery from the first lesson of this module doing double duty for both transport payloads and evolution rules.
+
+From these definitions, tooling generates **client SDKs, server stubs, documentation, and compatibility checks**. Frameworks differ on direction: FastAPI generates an OpenAPI spec *from* server code; gRPC generates server scaffolding *from* the service definition. Either way, the IDL becomes the machine-checkable documentation that the `qty` incident lacked.
+
+### Why a network request is not a function call
+
+The RPC dream—**location transparency**, making a remote call indistinguishable from a local one—is fundamentally flawed. Enumerate the differences and they keep paying rent in production postmortems:
+
+- **Unpredictable failure.** A local call succeeds or fails based on your parameters. A network request can be lost, delayed, or dropped because of events entirely outside your control. Retries are mandatory, and with retries come new semantics a local call never had.
+- **The timeout blind spot.** A local call returns, throws, or hangs. A network request has a fourth outcome: it returns with **no result at all** (a timeout), and you genuinely do not know whether the request was processed. This is not an edge case; it is a routine state you must design for.
+- **Retry-induced duplicates.** If the request got through and only the response was lost, a retry executes the action **twice**. Local calls have no analogous hazard. Unless the operation is **idempotent** (naturally repeatable) or deduplicated via request IDs, retries corrupt state—this is how gift cards got double-charged.
+- **Wildly variable latency.** A local call's duration is roughly constant. A network call may take under a millisecond at best and many seconds under congestion or overload—doing *exactly the same work*. Callers must set timeouts sized for the tail, not the median.
+- **Payload encoding.** Locally you pass pointers; remotely every argument must be encoded into bytes. Cheap for small immutable values, painful for large or mutable objects.
+- **Cross-language type translation.** Client and server may be in different languages, and the RPC framework must translate types between them—recall JSON's `2^53` integer problem, which is exactly this hazard in miniature.
+
+The conclusion is not "never use RPC" but "never pretend remote is local." A well-designed remote API *advertises* its network nature: futures/promises for asynchronous failure, explicit timeouts, idempotency keys, and streaming.
+
+### gRPC: binary RPC done with eyes open
+
+The modern RPC generation—gRPC is the flagship—keeps RPC's ergonomic goal while dropping the pretense. gRPC defines services in protobuf IDL, transmits **compact protobuf-encoded payloads over HTTP/2**, and supports four call shapes, including **streams**: a call may carry a series of messages in either or both directions, not just one request and one response. Generated stubs in many languages give compile-time type checking from the same schema that guarantees evolution.
+
+Where does it win? Internal, high-traffic, service-to-service calls where you control both ends: smaller payloads than JSON, faster parsing, strict schemas, and streaming for long-lived exchanges. Where does REST win? Public APIs and cross-organization integration—debuggable with `curl`, supported by every cache and firewall on earth, tolerant of polyglot clients.
+
+### Finding and spreading traffic
+
+Services also need plumbing around them. **Load balancers** spread requests across many instances of a service—hardware appliances, software proxies such as NGINX or HAProxy, or DNS with multiple addresses per name (with the caveat that DNS caching serves stale endpoints in fast-moving deployments). **Service discovery** systems (etcd- or ZooKeeper-backed registries) let instances register host, port, and metadata, and clients fetch live endpoint lists—necessary in environments where instances come and go constantly. **Service meshes** push that logic into sidecar proxies beside every workload, handling TLS and observability uniformly; Kubernetes operators commonly reach for Istio or Linkerd when the operational appetite supports it. For a deeper treatment, see the request routing lesson in the sharding module of this course.
+
+### Versioning APIs without breaking clients
+
+Service compatibility has one saving simplification versus databases: you can usually **update all servers first and all clients second**. So requests need only **backward compatibility** (new servers understand old requests) and responses only **forward compatibility** (old clients ignore new response fields)—the encoding's own rules then do the rest: gRPC evolves under protobuf's tag rules; REST/JSON tolerates added optional parameters and added response fields.
+
+But when you *must* break compatibility—remove a field, change a semantic—clients you do not control cannot be forced to upgrade. The options, in increasing sophistication:
+
+1. **Version in the URL** (`/v2/orders`): simple, explicit, coarse; old versions live alongside new ones, sometimes for years.
+2. **Version in a header** (HTTP `Accept` with a media-type or a custom `API-Version` header): keeps URLs stable, but invisible in casual debugging.
+3. **Server-side pinned versions per client**: for API-keyed clients, store each client's requested version server-side and let clients upgrade through an admin interface—Stripe's approach, which trades indefinite maintenance of old behaviors for never breaking integrations.
+
+There is no industry-wide agreement on the one true scheme. What matters is that a *breaking* change is treated as launching a new API surface while the old one keeps its contract, and that both surfaces share the schema-checking discipline of the previous lesson.
+
+## Practical Worked Examples
+
+<Calculation title="Timeout and Retry Budget for a Checkout Call" summary="Sizing timeouts for the tail, and counting the duplicate risk retries create">
+Chain: checkout service calls inventory service; median call latency
+100 ms, p99 latency 800 ms.
+
+Timeout sizing:
+  If checkout sets timeout = 300 ms (3x median), then under load,
+  roughly 1% of calls (the p99 tail) still exceed 300 ms -> aborted at
+  the caller even though many would have completed at 800 ms.
+  If timeout = 1,000 ms (above p99), fewer than 0.1% of healthy calls
+  are aborted early, but a fully dead inventory service now holds each
+  caller thread for 1 s before failing.
+
+Retry math with timeout 300 ms, 1 retry:
+  Worst-case time per logical call = 300 + 300 = 600 ms.
+  If 1% of requests time out and are retried:
+    - Requests doubled for 1% of traffic -> +1% extra load on inventory.
+    - Suppose half the timeouts were "response lost, request succeeded":
+      0.5% of operations execute TWICE.
+      On 10,000,000 orders/day, that is 50,000 duplicate executions/day
+      unless every operation is idempotent or deduplicated by request ID.
+
+Design consequence: make charge/refund endpoints idempotent with
+client-supplied idempotency keys, so the retry deduplicates server-side.
+</Calculation>
+
+<WorkedExample title="One endpoint, two evolutions: safe vs breaking">
+Safe (no version bump): adding the optional `giftWrap` boolean request parameter—old clients never send it; the server defaults it. Adding a `loyaltyPoints` field to the response—old clients using JSON ignore it; clients using OpenAPI-generated models may need a regen, but nothing breaks at runtime.
+
+Breaking (needs a new version surface): changing `qty` from integer to an object `{ordered, reserved}`—old clients decode a wrong-typed value; renaming `quantity`; making a previously optional parameter required. Each of these changes what an old client's request *means*, which is precisely what compatibility rules forbid. Ship them under a v2 path or a pinned per-client version while v1 keeps its contract.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+A team moves a checkout-to-inventory integration from "JSON by convention" to a governed service contract:
+
+1. **Define the contract.** Write the service definition first: OpenAPI YAML (REST) or protobuf service (gRPC). Decide verbs, URLs, error codes, pagination, and idempotency semantics before writing handlers.
+2. **Generate, do not hand-write, the shapes.** Client SDKs and server models come from the definition; the `qty`-rename class of failure now breaks a build, not production.
+3. **Wire the plumbing.** Deploy behind a load balancer; register instances with a discovery system; set health checks so dead instances leave rotation automatically.
+4. **Set timeouts and retries at the framework level, with idempotency.** Timeouts above p99, bounded retries with jitter, and idempotency keys on mutating endpoints so the retry blind spot cannot double-execute.
+5. **Evolve compatibly.** Add optional parameters and response fields freely; run schema-compatibility checks in CI as in the previous lesson.
+6. **Break deliberately, when unavoidable.** Launch the new version as a separate surface, migrate willing clients, and keep the old contract until telemetry shows it unused—then retire it.
+
+```mermaid
+sequenceDiagram
+  participant C as Checkout client
+  participant S as Inventory server
+  C->>S: encode request (JSON or protobuf bytes)
+  S->>S: decode request, run business logic
+  Note over C,S: Network may lose request OR response
+  S-->>C: 200 OK with encoded response
+  C->>C: decode response
+  C->>S: timeout, no verdict: retry with SAME idempotency key
+  S->>S: dedupe by key, return stored result
+  Note over C,S: Duplicate execution prevented by design, not by luck
+```
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="REST and gRPC solve the same problem—governed dataflow between services—with different assumptions about who the client is."
+  headers={["Dimension", "REST over JSON", "gRPC (protobuf over HTTP/2)"]}
+  rows={[
+    ["Payload size and parse speed", "Larger, slower textual payloads (or JSON-as-bytes with a schema registry)", "Compact binary protobuf; fast encode/decode"],
+    ["Tooling and debugging", "curl, browsers, every cache/proxy/firewall, huge ecosystem", "Needs grpcurl-style tools or generated clients; binary payloads not eyeballable"],
+    ["Contract enforcement", "OpenAPI optional and often absent in practice; JSON is schema-free", "Schema mandatory; compile-time type checking via generated stubs"],
+    ["Streaming", "Possible via SSE/chunked responses, less uniform", "First-class bidirectional streams in the IDL"],
+    ["Best fit", "Public APIs, cross-organization integration, quick experimentation", "Internal high-traffic service-to-service calls, polyglot orgs, low-latency paths"],
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **gRPC** was developed at Google (where every service speaks protobuf internally) and open-sourced in 2015; it is now a CNCF project and the default internal RPC at many companies.
+- **Stripe's API versioning** (verified in their engineering publications) pins each API key to a version server-side, letting customers upgrade on their own schedule—an operationalization of "never break clients you do not control."
+- **FastAPI, Spring Boot, and gRPC** represent the two IDL directions: frameworks that generate OpenAPI from code, and gRPC's definition-first scaffolding—both now routinely run compatibility checks on contract changes.
+- **CORBA's collapse** is the cautionary tale of the older RPC generation: a standard so complex that interoperability between vendors failed, with no backward/forward compatibility discipline—the vacuum REST eventually filled for public APIs.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Treating a remote call as a local function call">
+The single most expensive mistake in service design. Local calls do not time out without a verdict, do not need retries, cannot execute twice, and take predictable time. Every one of those differences must show up in your code: explicit timeouts, bounded retries, idempotency keys, and failure states that distinguish "failed" from "unknown."
+</Warning>
+
+<Warning title="Infinite or naive retry loops">
+Retrying without a cap, without jitter, and against a non-idempotent endpoint converts a transient blip into a self-inflicted outage plus duplicate side effects. Retries are load multipliers aimed at whatever is already struggling.
+</Warning>
+
+- **Adding a required request parameter "because the server needs it":** every deployed client that does not send it now fails. Add parameters as optional-with-default, or version the endpoint.
+- **Believing location transparency is achievable:** the actor model (next lessons) gets closer by assuming message loss even locally, but for RPC the honest position is that remote calls are a different beast, and frameworks should make the difference visible rather than hidden.
+
+## Failure Scenarios
+
+1. **Retry storm amplifies an outage.** A downstream service slows to 2-second responses; callers' 1-second timeouts fire and retry, doubling traffic into the struggling service until it collapses entirely. *Detection:* dashboards correlating caller retry rates with downstream latency; alert on retry ratio, not just error rate. *Recovery:* capped retries with exponential backoff and jitter, circuit breakers that shed load, and timeouts above p99 so borderline-slow responses are not aborted and retried.
+2. **The blind-spot duplicate.** A charge request times out; the caller retries; both requests execute because the gateway processed the first one slowly. *Detection:* reconciliation reports showing duplicated charges with identical logical order IDs. *Recovery:* client-generated idempotency keys stored with the operation, so the retry returns the original result instead of executing again.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A gRPC client times out waiting for a response, retries with the same request, and receives a success on the second attempt. Which statement about the first attempt is correct?"
+  options={[
+    "The first attempt certainly did not execute, since no response arrived",
+    "The first attempt may have executed fully; the response may simply have been lost or delayed, so the retry may have caused a duplicate side effect",
+    "gRPC guarantees at-most-once execution of retried unary calls",
+    "The timeout proves the server crashed before processing",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct: B.</strong> The timeout is a client-side verdict about the <em>response</em>, not evidence about what the server did. The request may have arrived and executed, with the response lost or delayed past the deadline. This is the fundamental blind spot of distributed calls with no local equivalent. gRPC transports messages; it does not dedupe application-level side effects. The only defenses are idempotent operations or explicit deduplication—idempotency keys that make the retry return the first attempt's stored result.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your company runs 40 internal microservices and is deciding between REST/JSON with OpenAPI definitions and gRPC with protobuf for all service-to-service communication. The platform team argues for gRPC; the public-integrations team argues for REST. What is a sound resolution, and what must be true of the gRPC schemas either way?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Resolution: use both, split by boundary.</strong> Internal, high-volume, low-latency calls between services you control benefit from gRPC: compact payloads, mandatory schemas, generated type-checked stubs, and streaming. Public and cross-organization APIs should stay REST: it is debuggable with curl, universally tooled, and tolerant of unknown clients. Many real systems expose a REST/gRPC gateway exactly for this reason.</p>
+    <p><strong>Either way, gRPC schemas must obey protobuf evolution rules:</strong> new fields optional with fresh tag numbers, deleted tags reserved forever, no type changes that truncate. The independent-deployability of microservices depends on those rules, and CI should run schema-compatibility checks on every definition change—internal does not mean "we can coordinate deploys," because rolling upgrades still mix versions.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Why can services assume 'servers upgrade first, clients second' when databases cannot, and what does that assumption let you drop?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A service owner controls the deploy order of their fleet: roll out all server instances first, then clients. A database cannot enforce write order across its contents—old and new code read and write the same rows concurrently during a rolling upgrade, so both compatibility directions are always needed.</p>
+    <p>The ordering lets services drop one hard direction: requests need only <strong>backward compatibility</strong> (new servers must understand old clients' requests) and responses only <strong>forward compatibility</strong> (old clients must ignore new response fields). What it never lets you drop is the <em>forward</em> compatibility of responses when clients are outside your control—mobile apps and third-party integrations upgrade on their own schedule, which is why public APIs often maintain old versions for years.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "A service exposes an application-specific API (unlike a database's arbitrary queries); microservice independence is purchased with request/response compatibility.",
+    "REST is a philosophy built on HTTP features—URLs as resource identity, native caching, negotiation, and ubiquitous tooling—which is why it dominates public and cross-organization APIs.",
+    "A network call is not a function call: partial failure, timeout-with-no-verdict, retry-induced duplicates, latency variance, payload encoding, and cross-language type translation have no local equivalents.",
+    "gRPC keeps RPC's ergonomics without location-transparency pretense: protobuf IDL, binary payloads over HTTP/2, generated type-checked stubs, and first-class streaming.",
+    "IDLs (OpenAPI, protobuf) make contracts machine-checkable: generated clients, docs, and compatibility checks replace convention and prevent silent field-rename outages.",
+    "Version breaking changes deliberately: URL versions, Accept-header versions, or per-client pinned versions—never force clients you do not control to upgrade on your schedule.",
+  ]}
+/>

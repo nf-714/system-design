@@ -1,0 +1,418 @@
+---
+title: "Abuse Prevention: Bots, Stuffing, Spam, and Progressive Friction"
+description: "Detect and stop platform abuse—scraping, credential stuffing, spam, and bot traffic—using signal collection, device fingerprinting basics, anomaly scoring, and a progressive friction ladder, and learn when to block versus throttle."
+module: "07-security-reliability"
+order: 6
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["load-balancers", "rate-limiting", "authentication-and-authorization", "api-security"]
+tags: ["abuse-prevention", "bots", "credential-stuffing", "scraping", "spam", "captcha", "device-fingerprinting", "anomaly-detection", "step-up-auth", "security"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Classify the four dominant abuse patterns—**scraping, credential stuffing, spam, and automation of sensitive business flows**—and explain why they exploit intended functionality rather than bugs.
+- Collect **abuse signals**: network reputation, velocity features, behavioral markers, and the basics of **device fingerprinting**, with an honest account of what each signal can and cannot prove.
+- Combine signals into an **anomaly score** and understand the precision/recall economics that decide thresholds.
+- Design a **progressive friction ladder**—shadow throttling, CAPTCHA, step-up authentication, hard block—matched to the cost of false positives.
+- Decide **when to block versus throttle**, and why soft, unannounced friction usually beats loud rejection.
+
+## Introduction
+
+The API security lesson (`/courses/system-design/07-security-reliability/api-security`) ended with a limitation: rate limiting makes abuse *slow and visible*, but it does not stop it. A scraper happy to run for a week, a credential stuffer with a botnet, and a spammer with a queue of accounts all pass rate limits eventually. This lesson is about the layer that actually stops them: **abuse prevention**—the discipline of distinguishing automated or scaled misuse from legitimate heavy usage, and making the misuse uneconomical without punishing real users.
+
+Abuse is categorically different from a security *bug*. Nothing is broken: the attacker uses features exactly as built—login, search, signup, checkout—from real accounts, over TLS, within your rate limits. The three hard problems follow from that:
+
+1. **Detection is statistical.** No single request is provably abusive. You are looking for patterns across many requests—velocity, coordination, and device/network markers—so every decision carries false-positive and false-negative risk.
+2. **The adversary adapts.** Block an IP range, the attacker moves to residential proxies. Add a CAPTCHA, they buy a solving farm. Unlike a bug fix, a defense is not "done"—it starts an arms race, so defenses must be layered and evolving.
+3. **False positives are product incidents.** Every wrongly blocked customer is a support ticket, a churn risk, and a social-media review. The cost of a false positive is paid immediately and publicly; the cost of a false negative (one more scraped page, one more stuffed account) is diffuse and private. That asymmetry shapes everything downstream.
+
+## The Problem Before the Solution
+
+"Ticketwave," a marketplace for event tickets, has grown to `30` million monthly users. Its core business invariants—tickets go to humans at fair prices, sellers' catalogs are not clonable, accounts belong to their owners—are under attack from four directions:
+
+1. **Scraping.** A competitor prices against Ticketwave, so a scraping operation mirrors the entire catalog—`5` million event pages, refreshed twice daily—through a rotating pool of residential proxy IPs, each staying politely under the per-IP rate limit of `100` requests/minute. Nothing about any single request looks wrong. The business loses its pricing edge, and catalog pages serve bots over humans during on-sales.
+2. **Credential stuffing.** A breach at an unrelated retailer leaks `8` million email/password pairs; `3` million of those emails belong to Ticketwave accounts, and history says `1.5%` of affected users reused the breached password. The attacker scripts the login endpoint from thousands of IPs. Ticketwave's authentication is excellent—Argon2id, MFA available, rotating refresh tokens (per `/courses/system-design/07-security-reliability/sessions-jwt-and-oauth`)—but none of that stops an attacker who *knows the correct password*.
+3. **Spam and fake accounts.** Free-tier account creation is automated at scale to seed fraudulent seller listings, review-bomb specific events, and farm signup promo codes. Each new account passes email verification (the fraudster controls mailboxes via plus-addressing and disposable domains), so email checks alone stop nothing.
+4. **Checkout automation ("scalper bots").** For a high-demand concert, automated buyers sweep the on-sale inventory faster than humans can type. Unlike the scraping case, the requests are *writes*—they consume inventory, so the damage is immediate and physical.
+
+Ticketwave's first response—classic and wrong—is blunt: block any IP with more than `200` requests/day, lock any account after `5` failed logins, and CAPTCHA every signup. The consequences are worse than the disease: a national mobile carrier's carrier-grade NAT puts `50,000` legitimate users behind a handful of IPs (all blocked), the login lockout becomes a denial-of-service tool that lets anyone lock anyone out of their account, and signup conversion collapses `40%` under always-on CAPTCHA. The lesson: abuse defense is a *product engineering* problem with economic trade-offs, not a firewall rule.
+
+## First-Principles Explanation
+
+### 1. The Abuse Taxonomy and What Each Attacker Values
+
+Each abuse pattern has a distinct objective, and defense economics differ accordingly:
+
+- **Scrapers** want your *data* at high volume. Their cost is bandwidth and proxies; their tolerance for slowness is high (they run for days), so throttling alone barely deters them—but serving them *stale or degraded* data costs them accuracy without costing you a hard block's false positives.
+- **Credential stuffers** want *account access*. They are throughput-bound and password-hit-rate-bound; every added second per attempt multiplies their cost, and any challenge that fires before the password check saves you an Argon2id verification (see the login-pool sizing in `/courses/system-design/07-security-reliability/authentication-and-authorization`).
+- **Spammers** want *cheap distribution* (free accounts, free listings, promo codes). Their constraint is the cost of creating a usable account. Raising that cost—device reputation, SMS or payment verification, delayed feature access—is the entire game.
+- **Business-flow bots** (scalpers, inventory sweepers, bonus hunters) want to *win a race*. Latency added to the flow is fatal to them, which is why purchase queues with randomized entry times and per-flow friction work so well here.
+
+Note the asymmetry: legitimate users tolerate a one-time friction cost (a CAPTCHA at signup, an OTP on a new device) far better than a per-request cost. Good abuse design charges friction *once, at the moment of risk*—new device, new account, anomalous behavior—not on every request.
+
+### 2. Signals: What You Can Measure
+
+Abuse detection combines four signal families. None is conclusive alone; scoring comes from their combination.
+
+- **Network signals.** IP reputation (datacenter ASN vs. residential ISP, known proxy or VPN exit lists, prior abuse history on that IP), ASN concentration (a "user population" that is 95% one hosting provider is not a user population), and geolocation vs. account profile mismatches (a login from a new country on a 6-month-old session pattern). Crucial caveat: IP is the *weakest* durable identity on the modern internet—carrier-grade NAT shares one IP across thousands of legitimate mobile users, while residential-proxy services rent genuine household IPs to attackers by the minute.
+- **Velocity features.** Counters over sliding windows, keyed by whatever identity you have: requests per account per minute, failed logins per account, distinct accounts attempted per IP, accounts created per device, or bidding attempts per second per session. Velocity is the cheapest strong signal because the abuse lesson's core truth is *coordination at scale*: a single human cannot try 40 logins a minute, but a botnet can keep each IP at 2 attempts and still deliver thousands. That is why per-account velocity ("40 failed logins for *this* account today") catches distributed attacks that per-IP limits miss.
+- **Behavioral markers.** Automation leaks through timing and content entropy: perfectly consistent 500 ms intervals between keystrokes, form submissions with impossible human fill times (a 12-field form "completed" in 300 ms), search queries with dictionary-sweep patterns (`aaa`, `aab`, `aac`), zero time between page load and click, and input distributions that never match human text. Humans are noisy; scripts are suspiciously clean.
+- **Device and client fingerprinting.** Collect stable-ish attributes from the client—browser user agent and its full header set, screen and window dimensions, installed fonts and canvas rendering output (in browsers), and the TLS handshake fingerprint (the cipher-suite and extension ordering a client library presents, tracked under names like JA3/JA4). Bundle them into a hash: the same headless Chrome instance presents nearly the same fingerprint across IPs, so a thousand rotating proxy IPs still collapse to one recognizable device. Two honest caveats: fingerprints are *probabilistic*, not identities (two stock iPhones of the same model genuinely look alike, which is why fingerprint matches alone should trigger friction, never bans), and fingerprints churn with browser updates—treat them as one signal into a score, not a ground truth. Privacy is a further constraint: in many jurisdictions device fingerprinting is regulated alongside cookies (the EU's ePrivacy framework treats it as consent-requiring tracking), so feature scope and disclosure are legal decisions, not just technical ones.
+
+### 3. Scoring: Rules, Models, and the Threshold You Choose
+
+Signals combine into a **risk score** per request or per session. Production systems typically layer both mechanisms:
+
+- **Deterministic rules** for the highest-confidence patterns: "more than 50 failed logins for one account in 10 minutes" or "one device fingerprint created 20 accounts today." Rules are explainable, tunable by humans during an active attack, and easy to alert on—but attackers can probe their boundaries (an attacker who finds your 50-attempt threshold simply stops at 49).
+- **Statistical/ML models** for the gray zone: a classifier (gradient-boosted trees or similar) trained on features—velocity, reputation, fingerprint age, account age, time-of-day, past behavior of that account—outputting a risk score. Models generalize past rules and are harder to reverse-engineer, but they need labeled feedback, they drift as the adversary adapts, and their decisions are harder to explain to a wrongly-blocked customer.
+
+The threshold question is where security meets product economics. Every threshold splits errors into two types with wildly different costs: **false negatives** (a stuffed account, a scraped page) are diffuse, invisible, and borne by the business; **false positives** (a locked-out real customer mid-checkout) are immediate, personal, and loud. The design consequence appears throughout this lesson: put *high-confidence, low-false-positive* signals behind the harsh actions and put everything else behind *cheap, reversible* friction.
+
+### 4. The Progressive Friction Ladder
+
+The core technique: instead of a binary allow/block, escalate friction in proportion to risk, starting from actions the user never notices:
+
+1. **Tier 0 — Shadow throttle (invisible).** Suspected scrapers receive responses at reduced rates (add latency, cap page depth) and, if the risk is about *data*, degraded content (cached snapshots rather than live inventory, images with watermarks). The client sees a "slow day," not a block. Because the attacker cannot easily distinguish throttling from ordinary variance, this defense is quiet and long-lasting.
+2. **Tier 1 — Soft challenge.** Risky flows get an interstitial: a CAPTCHA (reCAPTCHA/hCaptcha-style) or a "confirm you're human" interaction. This is the workhorse tier: a one-time cost for legitimate users (a few seconds), a per-attempt cost for attackers. Be realistic about its ceiling: commercial CAPTCHA-solving services advertise rates on the order of a dollar or two per thousand solves, so CAPTCHA *raises attacker cost*—it does not stop determined attackers.
+3. **Tier 2 — Step-up authentication.** For authenticated flows with elevated risk (a login from a new device or geography, a password change, an unusual money movement), require a second factor—OTP to the account's verified contact, WebAuthn/passkey, or re-authentication. Step-up is the strongest user-friendly defense for account takeover because it defeats an attacker who has the correct password (the credential-stuffing reality) using a factor they do not possess. The mechanics and sizing of MFA belong to `/courses/system-design/07-security-reliability/authentication-and-authorization`.
+4. **Tier 3 — Quarantine and review.** Instead of an outright block, put suspicious objects into a gray state: listings held for moderation, payouts delayed, accounts limited to read-only pending review. Gray states absorb false positives gracefully—wrongly suspected users get an appeal path, not a wall.
+5. **Tier 4 — Hard block.** Reserve for high-confidence, low-ambiguity signals: known-abuse IPs combined with matching device and behavior signals, confirmed fraud, legal takedowns. A hard block is a strong, loud move: it protects the platform, but it tells the attacker exactly which signal caught them and invites retaliation or adaptation.
+
+The ladder's ordering is not arbitrary: each tier's false-positive cost rises about an order of magnitude over the previous one. Shadow throttling costs nothing the user can name; a CAPTCHA costs seconds; step-up costs minutes and abandonment; a block can cost a customer.
+
+### 5. Block Versus Throttle: The Decision Framework
+
+When a request scores as risky, choose among the tiers using three factors:
+
+- **Confidence.** How many independent signals agree? A datacenter ASN *plus* a fingerprint seen on 20 new accounts *plus* 500 rpm velocity is high-confidence abuse; any one alone is not. Rule of thumb: blocks require multiple independent signals or a deterministic pattern; single weak signals get soft friction.
+- **Value at stake.** A read of a public page risks pennies—a throttle suffices. A password check risks the whole account—step-up early. A purchase or payout risks real money and inventory—quarantine and review.
+- **Reversibility for the user.** If wrongly applied, can the user self-recover (solve a CAPTCHA, confirm an OTP, appeal a gray state)? Prefer the cheapest intervention the user can undo.
+
+Two subtleties separate experienced teams from naive ones. First, **don't teach the attacker**: a `403 Forbidden` with "blocked for suspicious activity" confirms detection and its trigger; a 200 with degraded content, or a generic throttle, reveals nothing. Keep defense responses indistinguishable from ordinary system behavior. Second, **avoid self-inflicted denial of service**: hard account lockouts after failed logins let any attacker lock any known email out of their account (a bug class the authentication lesson warns about). Prefer progressive delays and step-up to lockouts for the *account*, and reserve blocks for the *session or device*. The abuse-prevention sibling lesson on secrets (`/courses/system-design/07-security-reliability/secrets-management`) shows the same principle from the other side: automated, bounded responses beat manual, emergency ones.
+
+### 6. Closing the Loop: Measurement and Feedback
+
+A defense you do not measure is a defense you cannot tune. Three feedback loops are mandatory:
+
+- **Defense-layer metrics:** per-tier fire rates (what fraction of traffic gets CAPTCHA, step-up, blocked), false-positive reports and appeals (and their overturn rate—your only ground-truth measurement of precision), and attack-throughput before/after each new defense. These are ordinary time-series metrics, per `/courses/system-design/07-security-reliability/metrics`.
+- **Signal health:** fingerprint-match rates that spike after a browser update (a sign your feature set churned), reputation-list precision decay, model score drift. Signals rot silently; monitor them like any dependency.
+- **Adversary testing:** probe your own defenses the way an attacker would (bounded red-team exercises), and treat a successful bypass as an incident in its own right. Assume thresholds are being probed—rotate and randomize them (e.g., jitter rate limits slightly per key) so a prober cannot learn exact boundaries.
+
+## Practical Worked Examples
+
+Quantify the credential-stuffing funnel against a layered defense, then work the false-positive economics of a block-versus-throttle decision.
+
+<Calculation title="Credential-Stuffing Funnel Against a Four-Layer Defense" summary="45,000 expected account takeovers fall to ~10,300, and the attacker pays for CAPTCHA farms and proxy fleets">
+Baseline (no defenses):
+- Leaked pairs: 8,000,000; matching Ticketwave emails: 3,000,000
+- Password-reuse rate: 1.5% -> 3,000,000 x 0.015 = 45,000 expected ATOs
+
+Layer 1 — IP reputation + edge rate limits (per the rate-limiting lesson):
+- 60% of attempts come from flagged datacenter/proxy ASNs and are
+  dropped BEFORE the password check (0 attempts x 0 reuse = 0 ATOs
+  from this share; also saves Argon2id CPU per dropped attempt).
+- Remaining attempts: 3,000,000 x 0.40 = 1,200,000
+
+Layer 2 — Risk scoring + CAPTCHA challenge:
+- 90% of the scripted remainder is flagged as high-risk and challenged.
+- Attacker uses a solving farm at 95% pass rate, ~$2 per 1,000 solves:
+  challenged = 1,200,000 x 0.90 = 1,080,000
+  farm cost = 1,080,000 x 0.95 = 1,026,000 solves x $0.002 = $2,052
+  (cheap — which is why CAPTCHA is a cost layer, not a stop layer)
+- Unflagged (false negatives of scoring): 1,200,000 x 0.10 = 120,000
+- Total attempts reaching the password check:
+  1,026,000 + 120,000 = 1,146,000
+
+Layer 3 — Password check outcomes:
+- Correct passwords among survivors: 1,146,000 x 0.015 = 17,190
+
+Layer 4 — Step-up authentication on risky logins:
+- MFA/step-up is active or enforced on 40% of accounts:
+  survivors on protected accounts: 17,190 x 0.40 = 6,876 -> blocked
+  residual ATOs: 17,190 x 0.60 = 10,314
+
+Summary: 45,000 -> ~10,300 expected ATOs (77% reduction) before any
+post-login behavioral detection (velocity checks on the hijacked
+session — which catch the remainder: see the failure scenarios).
+Attacker cost went from 'one script' to proxy fleet + $2k of CAPTCHA
+solves + slowed throughput; each layer made the next layer cheaper.
+</Calculation>
+
+Next, the false-positive economics that decide where the block/throttle line sits:
+
+<Calculation title="Block-vs-Throttle False-Positive Economics on Login Protection" summary="Hard-blocking a 1.2% flagged slice of 12M daily logins costs about $61k/day in support and churn — throttling costs a tenth of that">
+Scenario:
+- Daily login attempts: 12,000,000
+- Risk classifier flags 1.2% as suspicious: 144,000/day
+- True abuse among flagged (precision): 15% -> 21,600 abuse, 122,400
+  legitimate users flagged
+- Legitimate-flagged behavior: 5% contact support at $10 per ticket;
+  20% of contacts churn permanently
+
+Plan A — Hard block all flagged traffic:
+- Support tickets: 122,400 x 0.05 = 6,120/day
+- Support cost: 6,120 x $10 = $61,200/day
+- Churned users: 6,120 x 0.20 = 1,224/day — permanently lost accounts
+- Prevented: 21,600 abuse attempts/day (some share would have
+  succeeded at, say, a 0.1% ATO rate = ~22 ATOs/day, each costing an
+  incident-bundled expected ~$500 in fraud and remediation = $11k/day)
+
+Plan B — Tiered response to the same flagged traffic:
+- High-confidence subset (multiple signals, est. 20% of flagged):
+  hard-blocked -> same protection on the worst 20%.
+- Remainder: CAPTCHA + step-up. Legitimate users lose ~8 seconds
+  (95% pass on first try); support contact rate for a solved
+  challenge drops to 0.5%:
+  tickets = 97,920 x 0.005 = ~490/day -> ~$4,900/day in tickets,
+  churn ~98/day
+- Residual abuse passes through soft friction but is then caught by
+  per-account velocity rules and post-login behavioral checks.
+
+Trade: Plan A spends ~$61k/day plus 1,200 churned users/day to stop
+~$11k/day of expected loss. Plan B stops ~80% of the same loss for
+under $5k/day of cost and 8% of the churn. This is why the ladder
+orders tiers by false-positive cost, not by attacker deterrence.
+</Calculation>
+
+<WorkedExample title="Scraping Defense: Serve, but Serve Worse">
+Ticketwave identifies the catalog scraper: a device fingerprint cluster matching 95% of traffic from one hosting ASN, hitting listing pages at a smooth 40 requests/hour per IP across 2,000 IPs. Instead of blocking (high FP risk: one corporate VPN looks similar), Tier 0 is applied: those sessions receive pages from a 6-hour-old cache (destroying the competitor's price-freshness advantage), responses gain 2–4 seconds of artificial latency (multiplying the scraper's crawl time and proxy rental cost), and pagination depth beyond page 5 requires a session-level challenge. The scraper's economics break quietly: their refresh cadence can no longer keep up, their costs double, and no legitimate user was ever blocked. When the competitor's scraper gives up, no defense state changed at all — the attacker learned nothing about what caught them.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Trace a single login attempt during a live credential-stuffing wave, showing how the tiers fire and feed each other:
+
+1. **Edge collection.** The request arrives at the login route behind the API gateway. Collected before any logic runs: source IP and ASN, IP reputation verdict from a shared store (Redis-backed, per the rate-limiting lesson's counter patterns), TLS fingerprint from the edge proxy, and the account's sliding-window failure counters.
+2. **Tier 0 pre-checks.** Per-IP velocity (from a residential ASN, currently under threshold) and per-account velocity (this account: `0` recent failures) both pass. Reputation lookup says "unlisted IP." No throttling applied.
+3. **Risk scoring.** The scorer combines signals: IP unlisted (neutral), but the *device fingerprint* matches a cluster that attempted `61` logins across `14` accounts in the last hour, and the client's form-fill time was `290 ms` for 9 fields (impossible for a human). Score: `0.86` — high risk.
+4. **Tier 1: CAPTCHA.** The login flow inserts a challenge before the password check. A human would pass in seconds; this client routes it to a solving farm and returns a valid token in 40 seconds. The defense did not stop the attempt — it cost the attacker $0.002 and delayed them, and it saved nothing yet.
+5. **Tier 2: Step-up.** The password is checked and is *correct* (this is a stuffing hit — the user reused a breached password). Because the login carries a high risk score with a new device fingerprint, policy requires step-up: an OTP is sent to the account's verified contact. The attacker does not control that mailbox. The attempt dies here. The legitimate owner later sees a "verify it was you" notification — a visible, reassuring signal rather than a silent compromise.
+6. **Signal feedback.** All four signals are written back: the fingerprint cluster's attempt count grows, the IP's reputation score decays toward "flagged," and the account's "high-risk login blocked" event lands in the audit log (structured, per `/courses/system-design/07-security-reliability/logging`). The scoring model's feature store ingests the outcome for retraining. Because this attacker's next 2,000 attempts hit step 3 with an even-worse score, they skip straight to Tier 2 or Tier 3 — the ladder tightens around observed behavior.
+7. **Account-side containment.** Even on a compromise elsewhere (an account with no MFA), post-login velocity checks catch the session: a normal user does not list 40 items in 3 minutes, so the quarantine tier (Tier 3) freezes the listings pending review rather than letting the fraud propagate.
+
+## Architecture Diagram
+
+The diagram shows the layered pipeline: signals collected at the edge, a scoring service, the friction ladder, and the feedback loops that keep every layer current.
+
+<ArchitectureDiagram
+  title="Layered Abuse-Prevention Pipeline with Progressive Friction"
+  caption="Signals gathered at the edge feed a risk scorer; the resulting tier (throttle, challenge, step-up, quarantine, block) applies progressive friction, and every outcome feeds reputation stores and model retraining."
+>
+
+```mermaid
+flowchart LR
+  Client["Client / Bot"] --> Edge["Edge: IP, ASN, reputation lookup, TLS fingerprint, velocity counters"]
+  Edge --> Scorer["Risk Scoring Service: rules + ML model -> score 0..1"]
+  Scorer -- "low risk" --> Allow["Allow (normal flow)"]
+  Scorer -- "medium risk" --> T1["Tier 1: CAPTCHA / soft challenge"]
+  Scorer -- "high risk, authenticated flow" --> T2["Tier 2: step-up auth (OTP / passkey)"]
+  Scorer -- "scrape-like reads" --> T0["Tier 0: shadow throttle, cached or degraded responses"]
+  Scorer -- "high confidence abuse" --> T4["Tier 4: hard block"]
+  T2 -- "passes step-up" --> Allow
+  T1 -- "solves challenge" --> Allow
+  T2 -- "fails step-up" --> T3["Tier 3: quarantine / review queue + appeal path"]
+  Edge --> Rep["Reputation store: IPs, ASNs, device fingerprints"]
+  Rep --> Scorer
+  T3 --> Feedback["Outcome feedback: overturn rate, model retraining, signal health metrics"]
+  T4 --> Feedback
+  Allow --> Feedback
+```
+
+</ArchitectureDiagram>
+
+### Component Responsibilities, Scaling, and Failure Behavior
+
+- **Edge collectors:** Run at the gateway/load-balancer tier (the natural interception point from `/courses/system-design/02-networking/load-balancers` and `/courses/system-design/02-networking/api-gateways`) so signals are gathered before expensive business logic or password hashing runs. Must add single-digit milliseconds; reputation lookups are cacheable (verdicts decay slowly).
+- **Reputation and velocity stores:** Redis-backed sliding-window counters and reputation scores—the same primitive as the rate-limiting lesson's distributed counters. They are shared state: if this store degrades, the scoring tier should fail open to Tier 0/1 friction (not to hard blocks, and not to silent allow-all) and page on-call via the monitoring pipeline (`/courses/system-design/07-security-reliability/monitoring`).
+- **Risk scoring service:** Stateless and horizontally scalable; models are served alongside rules so humans can hot-tune rules during an active wave while models retrain offline. Version every model and rule set so an investigation can reconstruct which logic fired on a given request.
+- **Challenge and step-up integrations:** CAPTCHA and OTP providers are third-party dependencies with their own outages; a challenge provider failing must fail *open to the next tier* (e.g., step-up auth), never to a wall or to silent bypass.
+- **Review queue and appeals:** The human backstop for Tier 3. Its latency is part of the product: an overturn taking three days converts a false positive into churn just as surely as a hard block does.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Abuse-Defense Layers Compared"
+  caption="Each layer catches a different abuse class at a different false-positive cost; production systems stack them so the cheap, quiet layers absorb most traffic before the loud ones fire."
+>
+
+| Defense Layer | Catches Best | Weakness | Legitimate-User Cost | Operational Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **IP/ASN reputation + rate limits** | High-volume scripted traffic from datacenters | CGNAT punishes shared IPs; residential proxies defeat it entirely | Rarely noticeable until misconfigured | Cheapest layer; keep verdicts cached and decayed, never permanent |
+| **Per-account velocity rules** | Distributed stuffing and spraying that per-IP limits miss | Deterministic thresholds are probeable; attackers pace under them | Invisible (counters only) | Key rules by account and device, not just IP |
+| **Device fingerprinting** | Rotating-IP attackers reusing one client | Stock devices collide; browsers churn features; privacy regulation constrains use | Invisible when used for friction, not bans | Treat as one signal in a score, never as identity alone |
+| **CAPTCHA / behavioral challenge** | Opportunistic automation, low-budget attackers | Solving farms cost ~$1–2 per thousand; harms conversion if always on | Seconds, occasional; hurts conversion at always-on rates | Fire on risk, not on every request; rotate providers |
+| **Step-up authentication (OTP/passkey)** | Attackers holding the correct password (stuffing) | Users without a verified second factor are unprotected; OTP adds friction and abandonment | Minutes for unenrolled users; near-zero for passkeys | The strongest user-friendly ATO defense; drives MFA enrollment |
+| **ML risk scoring** | Gray-zone, adaptive abuse that rules miss | Drift, needs labels, hard to explain decisions to blocked users | Invisible when correct; opaque when wrong | Monitor precision via appeals; retrain on outcomes |
+
+</TradeOffTable>
+
+Two cross-cutting trade-offs deserve prose. First, **detection latency vs. response speed**: real-time inline scoring (the walkthrough's design) stops abuse in-flight but must stay under a few milliseconds, so heavy signals (graph analysis, model inference) run asynchronously and adjust the *next* request's tier rather than the current one. Second, **transparency vs. secrecy**: publishing clear abuse rules helps legitimate users and honest partners, but it also writes the attacker's playbook. Mature platforms resolve this by being transparent about *what* they penalize (automation of on-sale queues) while keeping *thresholds and signals* unannounced and jittered.
+
+## Real-World Engineering Context
+
+- **Verified — Cloudflare Bot Management:** Cloudflare's production bot detection combines ML models over network, behavioral, and browser-integrity signals (including JS challenges and TLS fingerprints), demonstrating that fingerprint-plus-behavior scoring at edge scale is real infrastructure, not theory.
+- **Verified — AWS WAF Bot Control and rate-based rules:** AWS's managed Bot Control service classifies incoming traffic against known bot categories and reputation lists, and its rate-based WAF rules aggregate counts per client — the managed-service shape of this lesson's Tier 0/edge layer.
+- **Verified — CAPTCHA-solving economics:** Commercial solving services openly advertise bulk rates on the order of a dollar or two per thousand CAPTCHA solves, which is the quantitative reason CAPTCHAs are treated here as a *cost-raising* tier rather than a barrier — and why payment on step-up (a factor the attacker cannot buy at scale) is the stronger defense.
+- **Verified — Stripe Radar:** Stripe's fraud tooling scores each payment in real time using network-wide signals and ML models with per-merchant customization, and is a good public example of the score-based, threshold-per-merchant design this lesson describes (merchants explicitly tune the block/review/allow trade-off rather than receiving one global rule).
+- **Teaching simplification vs. production reality:** Tutorials often show `if attempts > 5: lock account()` as abuse prevention. In production, that one line is a self-service denial-of-service attack against your own users (anyone can lock any email), a CGNAT landmine (a school's shared IP trips instantly), and a threshold attackers can probe. Real abuse systems replace that line with the tiered, scored, measured pipeline this lesson builds.
+
+## Code / Pseudocode Example
+
+A compact risk scorer and tier selector combining the four signal families, with the tier logic that keeps false-positive costs ordered:
+
+```ts
+interface RequestSignals {
+  ip: string;
+  asnIsDatacenter: boolean;
+  ipRepScore: number;          // 0 (clean) .. 1 (known abuse)
+  tlsFingerprint: string;
+  deviceFingerprint: string | null;
+  accountFailCount1h: number;  // sliding window, per account
+  deviceAccountsSeen1d: number; // accounts created from this device
+  formFillMs: number | null;    // null for API clients (native apps)
+  accountAgeDays: number;
+}
+
+type Tier = "allow" | "shadowThrottle" | "captcha" | "stepUp" | "quarantine" | "block";
+
+export function scoreAndDecide(s: RequestSignals): { score: number; tier: Tier } {
+  // --- Rule tier 1: deterministic, high-confidence patterns ---
+  const hardRules: boolean[] = [
+    s.accountFailCount1h >= 50,          // sustained targeted guessing
+    s.deviceAccountsSeen1d >= 20,         // account-creation farm
+  ];
+  if (hardRules.some(Boolean) && s.ipRepScore > 0.5) {
+    return { score: 1, tier: "block" }; // multiple independent signals
+  }
+
+  // --- Score: each signal contributes; none is decisive alone ---
+  let score = 0;
+  if (s.asnIsDatacenter) score += 0.3;
+  score += 0.4 * s.ipRepScore;
+  if (s.deviceFingerprint && s.deviceAccountsSeen1d >= 5) score += 0.3;
+  if (s.accountFailCount1h >= 10) score += 0.3;
+  if (s.formFillMs !== null && s.formFillMs < 500) score += 0.25; // inhuman fill
+  if (s.accountAgeDays < 1) score += 0.15; // new accounts carry more risk
+  score = Math.min(score, 1);
+
+  // --- Tier selection: false-positive cost rises with each tier ---
+  if (score >= 0.85) {
+    // High confidence, but a single signal family can dominate a score;
+    // authenticated flows get step-up (user-provable) rather than block.
+    return { score, tier: s.accountAgeDays >= 0 ? "stepUp" : "quarantine" };
+  }
+  if (score >= 0.6) return { score, tier: "captcha" };
+  if (score >= 0.4) {
+    // Reads are throttled quietly; writes get a challenge instead.
+    return { score, tier: "shadowThrottle" };
+  }
+  return { score, tier: "allow" };
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `scoreAndDecide` takes the signals collected at the edge and returns a score plus a tier; the caller applies the tier (throttle headers, challenge redirect, OTP requirement) and logs the decision with the score for later threshold tuning.
+- **Design rationale:** The block tier requires *multiple independent* signals (a hard rule *and* reputation), matching the decision framework; step-up is preferred over block for high scores because a legitimate user can always prove themselves. Throttling sits below challenging so scrapers pay a quiet cost before any user sees anything.
+- **Limitations:** Weights are hand-chosen for teaching—production scoring is trained, validated, and versioned, with feature provenance per decision. The real system also needs the asynchronous feedback path (outcomes updating reputation), appeal instrumentation to measure precision, and per-flow context (a login and a search deserve different score baselines) which this single function flattens.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="IP-Only Defenses Punish the Wrong People">
+Carrier-grade NAT places tens of thousands of legitimate mobile users behind one IP, corporate egresses concentrate entire offices, and universities share ranges—so per-IP blocks generate predictable false-positive waves. Meanwhile, residential-proxy services rent attacker-controlled "clean" IPs by the minute. Use IP as one scoring input keyed alongside account and device, never as the identity.
+</Warning>
+
+<Warning title="Hard Account Lockouts Are a Self-Service DoS Button">
+Locking an account after N failed logins lets any attacker lock any known email address out of their account, on demand, forever—pure griefing cost with zero security benefit against stuffing (the attacker sprays other accounts anyway). Prefer progressive delays, CAPTCHA on the attempt, and step-up after a correct password: punish the *session and device*, never the victim's account.
+</Warning>
+
+- **"We deployed a CAPTCHA, so signup abuse is solved."** At ~$1–2 per thousand solves, farms trivially defeat CAPTCHAs at scale; a signup farm pays a fraction of a cent per account. CAPTCHAs thin out opportunists and raise costs—determined abuse needs device reputation, velocity rules, and economic friction (payment or SMS verification, delayed trust).
+- **"The model says 0.9, block it."** A single-model score is one opinion. Blocks need corroborating independent signals, because a drifted model or a churned fingerprint feature can swing scores fleet-wide—and the block tier has no self-service recovery. When in doubt, use the tier the user can argue with (step-up, quarantine).
+- **"Blocking is stronger than throttling."** A hard block is a louder move, not a stronger one: it ends the information advantage (the attacker learns what caught them and adapts) and maximizes false-positive cost. The Worked Example scraper was defeated by *degraded data*—a response the attacker could not even confirm was deliberate.
+- **"Fingerprints are identity."** Two identical laptops collide; browser updates churn features; privacy regulators may treat fingerprinting as consent-requiring tracking. Fingerprints are a strong *signal* for scoring and correlation across IPs, and a terrible basis for autonomous bans.
+
+## Failure Scenarios
+
+1. **The residential-proxy pivot.** A scraping operation that datacenter ASNs served gets flagged, so it rents residential proxies: per-IP reputation collapses, velocity counters all read "normal." **Detection:** the failure of per-IP metrics is visible in the signal-health dashboards (reputation-match rates dropping while volume holds); the recovery is fingerprint- and behavior-based scoring, which survives IP rotation—this is the scenario that motivated device fingerprinting as a signal class.
+2. **The 03:00 stuffing wave.** A fresh breach list hits at night: per-account counters are quiet (one attempt each), IPs are residential, and the first alert is an Argon2id CPU spike on the login pool (the authentication lesson's isolation pool absorbing the load). **Detection:** aggregate velocity—"logins per minute fleet-wide tripled, distinct accounts attempted up 40x"—catches what per-key counters miss. **Recovery:** enable the prepared step-up-on-new-device policy (a flag, not a code deploy), throttle the challenge tier, and let the OTP layer hold the line while the wave ages out.
+3. **The false-positive wave.** A new fingerprint feature (a canvas-rendering attribute) changes with a browser update, and every Safari user's fingerprint goes "new device," pushing logins to the step-up tier. Overnight, OTP volume increases 40x and support tickets spike. **Detection:** tier-fire-rate metrics with alerting (the monitoring lesson's value here: the defense itself is the incident); **recovery:** roll back the feature, and thereafter canary fingerprint features against a sample population before making them load-bearing.
+4. **The threshold prober.** An attacker runs a controlled experiment: 40 logins/minute, then 45, 48, 49… mapping exactly where friction appears. **Detection:** staircase patterns in per-account velocity time series. **Recovery:** jitter thresholds per key (the rate-limiting lesson's randomized limits), so boundaries are not learnable; escalate the probing account to a higher tier because probing is itself a signal.
+5. **The appeal queue collapse.** A quarantine tier fires on a wide gray signal during a holiday spike; the review queue grows to 3 days, and delayed-payout sellers churn before anyone reads their appeals. **Detection:** queue-latency metrics on the review tier as an SLO. **Recovery:** auto-clear gray states after bounded clean behavior (temporary trust), reserve human review for money-touching decisions, and treat appeal latency as a product metric, not a security afterthought.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A credential-stuffing attack distributes one login attempt per account across 5,000 residential proxy IPs, staying far below every per-IP rate limit. Which signal most reliably identifies the pattern, and why?"
+  options={[
+    "Per-IP velocity, because each IP's request rate is the fundamental abuse signal",
+    "Per-account and cross-account behavioral/velocity signals plus device fingerprinting, because the attack's coordination shows in fleet-wide patterns rather than per-IP counters",
+    "TLS fingerprinting alone, because all attackers use the same browser",
+    "CAPTCHA fire rates, because every automated login triggers a challenge",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B — behavioral/velocity signals plus device fingerprinting.</strong></p>
+    <p>The attack is deliberately invisible to per-IP counters: each IP makes a handful of requests, so per-IP limits and per-IP reputation never fire. What cannot be hidden is <em>coordination</em>: aggregate login velocity spikes, the distinct-accounts-attempted metric jumps fleet-wide, and the same client software reused across all 5,000 IPs produces one recognizable device/TLS fingerprint cluster. Per-account counters (failures across many accounts are still one pattern when aggregated) catch the spray's footprint even when each account sees only one attempt.</p>
+    <p>This scenario is the canonical argument for keying signals by account and device in addition to IP—and for aggregate (fleet-wide) velocity metrics alongside per-key counters.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="beginner"
+  prompt="Explain the idea behind progressive friction, and why the tiers are ordered shadow throttle, CAPTCHA, step-up authentication, quarantine, hard block."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Progressive friction</strong> replaces the binary allow/block decision with a ladder of escalating responses, matched to risk confidence: each tier costs a legitimate user roughly an order of magnitude more than the one before it—nothing noticeable (a slightly slower response), then seconds (a CAPTCHA), then minutes (an OTP), then a review delay, and finally a wall with no self-service recovery.</p>
+    <p>The ordering follows from false-positive economics. Weak or single signals carry high uncertainty, so they get the cheap, quiet, reversible tiers (throttling, degraded data), where a wrongly suspected user loses nothing they can name. Only high-confidence, multi-signal patterns justify loud, expensive actions (hard blocks), because a false positive there is a churned customer and a public complaint.</p>
+    <p>The ordering also respects the adversary: quiet tiers (throttled, degraded responses) reveal nothing about the defense, while a hard block tells the attacker exactly what caught them and invites adaptation.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your marketplace's on-sale for a major concert is swept by checkout bots within 90 seconds. Rate limits are respected, accounts are real and email-verified, and the attacker uses residential IPs. Design a defense that targets the automation without degrading the normal on-sale experience more than necessary."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Scalper bots are <em>latency-sensitive</em>: they must win a race, which suggests defenses that add flow latency selectively and randomize the race:</p>
+    <p><strong>1. Randomized queueing at the flow entrance:</strong> place the on-sale behind a virtual waiting room with randomized, metered admission. Bots gain nothing from being first in line because admission order is random—this defuses the race itself rather than detecting the runners.</p>
+    <p><strong>2. Per-flow friction at the risk moment:</strong> require a device-bound token issued when the page loads (and ideally a passkey or verified-phone step for accounts younger than the event's hype window). Humans pay one interaction; bots without the device context pay it on every attempt.</p>
+    <p><strong>3. Behavioral scoring inside the flow:</strong> bot checkouts are unnaturally fast and clean—fill times of a few hundred milliseconds, zero hesitation between steps, uniform purchase quantities. Score mid-flow and route risky sessions to Tier 3 (quarantine the purchase for review) instead of blocking outright, since false positives here are angry customers with screenshots.</p>
+    <p><strong>4. Post-purchase containment:</strong> cap per-account/per-payment-method ticket quantities (a rule, cheap and certain), and delay transfer/resale eligibility for accounts with low history—abuse economics collapse when inventory cannot be flipped immediately.</p>
+    <p>Note what this design does <em>not</em> do: it does not rely on per-IP limits (residential proxies defeat them), does not hard-lock accounts (self-DoS), and does not put always-on CAPTCHAs in front of everyone (conversion damage for a million fans to stop a few thousand bots).</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A login-risk classifier flags 1.2% of 10 million daily logins as suspicious. Investigation shows 20% of flagged traffic is actually abuse. Compute the daily number of legitimate users flagged if all flagged requests are hard-blocked, and explain which two tier changes would cut the user-facing cost most."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Daily flagged: <code>10,000,000 x 0.012 = 120,000</code>. True abuse among them: <code>120,000 x 0.20 = 24,000</code>, so legitimate users flagged: <code>120,000 - 24,000 = 96,000/day</code>—a precision of 20% means four out of five people you block did nothing wrong.</p>
+    <p><strong>Tier change 1 — from block to step-up for the authenticated flow:</strong> a correct password plus a high score triggers an OTP/passkey instead of a rejection. The 96,000 legitimate users lose minutes, not access (95%+ pass), while the attacker still cannot complete the takeover—protection preserved, false-positive cost cut by roughly an order of magnitude.</p>
+    <p><strong>Tier change 2 — split the flagged population by confidence:</strong> keep the hard block only for the high-confidence subset (multiple independent signals), and route the gray remainder to CAPTCHA or quarantine. The support-and-churn cost of blocking then applies to a fraction of the flagged set, and the appeals/overturn data tells you precisely how the split is performing.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways points={[
+  "Abuse uses intended functionality at scale—scraping, credential stuffing, spam, and flow automation—so detection is statistical (coordination across many requests), not a matter of finding a single malicious request.",
+  "Collect four signal families—network reputation, per-account/per-device velocity, behavioral markers, and device/TLS fingerprinting—and combine them into a score; no single signal, especially not IP, is sufficient identity on the modern internet.",
+  "Order responses by false-positive cost in a progressive friction ladder: shadow throttle (invisible, degraded data) → CAPTCHA (seconds) → step-up authentication (minutes, user-provable) → quarantine (reversible) → hard block (multiple independent signals only).",
+  "Step-up authentication is the strongest defense against credential stuffing because the attacker's stolen password is useless against a factor they do not possess; CAPTCHAs merely add cost, since solving farms charge about a dollar per thousand solves.",
+  "Throttle beats block when confidence is low or the value at stake is small: quiet, degraded responses preserve your information advantage, avoid teaching the attacker which signal fired, and never generate a false-positive support ticket.",
+  "Measure the defenses like software: tier fire rates, appeal overturn rates (your only precision ground truth), signal-health drift, and appeal latency—because an unmeasured abuse pipeline is an untested one, and an adversary is continuously testing it for you.",
+]} />

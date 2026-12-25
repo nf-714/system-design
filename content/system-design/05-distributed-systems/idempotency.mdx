@@ -1,0 +1,367 @@
+---
+title: "Idempotency: At-Least-Once Delivery, Deduplication, and Effectively-Once Processing"
+description: "Understand why duplicate requests are inevitable in distributed systems, how idempotency keys and de-duplication tables turn at-least-once delivery into effectively-once processing, and exactly-once semantics from at-least-once foundations."
+module: "05-distributed-systems"
+order: 7
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["transactions-and-acid", "rest-apis", "distributed-locks"]
+tags: ["distributed-systems", "idempotency", "idempotency-keys", "at-least-once", "exactly-once", "deduplication", "payments"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why **at-least-once delivery and execution are unavoidable** at every layer—TCP retries, load balancers, message brokers, and client SDKs all duplicate work.
+- Distinguish **natural idempotency** (HTTP `GET`/`PUT`/`DELETE`, set-style writes) from non-idempotent operations, and define idempotency mathematically as `f(f(x)) = f(x)`.
+- Design **idempotency keys and request de-duplication tables**—including the unique-constraint race handling for concurrent duplicates and the TTL strategy.
+- Deliver **effectively-once processing** by combining at-least-once infrastructure with idempotent effects, and correctly interpret what "exactly-once" means in systems like Kafka.
+- Apply idempotency to **payments**, where a duplicate charge is the worst failure mode a product can ship.
+
+## Introduction
+
+In a single-process program, calling a function twice is a deliberate act. In a distributed system, *everything* calls your function twice—eventually. The client retries because a response timed out; the load balancer replays a request against a different instance; the message broker redelivers an unacknowledged event; a mobile app re-sends a form because the user double-tapped. None of these actors can know whether the original request *succeeded*—they only know they did not *see* a response. That uncertainty, multiplied across every hop, makes duplication a structural property of networks rather than a bug.
+
+The engineering answer is **idempotency**: designing operations so that performing them multiple times has the same effect as performing them once. Idempotency is the quiet foundation under the resilience patterns in this module—[Retries and Exponential Backoff](/courses/system-design/05-distributed-systems/retries-and-exponential-backoff) is only safe because retryable effects are idempotent, and the compensation actions you will meet in [Saga Patterns](/courses/system-design/05-distributed-systems/saga-patterns) must be idempotent to survive their own retries. This lesson covers the mechanics: what idempotency means precisely, how idempotency keys and de-duplication tables are implemented, and what "exactly-once" honestly means.
+
+## The Problem Before the Solution
+
+A payments team ships a `POST /v1/charges` endpoint. In testing it works perfectly. Six weeks into production, three tickets arrive on the same day:
+
+1. A customer on a subway sees a "network error" spinner, taps **Pay** three times, and is charged $79 three times—her bank statement shows one charge per tap.
+2. An analytics job re-sends a webhook batch after a worker crash; 4,000 charges are duplicated.
+3. A load balancer's 502 retry policy silently re-plays a request whose response was lost in a deploy; the charge is duplicated.
+
+Each duplication came from a different layer, and none of them is a "bug" in the classic sense: every actor behaved as configured under uncertainty. The common root cause is that `POST /v1/charges` is **not idempotent**—executing it twice creates two charges—and the endpoint gave the infrastructure no way to recognize a replay. The team needs a way for a *retry of the same logical operation* to be recognizable and harmless, without asking the network to become reliable. That mechanism is the idempotency key.
+
+## First-Principles Explanation
+
+### What Idempotency Means Precisely
+
+An operation `f` is idempotent when applying it twice has the same effect as applying it once: `f(f(x)) = f(x)`. Two flavors matter:
+
+- **Naturally idempotent operations:** setting a value (`PUT /users/42/email`), incrementing-by-zero, reading. Even if executed seven times, the final state is identical. HTTP reflects this in its method semantics: `GET`, `PUT`, `DELETE`, and `HEAD` are defined idempotent, while `POST` is not.
+- **Naturally non-idempotent operations:** appending to a list, inserting a row, incrementing a counter, charging a card. Each application adds another unit of effect. `POST /charges`, `append(log)`, `counter += 1` are all in this class.
+
+The trap: natural idempotency is a property of the *operation plus its implementation*. `PUT /users/42` is idempotent only if the handler is a plain overwrite; a handler that appends a new device per PUT silently destroys the guarantee. And in distributed systems, even "naturally idempotent" operations need care: a `PUT` retried concurrently with a *different* `PUT` to the same resource can interleave last-write-wins conflicts—but that is an ordering problem, not a duplication problem.
+
+### Why At-Least-Once Is Inevitable
+
+Perfect exactly-once *delivery* of requests is impossible across an unreliable network for a simple reason: the last message of any protocol—"I received your response"—is itself a message that can be lost. If the client does not receive the confirmation, it cannot distinguish "the server never got my request" (safe to retry) from "the server got it and my response was lost" (unsafe to retry for non-idempotent operations). Servers cannot resolve this either, because acknowledgments regress infinitely. Therefore every practical stack chooses **at-least-once delivery**: deliver, and if in doubt, deliver again. The consequences are managed not by trying to deliver exactly once, but by making *processing* tolerant of duplicates.
+
+### Idempotency Keys: Naming a Logical Operation
+
+The core tool is deceptively simple: the client generates a unique key for each *logical* operation—typically a UUID generated at the moment the user's intent is formed—and sends it with the request (an `Idempotency-Key` header). Semantically, the key says: *"all requests bearing this key are replays of one logical operation; execute it once."*
+
+The server-side algorithm:
+
+1. On receiving a request with key `K`, check the **de-duplication table** for `K`.
+2. **Duplicate (completed):** if a stored response exists for `K`, return it immediately—byte-for-byte if feasible. Do not re-execute the operation.
+3. **Duplicate (in progress):** if `K` exists with status *processing*, return `409 Conflict` or `425 Too Early`, or block until the first attempt finishes, depending on your client contract.
+4. **New:** atomically insert `(K, request_hash, status=processing)` and execute. On completion, store the response (or its essential fields) and mark `completed`.
+
+The insert in step 4 is the linchpin: a **unique constraint on the key column** makes the claim atomic at the database. Two concurrent replays race to insert the same key; the database allows exactly one, and the loser follows the duplicate paths. This is conditional-write arbitration—the same primitive that powers fencing in [Distributed Locks](/courses/system-design/05-distributed-systems/distributed-locks)—and it means you do not need a distributed lock to make dedup correct under concurrency.
+
+### Request De-Duplication Table Design
+
+A minimal, production-shaped schema:
+
+```sql
+CREATE TABLE idempotency_records (
+  key            TEXT PRIMARY KEY,       -- or (scope, key) for multi-tenant scoping
+  scope          TEXT NOT NULL,          -- e.g. 'account:4171' or 'user:9'
+  request_hash   TEXT NOT NULL,          -- hash of method+path+body
+  status         TEXT NOT NULL,          -- 'processing' | 'completed' | 'failed'
+  response_code  INT,
+  response_body  JSONB,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+Design decisions that matter in production:
+
+- **Key scoping:** keys should be scoped per user or account, otherwise unrelated users could collide (or attack each other's keys). `(scope, key)` as the uniqueness target is the standard fix.
+- **Request hashing:** store a hash of the request. If a client reuses a key with a *different* payload, that is a client bug—return `422 Unprocessable Entity` rather than silently replaying the old response.
+- **TTL:** completed records are kept long enough to cover the client's retry horizon (24 hours is a common choice—Stripe keeps idempotent responses for 24 hours) and then purged. The TTL bounds storage cost: the table grows with distinct logical operations, not with traffic.
+- **Failure handling:** a *failed* attempt should either release the key (allowing a clean retry to re-execute) or mark it failed with the error stored—both policies are defensible, but the choice must be explicit and documented to clients.
+- **Partial failure window:** a crash between "side effect committed" and "response stored" leaves the record stuck in `processing`. Workers must sweep stale `processing` rows, consult the downstream system (did the charge actually happen?), and reconcile. This window is why the dedup table should ideally commit in the *same database transaction* as the effect it guards, when the effect lives in the same database.
+
+<Callout type="info" title="The Key Belongs to the Logical Operation, Not the HTTP Request">
+Generate the idempotency key when the user's intent is created (opening the checkout screen, enqueueing the batch), not per retry loop iteration. A client that regenerates the key on every retry defeats the entire mechanism; a key persisted with the draft order and reused across all retries is what makes "tap Pay five times on the subway" harmless.
+</Callout>
+
+### Effectively-Once Processing, Honestly
+
+With at-least-once delivery plus idempotent processing, a system exhibits **effectively-once processing**: duplicates arrive, but their effects occur once. This is the honest meaning behind marketing phrases like "exactly-once":
+
+- **Exactly-once delivery** (end-to-end, across arbitrary systems) is impossible, as argued above.
+- **Exactly-once semantics inside a single system** are achievable when the broker, the consumer, and the state store coordinate atomically. Kafka's transactions ("exactly-once semantics," EOS) do this *within* Kafka's log and consumer-group offsets: produced messages, consumed messages, and offset commits commit atomically, so a restart neither re-produces nor re-processes records inside that closed loop. The moment data leaves the loop—writing to an external database, calling a third-party API—Kafka cannot make the outside world transactional, and you are back to at-least-once plus your own idempotency (a dedup key on the consumer side).
+- **Effectively-once** describes the whole-system outcome: at-least-once infrastructure underneath, idempotent effects on top. When engineers say "we need exactly-once payments," the implementable requirement is almost always effectively-once processing.
+
+### Idempotency in Payments: The Canonical Case
+
+Payments deserve the full treatment because a duplicate charge violates a hard invariant (and customer trust), while a rejected duplicate is merely a delay:
+
+- **Charge creation:** requires a client-supplied idempotency key; replays return the original charge object, including its status, so a client retrying a "pending" charge learns the same pending state rather than creating a second charge.
+- **Webhooks in, webhooks out:** the *incoming* webhook receiver must dedup (processors redeliver events by design); the *outgoing* webhook should carry a stable event ID so that your customers can dedup you.
+- **Refunds:** also idempotent-keyed—a double refund is as bad as a double charge.
+- **Client UX:** the "Pay" button must disable on first tap and generate the key at order creation—because you cannot rely on the network to protect you from the double-tap even with a perfect server.
+
+## Practical Worked Examples
+
+<Calculation title="The Cost of Duplicates Without Idempotency" summary="Duplicate charges scale with retry traffic, not with customer traffic">
+Payment endpoint processing 50,000 orders/day, average order $42.
+
+Observed retry behavior (typical mobile clients on flaky networks):
+  0.6% of requests are retried at least once after a response loss
+  duplicated charges per day (no idempotency) = 50,000 * 0.006 = 300
+  average value duplicated = 300 * $42 = $12,600/day of double charges
+  plus refund handling cost: 300 support tickets at ~$8 handling = $2,400
+
+Annualized exposure: ($12,600 in reversals + $2,400 handling) * 365
+  = ~$5.5M/year in duplicated-payment fallout, before regulatory
+  and trust costs.
+
+With server-side idempotency keys: the same 300 replays return the
+stored original response. Duplicate charges: 0.
+Dedup storage cost: one row per logical operation (50,000/day)
+with a 24h TTL and ~150 bytes/row = ~7.5 MB steady-state.
+</Calculation>
+
+<Calculation title="Concurrent Duplicate Race, Resolved by a Unique Constraint" summary="Two replays race; the database admits exactly one executor">
+Timeline: user double-taps Pay; the mobile app (correctly) reuses
+key K = '9f3c2a...' for both HTTP requests, which arrive at two
+different API instances 40 ms apart.
+
+t = 0 ms      Instance A: INSERT INTO idempotency_records
+              (key = K, status = 'processing') -> SUCCESS (row 1)
+t = 40 ms     Instance B: INSERT same key -> UNIQUE VIOLATION
+              (the database serializes the constraint check)
+t = 40 ms     Instance B: SELECT the row -> status = 'processing'
+t = 40 ms     Instance B returns 409 Conflict (or waits ~2s)
+t = 350 ms    Instance A commits the charge, updates row 1 to
+              status = 'completed' with the response stored
+t = 350 ms    Instance B (if waiting) returns the stored response
+
+Outcome: exactly one charge exists. No lock service was involved;
+the unique constraint is the arbiter. If instance A had crashed at
+t = 200 ms, the row stays 'processing' until the sweeper
+(every 60s) consults the payment provider and reconciles.
+</Calculation>
+
+<WorkedExample title="Choosing Natural Idempotency vs. Key-Based Dedup">
+Your shopping-cart service updates quantities with `PUT /cart/items/8817 {qty: 3}`—naturally idempotent, since any number of replays converges to `qty = 3`. No idempotency key needed; retries are free. Your coupon-redemption endpoint executes `POST /coupons/redeem`—it decrements a one-time coupon, which is naturally non-idempotent. There, generate a key when the coupon UI is rendered (the user's intent), send it with the redeem call, and store `(user_9, key)` in the dedup table. The distinction is not "POST is dangerous"—it is whether re-execution adds another unit of irreversible effect.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Walk through the full design of an effectively-once payment flow:
+
+1. **Intent creation:** the client opens checkout; the app creates a draft order and generates `Idempotency-Key: 9f3c2a...`, persisting it in local storage tied to the draft. Every subsequent "Pay" action—retry, double-tap, background re-send—carries the same key.
+2. **Server claim:** the API attempts the dedup insert for `(account_4171, 9f3c2a...)`. New key: insert succeeds, status `processing`. The charge is created at the payment provider (itself keyed by the same idempotency key, so even the provider-side call is deduplicated), and the resulting charge ID, status, and response body are written in the same database transaction that flips the record to `completed`.
+3. **Replay paths:** any duplicate arriving later takes one of three branches—completed (return stored response), processing (409/wait), failed (policy-defined: retry allowed or stored error returned).
+4. **Response-loss window:** if the client never receives the response, it retries with the same key; the stored response is replayed. The customer sees one charge on the statement, once.
+5. **Sweeper for crash windows:** a background job scans `processing` rows older than a timeout and reconciles them with the provider's state before marking them completed or failed. This is the same "in-doubt transaction" reconciliation you will meet again in [Distributed Transactions](/courses/system-design/05-distributed-systems/distributed-transactions).
+6. **Downstream events:** any event the payment flow emits (e.g., "order paid") carries a stable event ID so consumers can dedup it—the pattern continues recursively into the event-driven layers of the course.
+
+## Architecture Diagram
+
+The sequence diagram shows a double-tap and a response-loss retry both collapsing to a single executed charge.
+
+<ArchitectureDiagram
+  title="Idempotency Key Deduplicates a Double-Tap and a Lost Response"
+  caption="Both replays carry the same key, hit the unique-constraint arbiter, and receive the single stored outcome—exactly one charge is created."
+>
+```mermaid
+sequenceDiagram
+  participant App as "Mobile App (user double-tapped)"
+  participant LB as "Load Balancer"
+  participant A as "API Instance A"
+  participant B as "API Instance B"
+  participant D as "Dedup Table (unique key)"
+  participant P as "Payment Provider"
+
+  App->>LB: "POST /v1/charges (key: 9f3c2a, tap 1)"
+  LB->>A: "Route to instance A"
+  A->>D: "INSERT key 9f3c2a, status = processing"
+  D-->>A: "OK (claim won)"
+  A->>P: "Create charge (same idempotency key)"
+  P-->>A: "charge_ch_881 created"
+  Note over A: "Response lost in transit to App"
+  A->>D: "UPDATE status = completed, store response"
+  App->>LB: "POST /v1/charges (key: 9f3c2a, tap 2)"
+  LB->>B: "Route to instance B"
+  B->>D: "INSERT key 9f3c2a"
+  D-->>B: "UNIQUE VIOLATION (already claimed)"
+  B->>D: "SELECT stored response"
+  D-->>B: "charge_ch_881, status = completed"
+  B-->>App: "200 OK with original charge (no second charge)"
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Client:** owns key lifecycle—generate at intent creation, reuse across retries, never regenerate per attempt. Persist the key where a resume-after-crash will find it.
+- **API layer:** performs the atomic claim, enforces key scoping and payload hashing, returns stored responses verbatim, and applies consistent 409/425 semantics for in-flight keys.
+- **Dedup table:** the single source of replay truth; its unique constraint is the concurrency arbiter; its TTL policy bounds storage.
+- **Sweeper:** closes the crash window between effect-commit and response-store by reconciling in-doubt records against the downstream system.
+- **Scaling behavior:** the table is keyed by content, so it shards trivially by key hash; the unique constraint serializes only exact-duplicate races, so unrelated requests never contend.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Duplicate-Handling Strategies Compared"
+  caption="Everything works when the network is calm; the strategies differ under retries, races, and crashes."
+>
+
+| Strategy | Handles Retries | Handles Concurrent Duplicates | Survives Crash Windows | Cost |
+| :--- | :--- | :--- | :--- | :--- |
+| **Do nothing (POST as-is)** | No | No | No | $0, plus incident cost |
+| **Client-side disable + dedup button** | Best-effort only | No | No | UX polish; not a safety mechanism |
+| **Naturally idempotent operations (`PUT` overwrite)** | Yes | Yes (converges) | Yes | Requires the effect to be a set/overwrite |
+| **Idempotency keys + dedup table** | Yes | Yes (unique constraint) | Yes (with sweeper) | One small row per logical op + TTL policy |
+| **Effectively-once pipeline (dedup at every hop, stable event IDs)** | Yes, end-to-end | Yes | Yes | Discipline at every producer/consumer boundary |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified: Stripe's `Idempotency-Key` header.** Stripe's API treats a retried request with the same key as the original request and replays the stored response, retaining results for 24 hours. This is the industry's most-copied idempotency contract, including the error-on-key-reuse-with-different-parameters rule.
+- **Verified: message brokers redeliver by design.** RabbitMQ and Kafka both assume at-least-once delivery in their default acknowledgment modes; consumer deduplication (or idempotent effects) is documented as a consumer responsibility. SQS provides exactly-once *deduplication of message bodies/keys within a window* in FIFO queues (via `MessageDeduplicationId`), while standard queues are at-least-once.
+- **Verified: Kafka EOS.** Kafka's exactly-once semantics atomically commit produced records, consumed records, and offsets within a Kafka transaction—correctly scoped to Kafka's own log boundaries, not to arbitrary external systems.
+- **Verified: HTTP method semantics.** RFC 7231 (and its successor RFC 9110) define `GET`, `PUT`, `DELETE`, and `HEAD` as idempotent methods, while explicitly noting that the server's *implementation* must preserve the property for it to hold.
+
+## Code / Pseudocode Example
+
+A handler implementing the claim/execute/store algorithm with unique-constraint arbitration. The transaction boundary is the safety-critical detail.
+
+```ts
+async function createCharge(req: Request, db: Database, provider: PaymentProvider): Promise<Response> {
+  const key = req.header("Idempotency-Key");
+  const scope = `account:${req.accountId}`;
+  const requestHash = hash(req.method + req.path + JSON.stringify(req.body));
+
+  // 1. Atomic claim (the arbiter for concurrent duplicates).
+  try {
+    await db.insert("idempotency_records", {
+      key, scope, requestHash, status: "processing",
+    });
+  } catch (e) {
+    if (isUniqueViolation(e)) {
+      const existing = await db.findOne("idempotency_records", { key, scope });
+      if (existing.requestHash !== requestHash) return unprocessable("Key reused with a different payload");
+      if (existing.status === "completed") return replay(existing.responseCode, existing.responseBody);
+      if (existing.status === "processing") return conflict("Request already in flight");
+      // 'failed': policy = allow one clean re-execution by releasing the row
+      await db.delete("idempotency_records", { key, scope });
+      return createCharge(req, db, provider); // exactly one retry, no loop risk
+    }
+    throw e;
+  }
+
+  // 2. Execute the effect.
+  const charge = await provider.createCharge({
+    amount: req.body.amount,
+    idempotencyKey: `${scope}:${key}`, // provider-side dedup too
+  });
+
+  // 3. Store the response and mark completed IN THE SAME TRANSACTION
+  //    as any local effects, shrinking the crash window.
+  await db.transaction(async (tx) => {
+    await tx.insert("charges", charge);
+    await tx.update("idempotency_records", { key, scope }, {
+      status: "completed",
+      responseCode: 200,
+      responseBody: JSON.stringify(charge),
+    });
+  });
+  return ok(charge);
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** the handler takes an HTTP request carrying `Idempotency-Key`, returns either a replayed stored response, a conflict, or a newly created charge. Concurrent duplicates are arbitrated entirely by the unique constraint on `(scope, key)`.
+- **Design rationale:** passing the same key to the payment provider makes the *external* effect idempotent too—so even a crash between steps 2 and 3 leaves the provider-side state recoverable by the sweeper. The failed-key retry path recurses once with the row deleted, which is safe because the unique constraint prevents two executors.
+- **Limitations:** the sweeper (reconciliation of stale `processing` rows against the provider) is required in production but omitted here; TTL/purge of completed rows is a separate job; and if the effect is *not* an external API but a local insert, the same-database transaction in step 3 is what makes the design airtight rather than best-effort.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Generating the Idempotency Key Per Retry Instead of Per Operation">
+A client that creates a fresh UUID for every retry sends three *different* logical operations, and the server correctly executes all three. The key must be born with the user's intent (order creation, form rendering) and reused for the lifetime of that intent. This is the single most common cause of "we had idempotency keys and still double-charged."
+</Warning>
+
+<Warning title="Trusting 'Exactly-Once Delivery' Claims Across System Boundaries">
+No broker can make an external database or third-party API transactional with its own log. Kafka's EOS is real but scoped to Kafka; the moment your consumer writes outside that loop, you own the idempotency again. Design every boundary as at-least-once plus dedup.
+</Warning>
+
+- **Marking a failed attempt `completed` with an error stored:** then retrying returns the stored *error* forever, even when a retry would succeed. Decide the failed-key policy explicitly: re-executable (delete/lease the row) or sticky error (document it to clients).
+- **Checking the dedup table before the effect but storing the response after a separate commit:** this widens the crash window into a real duplication source. Keep the effect and the record update in one transaction wherever the effect lives in the same database.
+- **Ignoring key scope:** global keys let tenants collide or DoS each other's keys; unscoped `user_id`-only keys break multi-account apps. Scope keys to the identity that owns the operation.
+- **Assuming `PUT` is idempotent because the method name says so:** idempotency is an implementation property. A `PUT` handler that appends or creates-with-side-effects is as dangerous as `POST`.
+
+## Failure Scenarios
+
+1. **Response lost between server and client (the classic):** charge committed, client times out, retries. **With dedup:** stored response replayed; no duplicate. **Detect:** duplicate-request-rate metrics on the dedup table (a healthy signal, not an anomaly). **Recover:** automatic by design.
+2. **API instance crash mid-processing:** the record is stuck in `processing`; honest clients get 409 forever. **Detect:** age-of-oldest-`processing`-record alert. **Recover:** the sweeper reconciles with the provider (charge exists → mark completed; not created → release the key), bounding the in-doubt window.
+3. **Key reuse with a different payload:** a buggy client retries a modified body under the same key. **Recover:** reject with 422 and alert the client team; silent replay of the old response would mask real money bugs.
+4. **Dedup table unavailable (database outage):** either fail closed (reject all writes—safe but unavailable) or fail open (execute without dedup—available but duplicate-prone). For payments, fail closed; for view counters, fail open. Making this choice *per endpoint* rather than globally is the design work.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A client sends POST /v1/charges with Idempotency-Key K. The request reaches the server, the charge is created, but the response is lost and the client retries with the same key K 2 seconds later. What must the server do for effectively-once semantics?"
+  options={[
+    "Create a second charge and rely on the client to reconcile",
+    "Recognize K, and return the stored outcome of the original attempt without re-executing the charge",
+    "Reject the retry with 500 so the client retries again later",
+    "Return 409 Conflict and require the client to generate a new key",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> The first attempt completed and its outcome is stored in the dedup table; the retry is a recognized replay of the same logical operation, so the server returns the stored response (the same charge object and status). One logical operation, one charge—the definition of effectively-once processing.</p>
+    <p>Option A re-executes a non-idempotent effect—the exact bug this machinery exists to prevent. Option C turns a normal network event into a permanent client failure. Option D (409) is only correct for the *in-flight* case: while the first attempt is still processing, a 409 or a wait is reasonable—but at 2 seconds the attempt is <code>completed</code>, so the stored response must be replayed; forcing a new key would guarantee a duplicate charge.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain why exactly-once delivery is impossible across an unreliable network, and why effectively-once processing is still an achievable guarantee. Name the two components that combine to produce effectively-once behavior."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Delivery cannot be exactly-once because confirmation itself is a message: for the receiver to tell the sender 'your request was processed,' that acknowledgment must cross the same unreliable network—and if the acknowledgment is lost, the sender cannot distinguish 'never processed' from 'processed, response lost.' Resending is the only safe default for the sender, which makes at-least-once delivery a structural property of the system, not a configuration choice.</p>
+    <p>Effectively-once processing is nonetheless achievable because it shifts the guarantee from the network to the effects: (1) <strong>at-least-once delivery</strong> (the network's honest best), plus (2) <strong>idempotent processing</strong>—idempotency keys with de-duplication (or naturally idempotent effects)—so duplicates arrive but execute once. The observable outcome—money moved once, one row created—is indistinguishable from exactly-once, which is why it is the honest implementable form of the requirement.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="Two identical POST requests with the same idempotency key arrive simultaneously at two different API instances (the user double-tapped and the requests were load-balanced apart). Explain how the de-duplication table resolves this race without a distributed lock, and what each instance ultimately returns."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Both instances attempt to insert the same key. The <strong>unique constraint</strong> on the key (or scope+key) is the arbiter: the database admits exactly one insert and rejects the other with a unique-violation error. The winner proceeds to execute the charge and later stores the response; the loser, on catching the violation, reads the existing row and branches on its status.</p>
+    <p>If the winner is still <code>processing</code>, the loser returns 409 (or waits briefly for completion). If the winner has already completed, the loser returns the stored response—so both HTTP requests return the same charge object, and exactly one charge exists. No lock service was needed: the conditional write on the dedup table plays the same role it plays in fencing-token design—first writer wins, later writers discover they are stale and behave accordingly.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Duplication is structural: every layer (TCP, load balancers, brokers, clients) retries under uncertainty, so at-least-once delivery is the only honest network guarantee.",
+    "An operation is idempotent when applying it repeatedly equals applying it once (`f(f(x)) = f(x)`); HTTP's GET/PUT/DELETE are idempotent by specification, POST is not—but implementations must actually preserve the property.",
+    "Idempotency keys name a logical operation: generate the key when the user's intent is formed, reuse it across all retries, and let a unique-constraint de-duplication table arbitrate concurrent duplicates without distributed locks.",
+    "The dedup record should commit in the same transaction as its effect when possible, and a sweeper must reconcile crash-window `processing` rows against downstream systems.",
+    "Effectively-once processing = at-least-once delivery + idempotent effects; exactly-once delivery end-to-end is impossible, and Kafka's EOS is correctly scoped to Kafka's own log boundaries.",
+    "Payments are the canonical application: a duplicate charge is the worst failure a product can ship, and the mitigation is key-scoped, payload-hashed, TTL-bounded dedup at every hop—including stable event IDs on outgoing webhooks.",
+  ]}
+/>

@@ -1,0 +1,345 @@
+---
+title: "Leaderless Replication and Quorums"
+description: "Study Dynamo-style replication, where any replica accepts writes and there is no failover: the quorum math behind w, r, and n, why w + r greater than n is necessary but not sufficient, and how read repair, anti-entropy, and hinted handoff keep replicas converging."
+module: "05-replication"
+order: 7
+difficulty: "advanced"
+readingTime: 17
+prerequisites: ["single-leader-replication", "failover-and-node-outages", "multi-leader-replication"]
+tags: ["leaderless-replication", "dynamo", "quorums", "read-repair", "anti-entropy", "hinted-handoff", "sloppy-quorum"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Describe the leaderless (Dynamo-style) replication model: clients or coordinators write to several replicas in parallel, reads fan out to several replicas, and no node has special authority.
+- Derive the quorum condition `w + r > n` from first principles, compute fault tolerance and overlap for common configurations, and explain why satisfying it is *necessary but not sufficient* for reading fresh values.
+- Explain the three mechanisms that heal lagging replicas — read repair, hinted handoff, and anti-entropy — and the role of sloppy quorums in trading consistency for availability.
+- Compare leaderless operation against single-leader replication on performance, gray failures, and multi-region deployments.
+
+## Introduction
+
+Both architectures we have studied so far — [single-leader](/courses/data-intensive-applications/05-replication/single-leader-replication) and [multi-leader replication](/courses/data-intensive-applications/05-replication/multi-leader-replication) — share an assumption: a write goes to *one* node, and the database copies it onward. That node, the leader, imposes an order on writes, and followers apply them in that order.
+
+**Leaderless replication** (also called Dynamo-style, after Amazon's influential 2007 internal system) removes the assumption. Every replica can accept writes directly from clients. A write goes to several replicas in parallel and succeeds once a configurable number of them acknowledge it; a read also fans out to several replicas, and the client picks the freshest response by version number. There is no leader, so there is no [failover](/courses/data-intensive-applications/05-replication/failover-and-node-outages) — the very concept does not exist. A node being down is not an exceptional event requiring promotion of another node; it is just one fewer acknowledgment to work with.
+
+This design descends from some of the earliest replicated data systems, was forgotten during the relational-database era, and returned to prominence with Dynamo, whose open-source descendants include Riak, Cassandra, and ScyllaDB. (Do not confuse the internal Dynamo with the public DynamoDB: the latter uses a completely different single-leader architecture based on Multi-Paxos consensus.)
+
+The central question of this lesson is quantitative: *how many replicas must acknowledge a write, and how many must respond to a read, before we can expect to see our own writes back?* The answer is the quorum condition — and its many caveats.
+
+## The Problem Before the Solution
+
+Suppose you operate a metadata service with three replicas, and one of them is being rebooted for a kernel patch. Under single-leader replication, if the rebooting node is a *follower*, everything continues; but if it is the *leader*, you are in a failover: detect the failure with a timeout, elect a new leader, reconfigure clients — minutes of disruption and a notorious source of bugs, as we saw in the failover lesson.
+
+Now consider the subtler and more common production reality: a node that is not down at all, merely *slow* — a gray failure. Its disks are saturated, or it is recovering from a restart and catching up, so it answers p99 requests in two seconds. A leader-based system must make a binary decision: declare the leader dead and trigger a disruptive failover, or tolerate the slowness and let every user suffer. Both options are bad, and picking the timeout that separates "slow" from "dead" is guesswork, as we will see in *The Troubles of Distributed Systems*.
+
+A leaderless system sidesteps both problems. Reboot one replica of three: writes still reach the other two and succeed; reads still reach a majority of fresh replicas. A slow replica is simply ignored — since requests fan out in parallel, the client takes the responses of the fastest replicas and moves on, a technique called **request hedging** that measurably cuts tail latency. The system does not need to distinguish the normal case from the failure case, because there is no node whose failure changes the protocol.
+
+The price, as in multi-leader replication, is that nothing orders writes globally. Concurrent writes to the same key conflict, replicas can hold different values, and reading fresh data becomes a probabilistic property governed by quorum arithmetic — the subject of the rest of this lesson, with the conflict-detection machinery deferred to [versioning-and-concurrent-writes](/courses/data-intensive-applications/05-replication/versioning-and-concurrent-writes).
+
+## First-Principles Explanation
+
+### Writing and Reading Without a Leader
+
+In some leaderless systems the client itself sends its writes to all replicas; in others, a **coordinator** node does this on the client's behalf. Crucially, even when a coordinator exists, it is not a leader: it enforces no ordering of writes. The protocol for a key replicated on `n` nodes:
+
+- **Write:** send the write to all `n` replicas in parallel; the write succeeds when `w` replicas acknowledge it. The remaining acknowledgments — slow nodes, down nodes, network drops — are simply ignored.
+- **Read:** send the read to all `n` replicas in parallel; take the response once `r` replicas have answered. Different replicas may return different versions, so every stored value carries a **version number** (or timestamp), and the client uses the greatest version it sees.
+
+If fewer than `w` (or `r`) replicas respond, the operation fails. Note that "unavailable" here means nothing more than "did not return a successful response" — the node could be crashed, have a full disk, or be unreachable behind a network fault; the protocol does not care which.
+
+### How a Recovered Replica Catches Up
+
+When the rebooted node comes back, it is missing every write that happened while it was down. Leaderless systems use three complementary healing mechanisms:
+
+- **Read repair.** When a client reads from several replicas and notices that one returned a stale version (say version 6, while two others returned version 7), the client writes the newer value back to the stale replica. Self-healing with every read — but only for data that *is* read.
+- **Hinted handoff.** When a replica is unavailable, a peer can accept writes *on its behalf*, storing them as hints. When the unavailable replica returns, the peer delivers the hints and deletes them. This heals rarely-read data that read repair never touches.
+- **Anti-entropy.** A background process continually compares replicas and copies any missing data from one to another. Unlike a leader's replication log, anti-entropy has no particular ordering guarantee, and the delay before data is copied can be significant. Systems without anti-entropy can leave rarely-read values missing on some replicas, quietly reducing their effective durability.
+
+### Quorums: The Math of Overlap
+
+With `n` replicas, a write confirmed by `w` and a read served by `r`, when can we expect the read to see the write? The quorum condition:
+
+<Calculation title="Deriving the Quorum Condition w + r &gt; n" summary="Write and read sets that both exceed half the cluster must share at least one node">
+Think of each operation as choosing a set of nodes:
+  the write succeeds on some set W of w replicas,
+  the read is answered by some set R of r replicas.
+
+There are only n nodes in total, so the largest the two sets
+can be without sharing a node is w + r (a disjoint union).
+
+If w + r is greater than n, a disjoint union is impossible:
+  W and R must overlap in at least
+    w + r - n
+  nodes, and one of those overlapping nodes participated in the
+  successful write. Reading r nodes must therefore include at
+  least one replica that holds the latest value.
+
+Concrete configurations:
+  n = 3, w = 2, r = 2:
+    guaranteed overlap = 2 + 2 - 3 = 1 node
+    tolerates 1 unavailable node for both writes and reads
+  n = 5, w = 3, r = 3:
+    guaranteed overlap = 3 + 3 - 5 = 1 node
+    tolerates 2 unavailable nodes
+  n = 5, w = 4, r = 4:
+    guaranteed overlap = 4 + 4 - 5 = 3 nodes
+    tolerates 1 unavailable node, higher latency per operation
+
+Common default: n odd (3 or 5), w = r = (n + 1) / 2 rounded up,
+i.e. a bare majority. Read-heavy workloads sometimes pick
+w = n, r = 1: fast reads, but one failed node blocks all writes.
+</Calculation>
+
+Reads and writes that respect the configured `r` and `w` are called **quorum** reads and writes — think of `r` and `w` as the minimum votes an operation needs to be valid. Quorums need not be majorities: what matters is only that the write set and read set overlap. Majorities are the popular special case because they tolerate up to `n / 2` (rounded down) node failures while guaranteeing overlap; other assignments trade fault tolerance for flexibility.
+
+You can also configure `w + r <= n`. The operations still go to all `n` replicas, but fewer votes are needed, so latency drops and availability rises — at the cost of a growing probability that the read set entirely misses the write set, returning stale values. Only when reachable replicas fall below `w` (for writes) or `r` (for reads) does the database become unavailable for that operation.
+
+### Why the Quorum Condition Is Necessary but Not Sufficient
+
+The pigeonhole derivation above is sound, yet quorum consistency in real systems is weaker than it looks. The overlap argument protects you only if the "same write lands on the same nodes" premise holds — and several realistic situations break it:
+
+1. **Concurrent writes.** Two clients write the same key at the same time. The writes land on overlapping but differently-ordered subsets of replicas; there is no single "most recent" value, and quorum reads can return either — possibly flipping between them on successive reads until conflict resolution converges the replicas. This is the topic of [versioning-and-concurrent-writes](/courses/data-intensive-applications/05-replication/versioning-and-concurrent-writes).
+2. **Partially failed writes are not rolled back.** A write reaches two replicas when a third's disk fills; the third fails, so the write is reported as failed — but the two replicas that did accept it keep the value. Subsequent reads may or may not return a value from a write the client was told had failed.
+3. **Replica restoration.** A node holding a new value crashes and is restored from a replica (or backup) holding an older value. The number of replicas carrying the new value silently falls below `w`, and the quorum condition breaks from underneath you.
+4. **Rebalancing.** While data moves between nodes (see *Sharding*), replicas can disagree about which nodes are the home of a key, so a write's `w` nodes and a later read's `r` nodes may not be the same set at all.
+5. **Sloppy quorums.** As discussed below, when writes spill over onto non-home nodes, the overlap guarantee disappears entirely until hinted handoff completes.
+6. **Clock skew under last-write-wins.** If the database orders writes by real-time clock timestamps (Cassandra and ScyllaDB do), a node with a fast clock produces writes that silently defeat later writes from honest clocks — independent of any quorum arithmetic.
+
+On top of all this, quorums do not give you the session guarantees from [replication lag and consistency](/courses/data-intensive-applications/05-replication/replication-lag-and-consistency-guarantees): a client can write a value (acknowledged by `w` replicas) and then read a stale value, because its read set may be dominated by replicas that have not yet processed the write. Stronger guarantees require transactions or consensus.
+
+<Callout type="info" title="Monitoring Staleness in a Leaderless Cluster">
+In a leader-based system, replication lag is easy to measure: every node has a position in the ordered replication log, and lag is the leader's position minus the follower's. In a leaderless system there is no fixed order, so staleness is much harder to quantify — the number of stored hints is a crude proxy. Research such as probabilistically bounded staleness (PBS) has modeled the expected percentage of stale reads as a function of n, w, r, and network latency, but this remains uncommon in production dashboards. When you operate a leaderless store, treat w and r as probabilistic dials, not correctness switches, and add staleness measurement to your monitoring requirements.
+</Callout>
+
+### Sloppy Quorums and Hinted Handoff
+
+Quorums tolerate individual node failures, but a network interruption can cut a *client* off from many database nodes at once. The nodes are alive and serving other clients fine — but this client cannot reach `w` of the right ones. The designer faces a choice:
+
+- Return errors whenever the home nodes for a key cannot form a quorum, or
+- Accept writes anyway, storing them on *any* reachable nodes, even though those nodes are not among the key's designated `n` homes.
+
+The second option is a **sloppy quorum**: writes and reads still require `w` and `r` successful responses, but those responses may come from nodes outside the key's usual placement. The analogy is locking yourself out of your house: you sleep on a neighbor's couch until you find your keys. When the network heals, **hinted handoff** moves those temporarily-housed writes back to their proper home nodes — your neighbor politely asks you to go home.
+
+The crucial subtlety: a sloppy quorum is not a quorum at all in the consistency sense. It is a *durability* guarantee only — the data exists on `w` nodes *somewhere*. Until hinted handoff completes, there is no guarantee that a subsequent read of `r` nodes will see the write, because the write may live on none of the nodes the read touches. Sloppy quorums are therefore an availability feature, optional in every common Dynamo-style implementation (enabled by default in Riak; exposed as the `ANY` consistency level in Cassandra and ScyllaDB and disabled by default).
+
+### Single-Leader Versus Leaderless Performance
+
+Leader-based systems can offer strong guarantees that leaderless systems cannot, and their weaknesses mirror each other:
+
+- **Leader bottlenecks.** Reading from the leader for freshness caps read throughput at one node's capacity; a slow leader slows every client; a dead leader freezes the system for the duration of failover.
+- **Leaderless resilience.** No failover exists, requests fan out in parallel, and hedging takes the fastest responses — so a slow or degraded node barely affects latency. The system treats gray failures as normal traffic, which is exactly where the design shines.
+- **Leaderless costs.** Hinted handoff adds load precisely when the system is already strained (a recovering replica is both catching up and serving traffic); larger quorums wait for more responses, so latency grows with `r` and `w` — in practice quorums seldom exceed four out of seven or five out of nine; and large interruptions can force the sloppy-quorum fallback with its weaker guarantees.
+
+Multi-leader replication goes further still on resilience — a client needs only its local leader — but reads there can be arbitrarily stale. Quorum reads and writes sit in between: strong fault tolerance plus a high probability of fresh reads.
+
+### Multi-Region Leaderless Operation
+
+Leaderless designs extend naturally across regions because they already tolerate conflicting concurrent writes and network interruptions:
+
+- **Cassandra and ScyllaDB** define `n` across *all* regions: the coordinator forwards each write to every local replica plus one replica per remote region, which then fans out to its regional peers — avoiding multiple cross-region hops per write. Consistency levels decide what you wait for: a quorum across all regions (strongest), a local-region quorum only (fastest, staleness risk in between), or per-region quorums.
+- **Riak** keeps `n` within a single region: all client traffic stays local, and cross-region replication happens asynchronously between clusters — architecturally the multi-leader style from the previous lesson, layered on top of leaderless operation within each region.
+
+## Practical Worked Examples
+
+### Worked Example: One Node Down, End to End
+
+A cluster of three replicas (`n = 3`, `w = 2`, `r = 2`) serves key `user:42`. Replica 3 goes down for a reboot.
+
+1. **Write during the outage.** A client writes `v7` (version 7) to all three replicas in parallel. Replicas 1 and 2 acknowledge; replica 3 is down. Two acknowledgments meet `w = 2`, so the write succeeds — no failover, no error, no special code path.
+2. **Read during the outage.** A client reads from all three replicas; replicas 1 and 2 respond with `v7`. Two responses meet `r = 2`, and both carry version 7, so the client returns `v7` without waiting for replica 3.
+3. **Recovery and read repair.** Replica 3 rejoins, still holding `v6`. The next read hits all three replicas: two answer `v7`, one answers `v6`. The client detects the stale response and writes `v7` back to replica 3 — read repair, at the cost of one extra write.
+4. **The unread-key problem.** Key `user:99` was also written during the outage but is never read. Read repair will never fix replica 3's copy. Only anti-entropy (background comparison) — or hinted handoff, if a peer stored hints during the outage — brings replica 3 up to date for that key.
+
+### Worked Example: When the Quorum Condition Fails Anyway
+
+<WorkedExample title="A Reported-Failed Write That Reads Back Successfully">
+Take `n = 3`, `w = 3`, `r = 2` (satisfying the quorum condition, since 3 + 2 = 5, greater than 3). A client writes `v2` to all three replicas. Replicas 1 and 2 acknowledge; replica 3's disk is full, so it errors and the write is reported to the client as <em>failed</em>. Nothing rolls back on replicas 1 and 2.
+
+Minutes later, another client reads with `r = 2`. If its read set is replicas 1 and 2, it sees the value from the "failed" write. Now suppose replica 1 is later restored from a snapshot taken before the write: only replica 2 holds `v2`, which is below `w = 3`, so a subsequent read of replicas 1 and 3 returns the older `v1` — a value that was overwritten by a write the first client was told had failed, and then resurfaced. Every step obeyed the configured quorums; the guarantee still broke, because quorum overlap assumes replicas never lose values they once acknowledged.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+The sequence below shows the full lifecycle of a write and a read in a leaderless cluster with one node down, including the catch-up mechanisms.
+
+<ArchitectureDiagram
+  title="Leaderless Write and Read With One Replica Down"
+  caption="Writes and reads fan out to all replicas in parallel; quorum counting decides success, and read repair brings the recovered replica back up to date."
+>
+```mermaid
+sequenceDiagram
+  participant C1 as Client 1
+  participant C2 as Client 2
+  participant R1 as Replica 1
+  participant R2 as Replica 2
+  participant R3 as Replica 3 (down)
+  C1->>R1: write key = v7
+  C1->>R2: write key = v7
+  C1--xR3: write key = v7 (no response)
+  R1-->>C1: ok
+  R2-->>C1: ok
+  Note over C1: 2 acks >= w = 2, write succeeds
+  C2->>R1: read key
+  C2->>R2: read key
+  C2--xR3: read key (no response)
+  R1-->>C2: v7
+  R2-->>C2: v7
+  Note over C2: 2 responses >= r = 2, returns v7
+  Note over R3: replica recovers, still holds v6
+  C2->>R3: read key
+  R3-->>C2: v6 (stale)
+  Note over C2: detects stale response
+  C2->>R3: write key = v7 (read repair)
+```
+</ArchitectureDiagram>
+
+1. **Fan out.** The client addresses all `n` replicas directly (or through a coordinator that does so on its behalf). Replicas are equal; no ordering is imposed on concurrent writes.
+2. **Count votes.** The write succeeds at the first `w` acknowledgments; the read returns at the first `r` responses, choosing the greatest version number seen.
+3. **Heal in the background.** Read repair fixes stale replicas on the read path; hinted handoff delivers buffered writes to recovered nodes; anti-entropy sweeps the rest.
+4. **Converge.** After healing, all replicas hold the same versions — the "eventual" in eventual consistency. The delay depends entirely on read patterns and healing cadence, which is why staleness monitoring matters.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Leaderless quorum replication against the leader-based alternatives."
+  headers={["Dimension", "Single-Leader", "Multi-Leader", "Leaderless (Quorum)"]}
+  rows={[
+    ["Write path", "All writes through one leader", "Each region's leader accepts writes", "All replicas accept writes in parallel"],
+    ["Node failure response", "Failover required for leader loss", "Regions continue independently", "No failover - votes still reach quorum"],
+    ["Slow (gray) nodes", "Poison the leader or force failover", "Local leader absorbs or suffers", "Ignored via hedging on fast replicas"],
+    ["Freshness of reads", "Fresh from leader, stale from followers", "Arbitrarily stale across leaders", "High probability if w + r > n, never guaranteed"],
+    ["Conflict handling", "Leader serializes - none needed", "Required - detected asynchronously", "Required - may surface during repair or reads"],
+    ["Invariants (uniqueness, constraints)", "Enforceable on the leader", "Not enforceable", "Not enforceable"],
+    ["Latency scaling", "Leader-bound", "Local writes", "Grows with w and r - quorums rarely exceed 5 of 9"]
+  ]}
+/>
+
+Choosing among the three is choosing which failure modes you prefer. Single-leader buys simplicity and strong consistency at the cost of leader-centric fragility. Multi-leader buys local writes at the cost of conflicts and weak guarantees. Leaderless buys graceful degradation and tail-latency resilience at the cost of conflict handling, probabilistic freshness, and harder monitoring. Many real systems mix: leaderless replication for high-churn, mergeable data (carts, counters, feeds) and single-leader or consensus-based storage for invariant-heavy data.
+
+## Real-World Engineering Context
+
+- **Verified — Dynamo lineage:** Amazon's 2007 SOSP paper on the internal Dynamo system introduced leaderless replication with sloppy quorums and hinted handoff for always-available shopping-cart-style workloads; Dynamo itself was never released outside Amazon. Riak, Cassandra, and ScyllaDB are the best-known open Dynamo-style stores.
+- **Verified — DynamoDB is different:** Amazon's public DynamoDB service uses single-leader replication based on Multi-Paxos — despite the name, it is not the architecture in this lesson.
+- **Verified — hedging:** Google's *The Tail at Scale* (Dean and Barroso) documents request hedging — sending the same request to multiple replicas and using the fastest response — as a standard technique against tail latency; leaderless systems make it the default read path.
+- **Verified — consistency levels:** Cassandra and ScyllaDB expose `ANY`, `ONE`, `QUORUM`, and friends as per-request consistency levels, with `ANY` mapping to sloppy quorums and hinted handoff; Riak enables sloppy quorums by default.
+- **Verified — staleness research:** the PBS (probabilistically bounded staleness) work of Bailis et al. quantified expected stale-read rates for given `n`, `w`, `r`, and network conditions — useful reading before trusting a quorum configuration in production.
+- **Hypothetical teaching example:** the metadata service with one rebooting replica is invented to make the mechanics concrete; substitute any HA key-value workload you operate.
+
+For the CAP-theorem framing of quorum overlap during partitions, see the [CAP theorem lesson](/courses/system-design/05-distributed-systems/cap-theorem) in the system design course.
+
+## Code Example
+
+A minimal simulator of quorum reads and writes shows how the counting works and where it fails. Inputs are replica responses; outputs are the decision. Limitations: it models only a single key, no concurrency, and no anti-entropy.
+
+```ts
+interface Replica { alive: boolean; version: number; value: string; }
+
+class LeaderlessCluster {
+  private replicas: Replica[] = [];
+
+  constructor(n: number) { this.replicas = Array.from({length: n}, () => ({alive: true, version: 0, value: ""})); }
+
+  kill(i: number): void { this.replicas[i].alive = false; }
+  revive(i: number): void { this.replicas[i].alive = true; } // still stale!
+
+  write(value: string, w: number): { ok: boolean; acks: number } {
+    let acks = 0;
+    for (const r of this.replicas) if (r.alive) {
+      r.version += 1; r.value = value; acks += 1;
+    }
+    return { ok: acks >= w, acks };
+  }
+
+  read(r: number): { ok: boolean; value?: string; version?: number } {
+    const seen = this.replicas.filter((rep) => rep.alive).slice(0, r);
+    if (seen.length < r) return { ok: false };
+    const best = seen.reduce((a, b) => (b.version > a.version ? b : a));
+    return { ok: true, value: best.value, version: best.version };
+  }
+}
+
+// With n = 3, w = 2, r = 2: kill one replica, write still succeeds
+// (2 acks >= 2), read still returns the latest version. But if you
+// revive the stale replica and its read set outranks the fresh ones,
+// you will see why overlap arguments need read repair to hold.
+```
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Believing w + r > n Guarantees Fresh Reads">
+The quorum condition guarantees overlap between the write's acknowledgment set and the read's response set — nothing more. Concurrent writes, partially failed writes that are never rolled back, replicas restored from old backups, rebalancing in flight, sloppy quorums, and clock-skewed last-write-wins can all defeat freshness even with `w + r` well above `n`. Quorums make stale reads *less likely*; they do not make them impossible.
+</Warning>
+
+<Warning title="Treating a Sloppy Quorum as a Consistency Mechanism">
+A sloppy quorum is a durability promise, not a consistency one. Writes accepted by non-home nodes are invisible to reads until hinted handoff returns them. If your application logic assumes "write acknowledged means the next quorum read sees it," sloppy quorums will violate that assumption during exactly the network incidents when you are already having a bad day.
+</Warning>
+
+- **Assuming no failover means no failure handling.** Leaderless systems avoid leader failover, but hinted handoff, read repair, and anti-entropy are real subsystems that add load during recovery — the moment a long-offline replica rejoins, it both floods and gets flooded.
+- **Setting `w = 1, r = 1` for speed without measuring.** Small quorums minimize latency but give zero read/write overlap: every read risks missing the latest write. Choose `w + r <= n` configurations only for data whose staleness you have explicitly budgeted.
+- **Forgetting session guarantees.** Quorum reads do not give you read-your-writes or monotonic reads for free; a client can write successfully and immediately read a stale value. Weaker guarantees need application-side mitigation, as discussed in the replication-lag lesson.
+
+## Failure Scenarios
+
+1. **The resurrected replica.** A node crashes after acknowledging writes and is restored from a two-hour-old snapshot. The number of replicas holding recent writes for some keys drops below `w`, and quorum reads start returning old values. *Detection:* version-count metrics per key, anti-entropy divergence alarms. *Recovery:* replay the replication backlog from live peers before returning the node to service.
+2. **The silent partial write.** A write reaches two of three replicas; the third rejects it (disk full), so the client sees an error — but the value persists on those two replicas. Later reads return a value from an "unsuccessful" write; downstream systems that compensated for the failure (e.g., issued a refund) now see the original write anyway. *Detection:* audit logs comparing client-visible write outcomes with stored values. *Recovery:* treat failed writes as indeterminate; reconcile out-of-band.
+3. **Handoff storm.** A replica is offline for an hour, accumulating hints on every peer. It rejoins; all peers simultaneously deliver their hints while the replica also serves fresh traffic, saturating its disk and network — the recovery load is concentrated at the worst possible time. *Detection:* hint-queue depth metrics. *Recovery:* rate-limit handoff delivery and stagger rejoin.
+4. **Partitioned client, sloppy quorum.** A network split isolates a batch of clients from their keys' home nodes. Writes succeed via `ANY`-style sloppy quorums onto foreign nodes; after the split heals, hinted handoff returns them — but any read issued before handoff completes silently misses them. *Detection:* compare write and read patterns around partition windows. *Prevention:* disable sloppy quorums for data that cannot tolerate write-then-read misses.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A Dynamo-style cluster has n = 5 replicas for a key, configured w = 2 and r = 2. A write is acknowledged by 2 replicas. Which statement is accurate?"
+  options={[
+    "Any subsequent read of 2 replicas is guaranteed to return the new value",
+    "The read may entirely miss the write's 2 nodes, because w + r = 4 is not greater than n = 5, so overlap is not guaranteed",
+    "The write is invalid because w must be a majority",
+    "Reads must contact all 5 replicas to be consistent",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> The overlap guarantee requires <code>w + r &gt; n</code>. Here <code>2 + 2 = 4</code>, which does not exceed <code>n = 5</code>, so the write set of 2 nodes and the read set of 2 nodes can be completely disjoint — the read of two nodes may pick two of the three replicas that never saw the write and return a stale value. Quorums need not be majorities in general, but they must satisfy the overlap condition for freshness to be likely; this configuration trades freshness for lower latency and higher availability.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain why leaderless systems have no failover, and why that is a bigger advantage during gray failures than during clean node crashes."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Failover exists because a leader is a single point of write coordination: when it is unavailable, another node must be promoted and clients re-routed before writes can resume. In a leaderless system all replicas are equal — a write or read is valid once <code>w</code> or <code>r</code> replicas respond, whichever they are. Losing a node just reduces the acknowledgment count; the protocol is unchanged.</p>
+    <p>The advantage is largest for gray failures because a leader-based system must make a binary decision — treat the slow leader as alive (everyone suffers its latency) or dead (trigger disruptive failover on what might be a temporary hiccup). A leaderless system never makes that decision: parallel requests plus hedging simply route around the slow replica with no protocol state change at all.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You run a leaderless store with n = 3, w = 2, r = 2. During a network incident, a client could not reach any of the two usual replicas for key K and its write was accepted via a sloppy quorum on two foreign nodes. The client immediately reads K with r = 2 from reachable nodes. Explain what the read returns and why, and what eventually restores normal behavior."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The read is <em>not</em> guaranteed to return the just-written value, even though the write was acknowledged and <code>w + r = 4 &gt; 3</code>. The quorum condition only guarantees overlap between the write set and the read set when both use the same home nodes; a sloppy quorum breaks that premise — the write lives on two foreign nodes, and if the read's two reachable nodes are not among them, it returns the old value (or nothing).</p>
+    <p>Normal behavior is restored when the network heals and hinted handoff delivers the buffered write from the foreign nodes back to the key's home replicas. From then on, ordinary quorum arithmetic applies again. This is why sloppy quorums are described as a durability guarantee rather than a consistency one.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Leaderless (Dynamo-style) replication lets any replica accept writes: clients or coordinators fan writes out to all n replicas and succeed on w acknowledgments; reads fan out and take r responses, using version numbers to pick the freshest.",
+    "There is no failover in a leaderless system — a down or slow replica merely reduces the acknowledgment count, and request hedging on parallel requests absorbs gray failures gracefully.",
+    "The quorum condition w + r > n forces the write set and read set to overlap in at least w + r - n nodes; a common default is n odd with w = r = (n + 1) / 2.",
+    "The condition is necessary but not sufficient: concurrent writes, non-rolled-back partial writes, replicas restored from old backups, rebalancing, sloppy quorums, and clock-skewed last-write-wins can all produce stale reads anyway — and session guarantees like read-your-writes do not come free.",
+    "Replicas heal through read repair (fix stale responses on the read path), hinted handoff (peers buffer writes for unavailable nodes), and anti-entropy (background comparison) — the three mechanisms that make 'eventual' consistency concrete.",
+    "Sloppy quorums accept writes on non-home nodes during network trouble to preserve availability; they guarantee durability only, not read visibility, until hinted handoff returns the data home."
+  ]}
+/>

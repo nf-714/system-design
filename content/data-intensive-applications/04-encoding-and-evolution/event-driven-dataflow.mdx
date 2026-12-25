@@ -1,0 +1,257 @@
+---
+title: "Event-Driven Dataflow: Message Passing Between Services"
+description: "Asynchronous message passing through brokers: queues vs topics, what brokers buy you over direct RPC, event notifications vs state-carrying events, the coupling each choice creates, and the bridge to stream processing."
+module: "04-encoding-and-evolution"
+order: 5
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["dataflow-through-services-rest-and-rpc", "durable-execution-and-workflows", "event-sourcing-and-cqrs-models"]
+tags: ["message-broker", "events", "pub-sub", "kafka", "event-driven-architecture", "coupling"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain how message-passing dataflow differs from RPC—one-way, asynchronous, through an intermediary—and what a message broker buys: buffering, redelivery, fan-out, and decoupling.
+- Distinguish **load-balanced queues** from **publish/subscribe topics**, and choose the right pattern for a workload.
+- Contrast **event notifications** with **state-carrying events** and reason about the coupling, staleness, and ordering consequences each imposes on consumers.
+- Describe how messages are encoded and evolved (schemas, registries, preserving unknown fields through republishing), and connect this dataflow style to the stream processing module ahead.
+
+## Introduction
+
+So far this module has followed data through two channels: databases, where a writer encodes now and a reader decodes in the future; and services, where a caller blocks on a synchronous request/response. There is a third channel that sits between them—**asynchronous message passing**. In this style, the request is called an **event** (or message), the sender does not wait for the recipient to process it, and instead of a direct network connection the message travels through an intermediary called a **message broker** (also event broker, message queue, or message-oriented middleware), which stores the message temporarily.
+
+The result is a different shape of system: senders publish and forget; consumers receive at their own pace; the broker absorbs failures, spikes, and deploys on both sides. This is the dataflow style behind event-driven architectures, and it is also the on-ramp to stream processing, where events become an unbounded, replayable log rather than transient mail. This lesson covers the mechanics (brokers, queues, topics), the encoding and evolution concerns that carry over from earlier lessons, and a design decision that quietly defines most event-driven architectures: what an event *contains*. For a broader architectural treatment, pair this with the companion lesson at `/courses/system-design/06-event-driven-architecture/event-driven-architecture`.
+
+## The Problem Before the Solution
+
+A retailer runs a monolith split into services. When a customer places an order, five things must eventually happen: the warehouse reserves stock, email and push notifications fire, analytics updates, fraud scoring runs, and a partner fulfillment service is notified. The first implementation is a chain of synchronous REST calls from the order service to all five dependencies, each with the timeout/retry/idempotency burden from the services lesson.
+
+The failure pattern is immediate:
+
+1. **Cascade.** The analytics service deploys and is slow for two minutes. Order placement slows with it—five sequential calls means the worst dependency defines the checkout latency, and its outage *is* checkout's outage.
+2. **Coupling.** Adding a sixth consumer (loyalty points) means editing the order service: a new call, new retry logic, new failure handling. The order team becomes a bottleneck for every other team's feature.
+3. **No buffer.** A flash sale doubles order volume; the warehouse service, three times slower than normal, starts timing out. There is no way to say "take a breath and catch up"—the load arrives at full speed or the caller's thread pool melts.
+4. **Point-to-point discovery.** Every consumer's address lives in the order service's config; the operational surface grows one integration at a time.
+
+The fix is not a better REST call. It is changing the communication model: the order service announces that an order was placed, once, and everything else subscribes to that fact.
+
+## First-Principles Explanation
+
+### What a broker buys you over direct RPC
+
+Routing every message through a broker changes the failure and coupling model structurally:
+
+- **Buffering.** If a recipient is unavailable or overloaded, the broker holds the message. The warehouse can fall behind during a flash sale and catch up afterward, without the order path ever noticing.
+- **Redelivery.** If a consumer crashes mid-processing, the broker redelivers—messages are not lost to a crashed process the way an in-flight RPC is.
+- **No address book.** Senders do not need recipients' IP addresses or ports; the problem of service discovery from the previous lesson largely evaporates because sender and recipient never connect directly.
+- **Fan-out.** One message can reach several recipients.
+- **Logical decoupling.** The sender publishes and does not care who consumes. New consumers attach without touching the producer.
+
+The price is asynchrony itself: the sender gets no synchronous confirmation, no return value, and no notion of "done." If you need a reply, it must come back on a separate channel—and now you own a distributed request/response built on messaging, with all the correlation complexity that implies.
+
+### Two distribution patterns: queues and topics
+
+Brokers support two dominant delivery shapes, and confusing them is a classic design error:
+
+- **Load-balanced queue:** a producer appends messages to a named queue; one consumer *among several* receives each message. This parallelizes work—three consumer instances share the backlog, each message processed once.
+- **Publish/subscribe topic:** a producer publishes to a named topic; the broker delivers a copy to *every* subscriber. This broadcasts facts—the warehouse, the notifier, and analytics all see the same `OrderPlaced` event.
+
+A topic fans out a fact; a queue shares out work. A common topology combines them: a topic feeds per-consumer queues, so each downstream service gets its own copy *and* its own parallel workers.
+
+### Message durability and retention
+
+Brokers differ in what happens after delivery. Most write messages to disk so a broker crash does not lose them, but many **delete messages after consumption**—the queue is a mailbox, not a database. Some can be configured to **retain messages indefinitely**, which is the doorway to event sourcing: the log becomes the system of record, holding events you can replay for new consumers, audits, or rebuilds. That retention decision is also exactly where this lesson hands off to stream processing (module 11 of this course), where the broker is treated as a durable, append-only log that can be reprocessed at will.
+
+### Event notifications vs. state-carrying events
+
+The quiet design decision in every event-driven system: **what does the event contain?**
+
+**An event notification** is a minimal announcement: *"Order 4192 was placed."* It carries identifiers and perhaps a timestamp, and tells the world that *something happened*, pointing at it. Consumers that need details must call back—fetch the order from the order service's API.
+
+**A state-carrying event** carries the goods with it: the full `OrderPlaced` payload—items, totals, address, the state at the moment the event occurred. Consumers are self-sufficient: they never call back, because the facts they need are embedded in the message they already received.
+
+The trade-offs run in both directions:
+
+- **Coupling.** A notification couples consumers to the *producer's API* (a callback is an RPC, with all the availability and latency exposure of the services lesson). A state-carrying event couples consumers to the *producer's schema* (every consumer must decode the payload, and the payload's schema evolution rules—field tags, defaults, registries from earlier lessons—now govern your integration). You choose which dependency you can live with.
+- **Staleness and ordering.** Notifications are accurate at read time—the callback fetches live state—but two notifications processed out of order can make a consumer act on stale facts, and the callback happens at *consumer* pace, racing with further changes. State-carrying events are a snapshot at emit time: self-consistent, but potentially out of date by the time they are processed, and a consumer replaying a long backlog processes ancient history with full confidence.
+- **Payload bloat.** State-carrying events are bigger; if 90% of the payload serves one consumer, most bytes are dead weight for the rest.
+- **Availability.** A notification's consumer fails if the producer's read API fails, even though events flowed fine. A state-carrying consumer keeps working through producer outages because everything it needed arrived in the message.
+
+Practical systems mix both: notifications for "come look" workflows with human-scale freshness needs; state-carrying events (the majority, in most modern event-driven designs) where consumer autonomy, replayability, and decoupling matter more.
+
+### Encoding and evolution in the event path
+
+Brokers are agnostic about content—a message is bytes plus broker metadata. Everything from this module applies directly: protobuf or Avro or JSON for the payload, a **schema registry** beside the broker to hold valid versions and check compatibility before a producer ships a new schema (as covered in the schema evolution lesson). Two event-specific hazards deserve emphasis:
+
+1. **Republishing drops unknown fields.** A service consumes, decorates, and republishes events (a classic enrichment step). If it decodes into model classes one schema version behind, the new fields vanish downstream. Preserve unknown fields, or re-encode from the original bytes.
+2. **Rolling upgrades now span three parties.** During a deploy, a new producer, an old consumer, and a broker full of retained old-format messages coexist—both directions of compatibility matter again, sometimes for as long as retention lasts.
+
+### Distributed actor frameworks
+
+The **actor model** is a programming model where concurrent logic lives in actors that communicate by asynchronous messages and process one message at a time—no shared state, no locks. Distributed actor frameworks (Akka, Orleans, Erlang/OTP) extend this across nodes, transparently encoding inter-node messages into bytes. Location transparency works *better* here than in RPC, because the actor model already assumes messages may be lost even within a single process; the local/remote mismatch is small. But rolling upgrades still require the same forward/backward compatibility discipline for actor messages—which is why Akka's default Java serialization is a known trap, and protobuf plug-ins are the recommended path.
+
+## Practical Worked Examples
+
+<Calculation title="Buffering Through a Flash Sale" summary="The broker converts a traffic spike from an outage into a backlog with a measurable catch-up time">
+Normal order rate: 500 orders/second, each producing one OrderPlaced event.
+Warehouse consumer capacity (3 instances): 600 events/second.
+Flash sale: order rate triples to 1,500 events/second for 10 minutes.
+
+Excess arrival rate during the spike = 1,500 - 600 = 900 events/second
+Spike duration = 10 min x 60 = 600 seconds
+Backlog accumulated = 900 x 600 = 540,000 events (buffered by the broker)
+
+Catch-up after the spike (normal rate 500/sec, capacity 600/sec):
+  Spare capacity = 600 - 500 = 100 events/second
+  Drain time = 540,000 / 100 = 5,400 seconds = 90 minutes
+
+Interpretation: the order path never failed, but the warehouse runs 90 minutes
+behind after a 10-minute spike. If the business needs 15-minute catch-up,
+capacity must grow: required rate = 500 + 540,000/900 = 1,100 events/second,
+roughly doubling consumer instances. The broker did not remove the capacity
+question; it moved the failure from "checkout is down" to "how far behind
+can the warehouse be," which is a business decision you can now have.
+</Calculation>
+
+<WorkedExample title="Choosing notification vs. state-carrying for two consumers">
+Fraud scoring needs the order total, items, and shipping address immediately, from the moment the order is placed: give it a state-carrying `OrderPlaced` event—no callback, works even if the order service is down for maintenance, and the payload is exactly what the model needs.
+
+A partner-finance integration, by contrast, must reconcile against the authoritative ledger, not a snapshot that may already be superseded: give it a notification-style event carrying the order ID, and let it call back for live state—accepting that its correctness depends on the order service's read API, in exchange for never acting on stale data. One topic, two consumption styles, chosen per consumer by what each does with the data.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Designing the order event flow from the problem statement:
+
+1. **Define the event.** Choose `OrderPlaced` as a state-carrying event (order ID, items, totals, timestamp), registered with the broker's schema registry as an Avro or protobuf subject; the compatibility rules of the schema evolution lesson gate every change.
+2. **Choose the pattern.** Publish to a topic (all subscribers need the fact), not a queue (the work is not shareable across business functions).
+3. **Add per-consumer isolation.** If the broker supports it, bridge the topic into per-service queues, so one slow consumer's backlog never blocks another's delivery.
+4. **Set delivery semantics.** At-least-once with redelivery after consumer crashes; consumers must therefore be idempotent (dedupe by event ID), because a crash mid-processing means the same event arrives twice.
+5. **Decide retention.** Days for operational replay, or indefinitely if this log is the audit trail or the event-sourced system of record.
+6. **Deploy with rolling-upgrade discipline.** New producers, old consumers, retained old messages: schema compatibility in both directions, checked in CI.
+7. **Watch the lag.** Consumer lag (backlog depth) is the health metric of this architecture—it tells you a downstream service is failing or under-provisioned before customers do.
+
+```mermaid
+flowchart LR
+  P["Order service: publishes OrderPlaced once"] --> T["Topic: OrderPlaced (broker-buffered, schema-registry-gated)"]
+  T --> Q1["Queue: warehouse group"]
+  T --> Q2["Queue: notifications group"]
+  T --> Q3["Queue: analytics group"]
+  Q1 --> W1["Consumer A"]
+  Q1 --> W2["Consumer B (load-balanced: each message processed once)"]
+  Q2 --> N["Notifier (every subscriber sees every message)"]
+  Q3 --> AN["Analytics (independent backlog, independent lag)"]
+  T -. "retained log: replay for new consumers or event sourcing" .- ES["Archive and replay"]
+```
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Asynchronous messaging is a different contract with the network; each choice trades availability for observability and simplicity."
+  headers={["Dimension", "Synchronous RPC", "Asynchronous via broker"]}
+  rows={[
+    ["Sender knowledge of outcome", "Immediate success/failure (with the timeout blind spot)", "None: fire and forget; failures surface as consumer lag, not caller errors"],
+    ["Failure isolation", "Consumer outage is the caller's outage", "Consumer outage is a growing backlog the broker absorbs"],
+    ["Latency", "One network round trip, felt by the user", "Queued, often sub-second, but unbounded under backlog"],
+    ["Coupling", "Direct address plus API knowledge; adding consumers means editing the producer", "Publisher knows nothing of consumers; new subscribers attach freely"],
+    ["Debugging", "A single traceable call", "Distributed: correlation IDs, lag dashboards, and replay tooling required"],
+    ["Ordering and duplicates", "Naturally ordered per call", "Ordering only per partition/queue; at-least-once delivery means consumer idempotency is mandatory"],
+  ]}
+/>
+
+And within the event style, the payload decision:
+
+<TradeOffTable
+  caption="What an event carries determines which dependency your consumers inherit."
+  headers={["Event style", "Pros", "Cons"]}
+  rows={[
+    ["Notification (pointers only)", "Small payloads; consumers read live, authoritative state", "Callback is an RPC: couples consumer to producer availability and API; stale-act races under out-of-order processing"],
+    ["State-carrying (full snapshot)", "Self-sufficient consumers; replayable history; works through producer outages", "Couples consumers to the payload schema and its evolution rules; snapshot may be stale when processed; larger messages"],
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Apache Kafka** made long-retention, log-based messaging mainstream: instead of deleting consumed messages, it retains them for days or indefinitely, which turns the broker into the replayable event stream that stream processing is built on (verified: Kafka's design is covered in depth in module 11 of this course). **RabbitMQ, ActiveMQ, NATS, and Redpanda** cover the rest of the spectrum from classic queueing to Kafka-compatible log storage; cloud offerings include Amazon Kinesis, Azure Service Bus, and Google Cloud Pub/Sub.
+- **Confluent Schema Registry** exists precisely for this dataflow: producers and consumers deploy independently while the broker retains old messages, so schema compatibility must be checked centrally rather than by convention.
+- **Erlang/OTP's actor model** famously achieves production nine-ish availability folklore with message-passing semantics that assume loss and reordering from the start—the same "honest about the network" stance that distinguishes brokers and actors from naive RPC.
+- **Event sourcing systems** (module 2 of this course introduced the data model) are the extreme of state-carrying events with infinite retention: the event log *is* the database, and every consumer is a replay.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Treating the broker as a database">
+Most brokers delete messages after delivery; an integration that "checks the queue later" for state it already consumed finds nothing. If you need the log to persist, retention and replay must be explicit, deliberate configuration—do not discover this in an incident.
+</Warning>
+
+<Warning title="Assuming at-most-once delivery">
+Brokers that redeliver to crashed consumers deliver **at least once**: the same event arrives twice after a consumer dies mid-processing. Every consumer must be idempotent (dedupe by event ID or apply idempotent state transitions), or your counts, charges, and notifications will drift.
+</Warning>
+
+- **Mixing up queue and topic semantics:** deploying one consumer group against a topic and wondering why only some events arrive, or three workers against a pub/sub flow and processing everything three times. The delivery contract is a design decision, not a deployment detail.
+- **Sending notifications where consumers need state:** every consumer calling back to the producer rebuilds the synchronous coupling you came here to escape, with extra steps. Default to state-carrying events; use notifications only when live reads are a correctness requirement.
+- **Ignoring consumer lag:** in an event-driven system, health is not "no errors"—it is "backlogs drain." A consumer running four hours behind fails no health check while customers see none of its effects.
+
+## Failure Scenarios
+
+1. **Poison message halts a consumer.** One malformed event makes the consumer crash; the broker redelivers it; the worker crashes again—head-of-line blocking for the whole queue. *Detection:* per-message error counters and DLQ (dead-letter queue) depth alerts. *Recovery:* route failures to a dead-letter queue after N attempts, alert on DLQ depth, and fix or forward poisoned messages deliberately.
+2. **Enrichment service silently drops new fields.** A republishing consumer on an old schema version re-encodes events without the fields it did not model; downstream analytics lose a column with no error anywhere. *Detection:* schema-version ID in message headers plus end-to-end contract tests; registry checks on republish, not just on the original producer. *Recovery:* re-derive the affected backlog from the retained log with a corrected consumer, and pin the pipeline to registry-current schemas.
+3. **Unbounded backlog during a sustained outage.** A warehouse service is down for six hours at 500 events/second; the broker buffers ~10.8 million events, and when the service returns, it drowns. *Detection:* lag dashboards with projections; alerts on drain-time, not depth alone. *Recovery:* capacity burst for catch-up, prioritized consumption (ship physical orders before analytics), and—if the events are notifications with a fresh-read callback—collapse the backlog deliberately, since order state has moved on anyway.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An order event must be processed by the warehouse (once, by whichever worker is free), and independently by the notification service (always, every message). Which combination is correct?"
+  options={[
+    "Publish to a load-balanced queue that both services consume from",
+    "Publish to a topic; give the warehouse a load-balanced consumer group and the notification service its own subscription",
+    "Publish twice to two queues, manually coordinating the two publishes in one transaction",
+    "Use a synchronous fan-out from the order service to both",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct: B.</strong> The two consumers have different delivery contracts: the warehouse wants <em>each message once</em> (load-balancing across its workers), the notifier wants <em>every message</em> (pub/sub). A topic delivers a copy to each subscriber, and within the warehouse's subscription a consumer group load-balances the copies. Option A gives each message to only one of the two services; option C invents a distributed transaction the broker does not offer; option D is exactly the synchronous coupling the architecture exists to remove.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A fraud-scoring service consumes OrderPlaced events. Product asks you to reduce its dependence on the order service, which is frequently down for maintenance. The current design is a notification-style event (order ID only) with a callback to fetch order details. What do you change, and what new obligations appear?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Change:</strong> switch to a <strong>state-carrying event</strong>—include items, totals, and address in the OrderPlaced payload. Fraud scoring becomes self-sufficient: it processes events during order-service maintenance instead of failing its callbacks.</p>
+    <p><strong>New obligations:</strong> (1) the payload schema becomes a contract—register it with a schema registry and gate changes through compatibility checks (protobuf tag rules or Avro defaults, per the schema evolution lesson); (2) values are a snapshot at emit time, so the scoring model must tolerate mildly stale data or compare event timestamps; (3) messages grow, so payload design and partitioning matter; (4) the order service must guarantee the event is emitted with the state it committed—best done via transactional outbox or CDC, previewed in the stream processing module.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="A colleague argues that message brokers solve the partial-failure problems from the RPC lesson, so consumers no longer need to think about retries or duplicates. What is wrong with that argument?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The broker moves where the failure surfaces; it does not delete it. Redelivery is the broker's core reliability feature: if a consumer crashes <em>after</em> receiving but <em>before</em> finishing, the broker sends the message again—at-least-once delivery by construction. So duplicates are now a <em>guaranteed</em> part of the consumer's world, not a rare retry artifact, and idempotent processing (dedupe by event ID, or naturally idempotent state transitions) is mandatory rather than defensive.</p>
+    <p>What the broker genuinely removes: the sender's exposure to consumer failures (buffering absorbs outages), the need for senders to know consumer addresses, and the tight coupling of sequential synchronous calls. What remains the consumer's problem: crashes mid-processing, poison messages, lag, and ordering within its queue or partition. Asynchrony converts outages into backlogs; it never converts them into nothing.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Event-driven dataflow is one-way and asynchronous through a broker: senders publish and forget; the broker buffers, redelivers to crashed consumers, fans out, and removes the need for senders to know consumers.",
+    "Load-balanced queues share work (each message processed once across a group); topics broadcast facts (every subscriber sees every message)—many real topologies combine them.",
+    "Brokers vary in retention: mailbox-style deletion after consumption versus durable, replayable logs—the latter is the gateway to event sourcing and stream processing (module 11).",
+    "Event notifications couple consumers to the producer's API and availability; state-carrying events couple them to the payload schema—choose per consumer based on whether live reads or autonomy matter more.",
+    "At-least-once delivery is the norm, so consumer idempotency is mandatory; republishing consumers must preserve unknown fields or fields silently vanish downstream.",
+    "Schema registries beside the broker make the event contract enforceable during rolling upgrades, where new producers, old consumers, and retained old messages coexist.",
+  ]}
+/>

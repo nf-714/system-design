@@ -1,0 +1,529 @@
+---
+title: "Design a Notification Service"
+description: "Architect a multi-channel notification platform fanning out 600M email, push, and SMS messages per day with versioned templates, user preference gates, idempotent deduplication, per-user throttling, provider abstraction with fallback, and full delivery state tracking."
+module: "09-case-studies"
+order: 4
+difficulty: "intermediate"
+readingTime: 20
+prerequisites: ["message-queues", "pub-sub", "delivery-guarantees", "dead-letter-queues"]
+tags: ["case-study", "notification-service", "fan-out", "templates", "push", "email", "sms", "dedup", "kafka"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Modern products send an enormous volume of **transactional and marketing notifications**: order confirmations and shipping updates (email), new-message alerts and re-engagement nudges (push), password resets and one-time codes (SMS). What starts as "call the email provider SDK from the order service" grows into a genuine platform problem: dozens of product teams sending through **three channels with different providers**, each with its own API, rate limits, failure modes, and compliance rules. Eventually the company builds a **dedicated Notification Service** — a single, multi-channel fan-out platform that every product team calls through one API.
+
+The core engineering challenges are: **fan-out at burst scale** (a marketing campaign targets `10 million` users and must not block the caller or degrade transactional traffic), **template management** (the same order-shipped event renders to HTML email, a push payload, and a 160-character SMS — in `20` locales), **user preferences as a hard gate** (a user who opted out of marketing email must never receive it, no matter what a campaign job says), **deduplication** (a retrying client must not send the same password-reset SMS five times), **throttling** (per-user daily caps and quiet hours so engagement does not become harassment), and **provider abstraction** (swap or fall back between SendGrid, SES, FCM, APNs, and Twilio without any product team changing code).
+
+This lesson designs that service end to end. It builds directly on the queue and delivery-semantics foundations from [Message Queues](/courses/system-design/06-event-driven-architecture/message-queues) and [Delivery Guarantees](/courses/system-design/06-event-driven-architecture/delivery-guarantees), and it leans on the rate-limiting patterns of the [Rate Limiter case study](/courses/system-design/09-case-studies/rate-limiter) for per-user throttling.
+
+## 2. Clarifying Assumptions
+
+Before sketching components, pin down the product and scale boundaries:
+
+- **Scale:** `200 million` registered users, `50 million` DAU. The platform delivers `600 million` notifications/day split approximately `50%` email, `40%` push, `10%` SMS.
+- **Latency asymmetry:** Transactional notifications (OTP codes, fraud alerts) must send within `p99 &lt;= 5 seconds` of the triggering event; marketing campaigns are batch jobs with a `1-hour` completion window.
+- **Channels:** Email (HTML + text), mobile push (iOS/Android), SMS. In-app notifications are a fourth lightweight channel rendered from the same events (stored, not pushed).
+- **Templates:** Versioned, locale-aware, maintained by growth and product teams through a template console — never hand-edited in service code.
+- **Preferences:** Per-user, per-category, per-channel opt-in state with regulatory teeth (marketing opt-outs must be honored within minutes).
+- **Delivery semantics:** At-least-once delivery from the event pipeline, made **effectively-once to the user** through deduplication. Exactly-once to third-party providers is impossible (their APIs are not transactional); the design goal is *no duplicate sends in practice* and *auditable delivery state*.
+- **Out of scope:** Real-time chat delivery (covered in the [Chat Application case study](/courses/system-design/09-case-studies/chat-application)) and deep analytics attribution modeling.
+
+## 3. Functional Requirements
+
+1. **Send Notification:** Product services submit a notification request (single user, batch list, or segment reference) with a `templateId`, `params`, `category`, and channels — the service resolves recipients, renders, and fans out.
+2. **Template Management:** Create, version, preview, and localize templates with named variables; the sending path always renders a specific immutable version.
+3. **User Preference Center:** Users view and change per-category, per-channel preferences; preference changes take effect for in-flight fan-out within `5 minutes`.
+4. **Delivery Tracking:** Expose per-notification state — `QUEUED`, `RENDERED`, `SENT`, `DELIVERED`, `OPENED`, `FAILED` — updated from provider webhooks, queryable by `notificationId` and aggregate dashboards per team.
+5. **Deduplication:** Duplicate submissions within a policy window (for example, the same OTP template to the same user within `60 seconds`) are collapsed to a single send.
+6. **Throttling and Quiet Hours:** Enforce per-user hourly/daily caps per channel and suppress non-critical sends during user-configured quiet hours (local time).
+7. **List Management:** Maintain unsubscribe lists, bounces, and invalid push tokens; suppress future sends accordingly.
+
+## 4. Non-Functional Requirements
+
+- **Transactional latency:** `p99 &lt;= 5 s` from `POST /v1/notifications` to provider acceptance for single-recipient transactional sends; `p99 &lt;= 2 s` for the API response itself (fan-out is asynchronous).
+- **Throughput:** Sustain `600M/day` average (`~7,000/s`), diurnal peaks of `~21,000/s`, and campaign bursts of `10M` recipients completing within `1 hour` (`~2,800 sends/s` sustained for the blast — trivially absorbable, the interesting cost is rendering and preference lookups for `10M` users at once).
+- **Availability:** `99.9%` for the ingestion API; `99.5%` for end-to-end delivery of transactional notifications (third-party providers cap real-world guarantees anyway).
+- **Durability:** Once the API returns `202 Accepted`, the notification must survive worker and broker failures — never silently lost.
+- **Idempotency:** Same request retried by a client produces one send (within the dedup policy window).
+- **Auditability:** Every state transition is recorded — which provider, which template version, which webhook said what — enough to answer "why did user X get this?" months later.
+- **Compliance:** CAN-SPAM/GDPR-style opt-out enforcement within `5 minutes`; suppression of known-bounced addresses and expired tokens.
+
+## 5. Capacity Estimation
+
+<Calculation title="Notification Service Capacity Estimation" summary="6.9k avg send QPS · 21k peak · 240 GB/day rows · ~31 GB Redis working set">
+1. Send Traffic (QPS):
+   Daily notifications = 600,000,000 (50% email, 40% push, 10% SMS)
+   Avg send QPS = 600,000,000 / 86,400 ≈ 6,944 sends/s
+   Diurnal peak (3x) ≈ 20,833 sends/s
+   Campaign burst: 10,000,000 recipients / 3,600 s ≈ 2,778 sustained sends/s
+   (in addition to baseline — total burst-hour load ≈ 9,700/s average)
+
+2. Per-Send Work Amplification (what one 'send' really costs):
+   Each send requires:
+   - 1 preference lookup (cached; ~0.05 DB reads amortized)
+   - 1 template render (in-process, ~1-3 ms)
+   - 1 dedup key write (Redis SET NX EX)
+   - 1 throttle counter update (Redis)
+   - 1 provider API call (50-500 ms network, the dominant cost)
+   - 1+ webhook-driven state updates (asynchronous, off path)
+   Effective internal ops per send ≈ 3 Redis ops + 1 provider call
+   Peak Redis ops = 20,833 x 3 ≈ 62,500 ops/s (comfortable for a 4-6 shard cluster)
+
+3. Persistent Storage:
+   Per-notification audit row ≈ 400 bytes (ids, template version, channel,
+   state transitions, provider_message_id)
+   Daily growth = 600,000,000 x 400 B = 240 GB/day
+   90-day hot window = 240 GB x 90 = 21.6 TB (partitioned by day)
+   Yearly raw = 87.6 TB → archive partitions older than 90 days to object
+   storage; delete marketing rows after 13 months per retention policy.
+
+4. Redis Working Set:
+   Preference cache (hot 50M DAU x ~300 B x 1.5 overhead) ≈ 22.5 GB
+   Dedup keys (10-minute TTL, 20,833/s x 600 s x ~80 B) ≈ 1.0 GB
+   Throttle counters (50M users x ~150 B) ≈ 7.5 GB
+   Total ≈ 31 GB live → provision 4 shards x 16 GB + replicas = 128 GB.
+
+5. Provider Capacity Math (why abstraction is mandatory):
+   Assume each provider contract caps at 10,000 emails/s and 50,000 push/s.
+   Peak email alone ≈ 20,833 x 0.5 ≈ 10,400/s → exceeds one provider's cap,
+   so production needs either two email providers, a pre-arranged burst
+   upgrade, or admission shaping — the provider pool must be abstracted so
+   capacity can be added by configuration, not code.
+</Calculation>
+
+The amplification line is the design's center of gravity: **the send itself is a cheap local render plus one slow, unreliable, third-party network call.** Everything else — queues, dedup, throttling, webhooks — exists to protect callers from that slow call and to make its outcome observable.
+
+## 6. Core Entities
+
+1. **`NotificationRequest`:** The inbound unit — `request_id` (client idempotency key), `source_service`, `template_id`, `template_version`, `params` (JSON), `category` (`TRANSACTIONAL` / `ENGAGEMENT` / `MARKETING`), `channels`, and recipients (single, list, or segment reference).
+2. **`Template`:** Immutable versioned content per channel/locale — `template_id`, `version`, `locale`, `channel`, `subject`, `body`, `render_engine` (Handlebars-style), `variables_schema`, `status` (`DRAFT` / `ACTIVE` / `RETIRED`).
+3. **`UserPreference`:** Per-user channel/category matrix — `user_id`, `category`, `email`, `push`, `sms`, `quiet_hours_start/end` (local timezone), `daily_caps`.
+4. **`NotificationRecord`:** The per-recipient auditable row — `notification_id`, `request_id`, `user_id`, `channel`, `template_id/version`, `state`, `provider`, `provider_message_id`, timestamps per transition, `failure_reason`.
+5. **`DeliveryEvent`:** Append-only webhook fact — `notification_id`, `event` (`SENT` / `DELIVERED` / `OPENED` / `BOUNCED` / `FAILED`), `provider`, `raw_payload_ref`, `occurred_at`.
+6. **`SuppressionEntry`:** A do-not-send fact — `user_id` or address/token, `channel`, `reason` (`UNSUBSCRIBE` / `BOUNCE_HARD` / `SPAM_COMPLAINT` / `EXPIRED_TOKEN`), `expires_at`.
+
+## 7. Database Schema Design
+
+Three stores with three different access patterns: a relational core (preferences, templates, audit), a day-partitioned delivery log, and Redis for hot-path gates.
+
+```sql
+-- Preference matrix: read-heavy, small rows, cached aggressively
+CREATE TABLE user_preferences (
+    user_id        BIGINT      NOT NULL,
+    category       VARCHAR(32) NOT NULL,   -- 'ORDERS', 'SECURITY', 'MARKETING', ...
+    email_opt_in   BOOLEAN     NOT NULL DEFAULT TRUE,
+    push_opt_in    BOOLEAN     NOT NULL DEFAULT TRUE,
+    sms_opt_in     BOOLEAN     NOT NULL DEFAULT TRUE,
+    quiet_start_min SMALLINT   NULL,       -- minutes from local midnight
+    quiet_end_min   SMALLINT   NULL,
+    timezone       VARCHAR(64) NOT NULL,
+    daily_cap_email  SMALLINT  NOT NULL DEFAULT 20,
+    daily_cap_push   SMALLINT  NOT NULL DEFAULT 50,
+    daily_cap_sms    SMALLINT  NOT NULL DEFAULT 5,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, category)
+);
+
+-- Immutable template versions (render path never writes here)
+CREATE TABLE templates (
+    template_id    BIGINT       NOT NULL,
+    version        BIGINT       NOT NULL,
+    locale         VARCHAR(8)   NOT NULL DEFAULT 'en-US',
+    channel        VARCHAR(8)   NOT NULL,   -- EMAIL | PUSH | SMS | INAPP
+    subject        TEXT         NULL,
+    body           TEXT         NOT NULL,
+    variables_schema JSONB      NOT NULL,
+    status         VARCHAR(8)   NOT NULL,
+    created_by    VARCHAR(64)   NOT NULL,
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (template_id, version, locale, channel)
+);
+
+-- Day-partitioned audit log (one row per recipient-channel pair)
+CREATE TABLE notification_records (
+    notification_id   BIGINT      NOT NULL,
+    request_id        VARCHAR(64) NOT NULL,
+    user_id           BIGINT      NOT NULL,
+    channel           VARCHAR(8)  NOT NULL,
+    template_id       BIGINT      NOT NULL,
+    template_version  BIGINT      NOT NULL,
+    category          VARCHAR(32) NOT NULL,
+    state             VARCHAR(16) NOT NULL,
+    provider          VARCHAR(16) NULL,
+    provider_message_id VARCHAR(128) NULL,
+    dedup_hash        CHAR(64)    NOT NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (notification_id, created_at)
+) PARTITION BY RANGE (created_at);
+
+-- Idempotent state transitions (webhook replays must not double-apply)
+CREATE TABLE delivery_events (
+    event_id        BIGINT       PRIMARY KEY,  -- provider event id or ULID
+    notification_id BIGINT      NOT NULL,
+    event_type      VARCHAR(16) NOT NULL,
+    provider        VARCHAR(16) NOT NULL,
+    occurred_at     TIMESTAMPTZ NOT NULL
+);
+```
+
+**Schema rationale:** `notification_records` is partitioned by `created_at` because the log is append-heavy and queried by time window; retention becomes `DROP PARTITION` rather than expensive `DELETE`s. The `(user_id, category)` preference key supports the single hot lookup on the fan-out path with zero joins. Dedup hashes are indexed in Redis with TTLs, not in SQL — a dedup window of minutes is a cache problem, not a database problem.
+
+## 8. API Design
+
+### Send Single Notification — `POST /v1/notifications`
+
+**Request:**
+```json
+{
+  "requestId": "req_01J9ZP4K7Q",
+  "sourceService": "checkout-service",
+  "category": "ORDERS",
+  "channels": ["EMAIL", "PUSH"],
+  "recipient": { "userId": "u_88213" },
+  "templateId": 4102,
+  "params": {
+    "orderNumber": "ORD-77341",
+    "etaDate": "March 3",
+    "trackingUrl": "https://example.com/t/ORD-77341"
+  },
+  "priority": "HIGH"
+}
+```
+
+**Response (`202 Accepted`):**
+```json
+{
+  "requestId": "req_01J9ZP4K7Q",
+  "acceptedNotifications": 2,
+  "notificationIds": ["n_55021844", "n_55021845"],
+  "statusUrl": "/v1/notifications?requestId=req_01J9ZP4K7Q"
+}
+```
+
+- **Errors:** `400` (unknown template or failed schema validation), `409 Conflict` (a duplicate `requestId` returns the original response — full idempotency), `422` (recipient has all channels suppressed — returns `acceptedNotifications: 0` with a `suppressed` reason list rather than an error, since suppression is a normal outcome).
+
+### Send Campaign — `POST /v1/campaigns`
+
+**Request:**
+```json
+{
+  "campaignId": "spring-sale-2026",
+  "segment": { "userSegmentId": "seg_lapsed_buyers" },
+  "templateId": 8801,
+  "channels": ["EMAIL", "PUSH"],
+  "category": "MARKETING",
+  "sendWindow": { "earliest": "2026-03-01T14:00:00Z", "ratePerSecond": 3000 }
+}
+```
+
+Returns `202` with a campaign record; the service expands the segment asynchronously (never inline — a `10M`-user segment in the request path would be an instant timeout).
+
+### Track State — `GET /v1/notifications/n_55021844`
+
+**Response:**
+```json
+{
+  "notificationId": "n_55021844",
+  "channel": "EMAIL",
+  "state": "DELIVERED",
+  "transitions": [
+    { "state": "QUEUED", "at": "2026-02-24T10:15:31Z" },
+    { "state": "SENT", "at": "2026-02-24T10:15:33Z", "provider": "SES" },
+    { "state": "DELIVERED", "at": "2026-02-24T10:15:41Z", "provider": "SES" }
+  ]
+}
+```
+
+### Provider Webhooks — `POST /v1/webhooks/{provider}`
+
+Ingested through the same event pipeline: `DELIVERED`, `OPENED`, `BOUNCED` events carry the `provider_message_id` we stamped at send time; an ingestion worker resolves it to our `notification_id`, appends a `delivery_events` row idempotently (keyed by provider event ID), and advances the record state through the state machine. Hard bounces and spam complaints additionally create `SuppressionEntry` rows.
+
+## 9. Initial Naive Architecture
+
+Day one, in every product team's codebase: the order service calls the email provider's SDK inline in the HTTP request handler.
+
+<ArchitectureDiagram
+  title="Stage 1: Inline Provider SDK Calls Scattered Across Services"
+  caption="Each product service renders its own email bodies and calls a provider synchronously inside user-facing requests — no dedup, no preferences, no fallback, no visibility."
+>
+```mermaid
+flowchart LR
+  User["Client"] --> OrderSvc["Order Service (inline email SDK)"]
+  OrderSvc -->|"SMTP / REST, 200-800 ms, sync"| EmailProvider["Email Provider"]
+  AuthSvc["Auth Service (inline SMS SDK)"] -->|"REST, sync"| SmsProvider["SMS Provider"]
+  MobileSvc["Mobile Backend (inline push SDK)"] -->|"REST, sync"| PushProvider["Push Provider"]
+```
+</ArchitectureDiagram>
+
+### Stage 1 Component Responsibilities
+
+- **Product services:** Each embeds provider SDKs, hand-builds message bodies per channel, and sends inside request handlers.
+- **Providers:** Third-party email/SMS/push gateways, each with its own API, credentials, and rate limits.
+
+## 10. End-to-End Request Flow
+
+1. **Order flow (Stage 1):** Client places order -> order service commits the order, then calls the email provider's REST API inline with a hand-built HTML body -> the provider responds `250 OK` -> the user's HTTP response returns `300–1,000 ms` later than it otherwise would.
+2. **Push flow:** The mobile backend queries device tokens from its own database and calls the push provider inside the API handler.
+
+## 11. Bottlenecks in the Initial Design
+
+Under the Section 5 numbers, the inline design fails in five distinct ways:
+
+1. **Third-party latency injected into user-facing paths:** A provider that usually answers in `200 ms` occasionally answers in `30 seconds` (or not at all). Every product API's `p99` — checkout, password reset, message send — inherits the provider's worst tail. A provider brownout becomes a sitewide latency incident.
+2. **No deduplication:** A client retry after a timeout sends the same OTP SMS twice — the provider accepted the first send, but the caller never saw the response. Users get double texts; password-reset spam follows every mobile network hiccup.
+3. **No preference or suppression enforcement:** Each team reimplements (or forgets) unsubscribe checks. A marketing email to an opted-out user is a compliance incident, and each inline implementation is a new place to get it wrong.
+4. **No provider fallback or rate management:** When one provider hits its `10,000/s` cap or has an outage, the only option is failure — every team's code hardcodes a single provider.
+5. **Zero observability:** "Did the shipping email arrive?" is unanswerable. No state machine, no webhooks, no audit trail — only scattered SDK responses in application logs.
+
+## 12. Incremental Architectural Evolution
+
+We fix each demonstrated failure in sequence.
+
+### Stage 2: Central Asynchronous Pipeline with Preference Gates and Dedup
+
+Extract sending into a dedicated service: the API accepts requests, validates templates, and enqueues a `notification.requested` event to a Kafka topic partitioned by `request_id`. Downstream **send workers** own the slow work: preference lookup (Redis cache first), suppression check, dedup (`SET NX EX` on a `sha256(requestId + userId + templateId)` key with a policy TTL), template render, and provider dispatch. The API now returns in `p99 &lt;= 2 s` even during provider brownouts, and Kafka's partition ordering plus the request-level idempotency key make replays safe.
+
+<ArchitectureDiagram
+  title="Stage 2: Asynchronous Fan-Out Pipeline with Gates"
+  caption="The API only validates and enqueues; workers apply preference, suppression, dedup, and throttle gates before rendering and dispatching to providers."
+>
+```mermaid
+flowchart LR
+  Producers["Product Services"] -->|"POST /v1/notifications"| API["Notification API (validate + idempotency)"]
+  API -->|"notification.requested"| Kafka["Kafka (partitioned by request_id)"]
+  Kafka --> Workers["Send Workers"]
+  Workers -->|"preference + suppression (cached)"| Redis["Redis Cluster"]
+  Workers -->|"dedup SET NX EX"| Redis
+  Workers -->|"throttle counters"| Redis
+  Workers -->|"render v4102 en-US EMAIL"| Templates["Template Store (Postgres, cached)"]
+  Workers -->|"dispatch + record state"| Providers["Provider Pool"]
+  Workers -->|"audit rows"| AuditDB["Partitioned Notification Records"]
+```
+</ArchitectureDiagram>
+
+**What Stage 2 solves and what still breaks:** latency is decoupled (providers can be slow without touching product APIs), dedup collapses retries, and preferences are enforced in one place. Remaining failures: a provider outage now stalls Kafka consumer lag for an entire channel (no fallback), campaign bursts starve transactional events in shared partitions, and there is still no delivery state tracking beyond `SENT`.
+
+### Stage 3: Priority Isolation, Provider Abstraction with Fallback, and Delivery Tracking
+
+Three additions, each motivated by a concrete Stage 2 failure:
+
+1. **Traffic-class isolation:** Kafka topics split by class — `transactional` (high priority, small volume), `engagement` (medium), `marketing` (bulk). Worker pools are provisioned per class, so a `10M`-recipient campaign saturating marketing workers cannot delay an OTP. A campaign's `ratePerSecond` field becomes an enforced admission shape — the campaign dispatcher throttles its own segment expansion.
+2. **Provider abstraction layer:** A `ChannelProvider` interface (send, map status, parse webhook) with at least two implementations per channel: primary and fallback, each wrapped in a circuit breaker and a per-provider token-bucket rate limiter sized to the contract (the same patterns from the [Rate Limiter](/courses/system-design/09-case-studies/rate-limiter) design, at smaller scale). When the primary trips, workers route to the fallback with a sticky-preference so flows do not oscillate. Failures retry with exponential backoff and jitter; terminal failures land in a dead-letter topic — the operational playbook for those DLQs comes straight from [Dead Letter Queues](/courses/system-design/06-event-driven-architecture/dead-letter-queues).
+3. **Delivery state machine + webhooks:** Every send stamps the record with the `provider_message_id`; an ingestion worker consumes provider webhooks (`DELIVERED`, `OPENED`, `BOUNCED`, `FAILED`), resolves the record idempotently (provider event ID as the dedup key — webhooks are delivered at-least-once), and advances state. Bounces and complaints write suppression entries.
+
+### Provider Abstraction Implementation (TypeScript)
+
+```ts
+export interface SendResult {
+  providerMessageId: string;
+  status: "SENT" | "THROTTLED" | "REJECTED";
+}
+
+export interface ChannelProvider {
+  readonly name: string;
+  send(msg: RenderedMessage): Promise<SendResult>;
+  circuitBreaker: CircuitBreaker;
+  rateLimit: TokenBucket; // sized to the provider contract, e.g. 10k emails/s
+}
+
+export class ChannelDispatcher {
+  constructor(private readonly providers: ChannelProvider[]) {}
+
+  async dispatch(msg: RenderedMessage): Promise<SendResult> {
+    // Try providers in priority order; skip open circuit breakers.
+    for (const p of this.providers) {
+      if (!p.circuitBreaker.allow()) continue;
+      if (!p.rateLimit.tryConsume(1)) continue;
+      try {
+        const result = await p.send(msg);
+        p.circuitBreaker.recordSuccess();
+        return result;
+      } catch (err) {
+        p.circuitBreaker.recordFailure();
+      }
+    }
+    throw new Error("All providers unavailable or throttled");
+  }
+}
+```
+
+**Inputs/outputs and limitations:** `dispatch` takes a fully rendered message (subject, body, recipient address/token) and returns the provider's message ID for later webhook correlation. The loop is deliberately simple: real implementations add per-recipient sticky provider assignment (so retries of one message hit the same provider for easier correlation), per-country SMS routing (regulatory rules differ), and cost-aware ordering (prefer the cheaper provider within the same SLO tier).
+
+## 13. Caching Strategy
+
+- **Preferences (cache-aside, Redis):** `pref:{userId}` caches the full category matrix for `24 hours` with pub/sub invalidation on change — the fan-out path reads one key per recipient, so a campaign for `10M` users costs at most `10M` Redis reads, which at `50,000` ops/s per shard is a few minutes of warm-up, acceptable within the 1-hour campaign window. Preference *changes* publish `pref.changed` and workers drop the cached copy within seconds, honoring the 5-minute compliance window.
+- **Templates (in-process + Redis):** Template text is immutable per version — the safest possible cache. Workers cache the full active template set in-process and refresh on `templates.changed` pub/sub; renders are pure functions of (template version, params, locale).
+- **Suppression lists (Redis sets + local bloom):** Suppressed addresses/tokens live in Redis sets partitioned by hash; a compact Bloom filter per channel in worker memory pre-filters so most *non-suppressed* lookups never hit Redis at all.
+- **Device tokens:** Push token lookups cache per user (`30 minutes` TTL) with invalidation on token-refresh events; expired-token errors from providers immediately write suppression entries and drop the cache.
+
+## 14. Asynchronous Processing and Queues
+
+1. **Request ingestion:** `notification.requested` events carry the full request payload; the API never blocks on recipient expansion, rendering, or providers.
+2. **Segment expansion:** Campaign workers page lazily through the segment (thousands of users per batch), emitting per-recipient events into the *marketing* topic at the campaign's `ratePerSecond`. This turns one giant `10M` fan-out into a rate-shaped stream the workers can always keep up with.
+3. **Webhook ingestion:** Provider webhooks enter through a dedicated HTTP endpoint that only validates, stamps, and enqueues — the slow parts (record resolution, state transitions, suppression writes) happen in workers. A webhook flood cannot hurt the ingestion path.
+4. **Retry and DLQ:** Worker failures retry with exponential backoff and jitter (max ~`5 attempts`); terminal failures go to `notifications.DLQ` with full context. An operator UI replays or discards them — replays are safe because dedup keys are checked again.
+5. **Retention sweeps:** A scheduled job moves `notification_records` partitions older than `90 days` to object storage and drops those older than `13 months`.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Kafka partitioning:** Topics partition by `request_id` (single-recipient ordering matters: a user should get `QUEUED` before `FAILED` for the same request) and campaign topics partition by `user_id` for even spread.
+- **Audit log partitioning:** `notification_records` is range-partitioned daily — write-optimized for time-ordered appends, and retention is partition drops.
+- **Redis:** 4 shards by consistent hash on key; preference keys and dedup keys are independent workloads colocated only because both are small and hot. Each shard replicated to a second AZ.
+- **PostgreSQL:** Primary with a synchronous replica for templates and preferences (small, human-authored, must not be lost); audit log uses asynchronous replication because it is append-only and repairable from Kafka replay.
+
+## 16. Consistency Model
+
+- **Ingestion idempotency:** `requestId` is a uniqueness key — a retried request returns the original `202` response (`409` semantics folded into idempotent success). This is linearizable at the API tier.
+- **Dedup window:** Dedup is *eventually consistent by policy*: the `SET NX EX` gate is strongly consistent per key, but a dedup key that expires after `60 s` allows a legitimate re-send after the window — correct behavior for OTPs, configurable per template.
+- **Delivery state:** States advance monotonically through the state machine; webhook replays are idempotent per provider event ID, so `DELIVERED` applied twice is one transition. State is eventual with respect to the real world (the provider is the source of truth) but eventually converges via webhook or reconciliation polls.
+- **Preferences:** Opt-out enforcement is the one *compliance-grade* consistency requirement: a `pref.changed` event invalidates caches, and the design contract states sends may use stale preferences for at most `5 minutes` (the in-flight window), bounded by pub/sub invalidation plus TTL.
+
+## 17. Failure Handling and Recovery
+
+- **Provider outage:** Circuit breaker opens after error-rate/threshold breaches; the dispatcher shifts the channel to the fallback provider. If all providers fail, the event stays in the topic — consumer lag grows, transactional SLA alerts fire, but **no notification is lost**, and the platform's other traffic is untouched.
+- **Kafka broker failure:** Standard replication (`3`, `min.insync=2`); leaders move; producers get transient errors and retry.
+- **Redis failure:** Preferences fall back to the primary database behind a circuit breaker (slower, correct). Dedup keys degrade to *at-least-once* (possible duplicate OTP texts) rather than blocking sends — for a notification service, duplicating a message is better than silently dropping it.
+- **Worker crash mid-send:** The "did the provider accept it?" ambiguity is resolved by correlation: on retry, the worker checks the audit record for a `provider_message_id`; if present, it resumes at state tracking instead of re-sending.
+- **Webhook flood / provider retry storm:** Ingestion enqueues and drops excess (webhooks are retried by providers); reconciliation sweeps poll provider APIs for gaps.
+
+## 18. Security Considerations
+
+- **PII minimization:** Message bodies contain order details and links — the audit log stores template ID and params, not rendered bodies, and params are encrypted at rest; rendered content is disposable.
+- **Template injection:** Templates are code-adjacent: variable substitution is strictly schema-validated, and render engines are sandboxed (no raw HTML injection from user-supplied params).
+- **Webhook authentication:** Every provider webhook is verified by HMAC signature or IP allowlist before parsing; unauthenticated state updates are an attack vector (an attacker marking "DELIVERED" masks fraud alerts failing).
+- **Credential hygiene:** Provider API keys live in a secrets manager with per-provider, per-environment scopes — never in worker config or templates.
+- **Abuse control:** The public-facing notification surfaces (if any) are rate-limited per source service; internal producers authenticate with mTLS and a service identity that is stamped on every request for audit.
+
+## 19. Observability
+
+- **Golden signals:** `ingest_latency_ms`, `send_latency_ms` per channel (from event to provider acceptance), `consumer_lag` per traffic-class topic (the transactional topic lagging by more than `30 s` pages on-call), `provider_error_rate` per provider, `circuit_state`.
+- **Delivery funnel SLIs:** `QUEUED -> SENT` conversion, `SENT -> DELIVERED` (deliverability is a *product* metric — a deliverability drop means providers are junk-foldering you), `OPENED` rate per template.
+- **Suppression health:** hard-bounce rate and complaint rate per provider — crossing provider thresholds (commonly `~0.1%` complaints) gets domains blocked, so alert well before.
+- **Tracing:** A `request_id` propagates from product service through Kafka headers to provider metadata and webhooks, so one query answers "what happened to the shipping email for order ORD-77341?"
+
+## 20. Trade-Offs and Alternatives
+
+<TradeOffTable
+  title="Notification Service Architectural Trade-Offs"
+  caption="Fan-out, dedup, and provider strategy each trade accuracy, latency, and cost differently."
+>
+
+| Design Dimension | Chosen Approach | Alternative Considered | Trade-Off and Justification |
+| :--- | :--- | :--- | :--- |
+| **Send path** | Async queue + workers, `202` to caller | Inline SDK calls | Async decouples third-party tails from product APIs and enables dedup/preferences in one place, at the cost of eventual visibility into final delivery state. |
+| **Traffic isolation** | Separate topics/pools per traffic class | One shared pipeline | Class isolation guarantees OTP latency under campaign load; costs more brokers/worker pools and occasional underutilization. |
+| **Dedup** | Redis `SET NX EX` policy windows | Database unique constraints per request | Redis TTL windows match the *temporal* nature of duplicate sends; SQL constraints only catch exact request replays and add latency to the hot path. |
+| **Providers** | Abstraction + fallback + per-provider rate limiter | Single provider per channel | Abstraction converts provider outages into routing decisions and makes contract negotiations leverage; adds correlation complexity (message IDs per provider). |
+| **Preference storage** | Postgres + aggressive cache + pub/sub invalidation | Direct Redis as source of truth | Preferences are compliance data and need auditability/durability; caching keeps the hot path fast; the 5-minute staleness contract is explicit. |
+| **Audit retention** | 90-day hot partitions, then object storage | Full SQL retention | Partition drops keep the write path fast; archived JSONB in object storage still answers compliance queries, just slower. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Production Notification Service Architecture"
+  caption="Product services and campaign dispatchers feed class-isolated Kafka topics; workers apply preference, suppression, dedup, and throttle gates, render templates, and dispatch through an abstracted provider pool with fallback; webhooks close the loop into an auditable state machine."
+>
+```mermaid
+flowchart LR
+  Producers["Product Services"] -->|"202 Accepted"| API["Notification API (validate + idempotency + template resolve)"]
+  Console["Template and Campaign Console"] --> ConfigDB["PostgreSQL Templates + Segments"]
+  API -->|"transactional topic"| KafkaT["Kafka: transactional"]
+  Campaign["Campaign Dispatcher (rate-shaped segment expansion)"] -->|"marketing topic"| KafkaM["Kafka: engagement / marketing"]
+  KafkaT --> WorkersT["Transactional Send Workers"]
+  KafkaM --> WorkersM["Bulk Send Workers"]
+  WorkersT --> Gates["Gates: preference + suppression + dedup + throttle (Redis)"]
+  WorkersM --> Gates
+  Gates -->|"render (cached templates)"| Render["Render Engine"]
+  Render --> Dispatcher["Channel Dispatcher (circuit breaker + rate limits + fallback)"]
+  Dispatcher --> Email["Email Provider Pool"]
+  Dispatcher --> Push["Push Provider Pool"]
+  Dispatcher --> Sms["SMS Provider Pool"]
+  Providers2["Provider Webhooks"] --> HookAPI["Webhook Ingest (HMAC verify)"]
+  HookAPI --> StateWorkers["State Workers (idempotent transitions)"]
+  StateWorkers --> Audit["Partitioned Audit + Suppression Store"]
+  WorkersT -.->|"audit rows"| Audit
+```
+</ArchitectureDiagram>
+
+**Verified real-world context:** email and push providers (SendGrid, SES, FCM, APNs) all publish webhook-based event tracking and per-account rate ceilings, and all major email providers enforce bounce/complaint thresholds that domain reputation depends on — the suppression and deliverability machinery in this design reflects those hard operational constraints. The multi-class queue isolation and provider-pool architecture is a teaching synthesis of patterns widely described in engineering blogs of large consumer platforms.
+
+## 22. Requirement Verification
+
+| Requirement | Target | How the Final Design Satisfies It |
+| :--- | :--- | :--- |
+| Transactional send latency | `p99 &lt;= 5 s` to provider acceptance | Class-isolated topics and dedicated worker pools keep OTP events at near-zero queue lag even during `10M`-recipient campaigns. |
+| API responsiveness | `p99 &lt;= 2 s` | Ingestion only validates, resolves, and enqueues; all slow work is downstream. |
+| Durability | No silent loss after `202` | Kafka replication (`3`, `min.insync=2`) plus audit rows plus DLQ replay; workers reconcile ambiguous failures by correlation. |
+| No duplicates in practice | Effectively-once to users | `requestId` idempotency at the API, `SET NX EX` dedup at the worker, idempotent webhook transitions by provider event ID. |
+| Preference compliance | Opt-out honored in `&lt;= 5 min` | Pub/sub invalidation of preference caches plus bounded in-flight window. |
+| Provider resilience | Outages do not stop sends | Circuit breakers, fallback providers, per-provider token buckets, and sticky correlation. |
+
+## 23. Interview Follow-Up Questions
+
+1. **How do you prevent a `10M`-user marketing campaign from delaying OTP SMS messages?**
+   Three layers: topic-level class isolation (marketing and transactional never share partitions or worker pools), admission shaping at segment expansion (the campaign dispatcher throttles its own fan-out to `ratePerSecond`), and per-tenant quota at ingestion so one team's blast cannot consume the API's validation capacity. OTPs then see queue lag of milliseconds even at full campaign throughput.
+2. **A provider's webhook says `DELIVERED` but the user never got the message — how does your design expose that?**
+   Deliverability is tracked as a funnel, not a single flag: `SENT -> DELIVERED -> OPENED` rates per template and provider are SLIs, and a template whose delivered rate collapses (junk-foldering) alerts independently of provider webhooks. Reconciliation polls also compare our `SENT` count against provider-side accepted counts to catch silent drops.
+3. **Why not exactly-once delivery semantics?**
+   The provider boundary makes it impossible: their APIs accept a message and return an ID, but network failures after acceptance are ambiguous — resend and risk a duplicate, or drop and risk a lost OTP. The design chooses *at-least-once at the boundary plus dedup gates*, which converts the ambiguity into a bounded, observable duplicate rate instead of an unobservable loss rate.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="The checkout service submits an order-confirmation request, times out waiting for the response, and retries with the same requestId. Without idempotency handling at the API and dedup at the worker, how many confirmation emails can the user receive, and which single mechanism prevents it most cheaply?"
+  options={[
+    "Exactly one, because Kafka deduplicates messages automatically",
+    "Up to two or more — one per accepted retry; the cheapest fix is requestId uniqueness at the API layer, which detects the retry and returns the original 202 response without enqueuing again",
+    "Zero, because the first request was not acknowledged",
+    "The dedup window makes duplicates impossible by definition",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>Kafka guarantees at-least-once delivery, not at-ingest deduplication — if the API enqueues twice, workers process twice. The <code>requestId</code> uniqueness key at the API layer is the cheapest and strongest guard: the retry is detected before any queue write and returns the original response. The worker-level Redis dedup key is the *second* line of defense (it catches duplicates that arrive by different requestIds, such as two separate 'order shipped' events for the same order within the policy window), and it costs a Redis write per send — so order the gates from cheapest to most expensive.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="At 09:00, the primary email provider begins failing 60% of requests with 5xx errors. Transactional email volume is 3,000/s. Describe exactly what happens in the final architecture over the next two minutes, including what users and product teams observe."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Minute 1:</strong> worker send calls begin timing out; each failure counts against the primary provider's circuit breaker and retries with exponential backoff and jitter run in parallel. Because failures are counted per provider, the breaker opens once the error threshold trips (typically seconds at this volume). Consumer lag on the transactional topic grows slowly — retries are consuming worker slots.</p>
+    <p><strong>Minute 2:</strong> the open breaker routes all email dispatch to the fallback provider, whose own token bucket must cover the shifted 3,000/s. If the fallback's contracted cap is smaller, excess sends THROTTLE and stay in the topic rather than being dropped. Users see confirmation emails arrive a few minutes late; product teams see the email provider error-rate alert fire and a dashboard transition from primary to fallback provider for the email channel.</p>
+    <p><strong>What nobody sees:</strong> an API error or a lost notification — the 202 was already returned, and Kafka holds the work. The DLQ stays empty because these are retryable, not terminal, failures. When the primary recovers, the half-open breaker probes it with a small share of traffic before closing fully.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="advanced"
+  prompt="A growth team wants a campaign to reach 10 million users within 30 minutes, but the marketing worker pool sustains 4,000 sends/s and the primary email provider contract caps at 10,000 emails/s while push peaks at 40% of sends. Compute whether the deadline is feasible, and if not, which knob to turn first."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Feasibility check:</strong> 10,000,000 recipients / 1,800 seconds requires a sustained <code>5,556 sends/s</code> overall. The marketing worker pool sustains only <code>4,000/s</code>, so the campaign floor is <code>10,000,000 / 4,000 = 2,500 s ≈ 42 minutes</code> — the 30-minute deadline misses regardless of provider capacity.</p>
+    <p><strong>Provider check:</strong> at 5,556/s with a 50/40/10 channel mix, email needs ~2,778/s (under the 10,000 cap) and push ~2,222/s — providers are not the constraint.</p>
+    <p><strong>First knob:</strong> worker pool capacity (add marketing workers — they are stateless, and Kafka spreads partitions across them). The campaign dispatcher's <code>ratePerSecond</code> should then be raised to match the new sustained rate; without that admission-shaping raise, the dispatcher itself would throttle the fan-out below the workers' new capacity.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- A notification service is a **slow-boundary orchestration problem**: the only genuinely slow step is the third-party provider call, and every architectural element exists to keep that tail latency away from product APIs.
+- **Traffic-class isolation** (separate topics and worker pools for transactional vs marketing) is the single design decision that most protects OTP latency during campaign bursts.
+- **Deduplication is layered**: API-level `requestId` idempotency (exact replays), worker-level Redis `SET NX EX` windows (policy duplicates), and idempotent webhook transitions — each layer catches what the previous cannot.
+- **User preferences are a compliance gate, not a feature flag**: cache aggressively, but back the cache with pub/sub invalidation and an explicit staleness contract (5 minutes here).
+- **Provider abstraction with circuit breakers, per-provider rate buckets, and fallbacks** converts vendor outages from incidents into routing decisions — and webhook correlation via `provider_message_id` keeps delivery state trustworthy across the switch.
+</KeyTakeaways>

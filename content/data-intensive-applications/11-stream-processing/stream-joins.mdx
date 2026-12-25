@@ -1,0 +1,328 @@
+---
+title: "Stream Joins"
+description: "The three join shapes on unbounded data: windowed stream-stream joins (matching searches to clicks), stream-table enrichment joins against a CDC-maintained local copy, and table-table joins for materialized view maintenance — plus co-partitioning and the time dependence that makes stream joins nondeterministic."
+module: "11-stream-processing"
+order: 4
+difficulty: "advanced"
+readingTime: 17
+prerequisites: ["event-streams-and-messaging-systems", "stream-processing-fundamentals", "materialized-views-and-data-cubes", "sharding-techniques"]
+tags: ["stream-joins", "windowed-join", "enrichment", "materialized-views", "co-partitioning", "repartitioning"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Implement a **stream-stream (windowed) join**: buffer events from both streams by join key, match related events within a time window, and emit both matches and timeouts — using the search-and-click click-through-rate problem as the worked case.
+- Implement a **stream-table (enrichment) join**: maintain a local, up-to-date copy of a reference table inside the processor by consuming its [change data capture](/courses/data-intensive-applications/11-stream-processing/databases-and-streams) changelog, and enrich each activity event with a local lookup.
+- Implement a **table-table join** as materialized view maintenance: derive the stream of changes to a join of two changelogs, as in the social-network timeline cache.
+- Explain **join dependencies and repartitioning**: why join inputs must be co-partitioned by join key, and what a repartition topic does when they are not.
+- Identify the **time dependence** of stream joins: which point-in-time version of the table a given event joins against, why unordered cross-stream interleaving makes joins nondeterministic, and how slowly changing dimensions and denormalization restore determinism.
+
+## Introduction
+
+Joins are the workhorse of [batch pipelines](/courses/data-intensive-applications/10-batch-processing/dataflow-engines-and-high-level-apis): bring two datasets together by key. Streams need joins just as badly — but a batch join reads both inputs to completion (or at least one input entirely, in a broadcast join), and a stream is never complete. New events can arrive on either input at any moment, so a stream join is really a continuously maintained, keyed buffer on one or both sides, waiting for the matching record to arrive — or to time out.
+
+Three join shapes cover the practical cases, distinguished by *what kind of thing each input is*: two event streams (stream-stream), an event stream plus a materialized table (stream-table), or two tables' changelogs (table-table). The third is where this module's threads converge: maintaining a materialized view over a join *is* the derived-state idea from [databases and streams](/courses/data-intensive-applications/11-stream-processing/databases-and-streams), expressed as a join problem.
+
+## The Problem Before the Solution
+
+A search team must report click-through rates: for each URL shown in search results, what fraction of searches led to a click? Two event streams exist — a **search event** (query, result list, session ID) when a user searches, and a **click event** (URL, session ID) when a user clicks a result. The click-through rate is a join: pair each click with the search that produced it, by session ID, and pair each search with zero clicks (the abandoned searches) to make the denominator honest.
+
+Three properties of this data make the batch playbooks useless. First, the pairing is *not* instantaneous: clicks usually arrive seconds after the search, sometimes hours (the forgotten browser tab), and sometimes *before* the search event, courtesy of network jitter. Second, the search may never be answered — a click that never comes is not a failure, it is a join with no match, and it must produce its own output event. Third, note the tempting shortcut that is not equivalent: embedding the search details inside the click event. That loses every search that got *no* click — precisely the events that make the denominator of a click-through rate honest.
+
+So the join must wait for its partner for a bounded time, remember everything it is waiting for, and be able to act on *absence* — none of which describes a sort-merge join over files.
+
+## First-Principles Explanation
+
+### Stream-stream joins (window joins)
+
+The mechanism: the processor maintains **state for each join input**, indexed by join key — for example, all search events and all click events from the last hour, each keyed by session ID. When an event arrives on either stream:
+
+1. Add it to that stream's buffer.
+2. Look up the *other* stream's buffer for the same key.
+3. If a match exists, emit a joined event (which search produced which click).
+4. If an event ages out of the window without a match, emit a timeout event (searches that were never clicked).
+
+The window is a business decision, not a technicality: one hour of patience captures almost all real clicks at a bounded state cost, while a week-long window captures the forgotten-tab clicks at a hundred-fold state premium. This is exactly the [windowing](/courses/data-intensive-applications/11-stream-processing/stream-processing-fundamentals) discipline from the previous lesson, applied to pairing instead of aggregation — and because clicks can overtake searches in arrival order, the buffer must tolerate either order.
+
+### Stream-table joins (stream enrichment)
+
+Second shape: join a stream of activity events (keyed by user ID) against a slowly changing reference dataset (user profiles, product catalog, tax rates). The output is the activity event *enriched* with the profile fields.
+
+Two implementations:
+
+- **Remote lookup:** for each event, query the profile database over the network. This is the naive approach — it adds a network round trip per event and turns your stream's throughput into an attack on the database, the same objection we raised to remote per-record lookups in [batch joins](/courses/data-intensive-applications/10-batch-processing/mapreduce-internals).
+- **Local replica (hash join, streamed):** load the table into the processor — an in-memory hash table if it fits, or a local disk index — and look up locally. The new problem is that a stream processor is long-running while the table *changes*: a batch job could use a point-in-time snapshot, but a stale local copy silently enriches with old profiles. The fix is the machinery of the previous lesson: subscribe to the table's **CDC changelog** alongside the activity stream, and apply profile updates to the local copy as they arrive. The join becomes a join of two streams — one of which happens to be a table's derivative, using a window that reaches back to the beginning of time, with newer versions of a record overwriting older ones (which is to say: [log compaction](/courses/data-intensive-applications/11-stream-processing/databases-and-streams) semantics).
+
+### Table-table joins (materialized view maintenance)
+
+Third shape: both inputs are changelogs, and the output is the changelog of a **materialized view** of the joined tables. The canonical example is the social-network home timeline: reading a user's timeline should be a single lookup, so the system maintains, per user, an inbox of recent posts by everyone they follow. Maintaining that cache means reacting to *both* kinds of change:
+
+- When user u posts, append the post to the timeline of every follower of u.
+- When u1 starts following u2, backfill u2's recent posts into u1's timeline; when u1 unfollows u2, remove them.
+- Deletions propagate out of every affected timeline.
+
+To do this, the processor maintains state (the followers of each user, the posts of each user) derived from the two input streams. The deep way to see it: the timelines are a cache of the result of a query joining `posts` and `follows`:
+
+```sql
+SELECT follows.follower_id AS timeline_id,
+       array_agg(posts.* ORDER BY posts.timestamp DESC) AS recent_posts
+FROM posts
+JOIN follows ON follows.followee_id = posts.sender_id
+GROUP BY follows.follower_id;
+```
+
+Every input change produces a change to this view, and the join of the changelog streams corresponds directly to the join of the tables. There is an elegant way to phrase it: since a stream is the derivative of a table and a join is a product of two tables, the stream of changes to the joined view follows the product rule — the change-stream of a product of two tables is each input's changes joined against the current value of the other. Any post change joins with the current followers; any follow change joins with the current posts. (Databases such as Materialize and RisingWave productize exactly this as incremental view maintenance.)
+
+### Join dependencies and repartitioning
+
+All three shapes share one mechanical requirement: the two records to be joined must be processed by the *same* operator instance, and that instance's state must be keyed the same way on both inputs. Since [log-based brokers](/courses/data-intensive-applications/11-stream-processing/event-streams-and-messaging-systems) route by partition key, the join key must be the partition key of both inputs — the streams must be **co-partitioned**. Search events keyed by session ID and click events keyed by URL cannot join locally; clicks must be re-keyed by session ID first.
+
+When an input's native key does not match, stream processors insert a **repartitioning stage**: the operator consumes the input, republishes each event onto an internal topic keyed by the join key, and the join consumes that. The cost is an extra hop through the broker — latency and a topic of duplicated traffic — so producers that key events with the eventual join key in mind save a whole stage. The same logic extends to state: stream-stream join state, enrichment tables, and view-maintenance state are all *keyed state*, sharded across operator instances exactly like the partitions of the inputs (the [sharding](/courses/data-intensive-applications/06-sharding/sharding-techniques) model again).
+
+### Time dependence: which version of the table did you join?
+
+The order of state-maintaining events matters — following then unfollowing is different from unfollowing then following — and within one partition the log gives you that order. But across two streams there is no order guarantee at all. So: a user updates their profile at the same moment activity events are flowing. Which activity events join against the old profile, and which against the new? If the interleaving is nondeterministic, **the join is nondeterministic** — re-running the job over the same inputs can produce different results.
+
+The same question appears in batch warehouses as the **slowly changing dimension** (SCD) problem: a sale must be taxed at the rate in force *at the time of the sale*, not today's rate. Two classic remedies translate directly to streams:
+
+- **Version identifiers:** every version of the reference record gets a unique ID; each event carries the ID of the version it should join with (the sale embeds the tax-rate version). The join becomes deterministic — but no version can ever be discarded, so log compaction is impossible and history must be retained.
+- **Denormalization:** embed the needed fields (the tax rate) directly in the event at write time. Deterministic and join-free, at the price of update immutability — a later rate correction cannot retroactively change events already written.
+
+## Practical Worked Examples
+
+### The search-click join, end to end
+
+<WorkedExample title="A One-Hour Windowed Join Between Searches and Clicks">
+Stream 'searches' (keyed by session ID):
+  s1: session 100, query 'running shoes', results 10:00:12
+  s2: session 101, query 'laptop stand', results 10:20:05
+  s3: session 102, query 'espresso grinder', results 10:41:59
+
+Stream 'clicks' (keyed by session ID):
+  c1: session 100, url /p/trail-shoes, at 10:00:31
+  c2: session 102, url /p/grinder-x, at 10:52:07
+
+Processor state: two buffers, each indexed by
+session ID, holding the last hour of events.
+
+Step by step:
+  10:00:12  s1 buffered; no click for session 100 yet.
+  10:00:31  c1 arrives; buffer holds s1 -> emit joined
+            event (session 100 clicked /p/trail-shoes
+            from query 'running shoes'). Matched.
+  10:20:05  s2 buffered; waits.
+  10:41:59  s3 buffered; waits.
+  10:52:07  c2 arrives; buffer holds s3 -> emit joined
+            event (session 102, 'espresso grinder' ->
+            /p/grinder-x). Matched.
+  11:20:05  s2 expires without any click for session
+            101 -> emit timeout event ('laptop stand'
+            search abandoned, zero clicks).
+
+Out-of-order tolerance: had c1's network delivery
+slipped and it arrived before s1, the outcome would be
+identical - each side waits for the other.
+</WorkedExample>
+
+### Click-through rate and the state bill
+
+<Calculation title="CTR and Join-State Sizing for a One-Hour Window" summary="The join's answer and its memory price, both derived from the same window">
+Volume assumptions for one search service:
+  100,000 searches per hour, avg 400 bytes per event
+  30,000 clicks per hour, avg 150 bytes per event
+  window: 1 hour
+
+Joined outputs (per hour):
+  matched search-click pairs: 28,000
+  timed-out searches: 100,000 - 28,000 = 72,000
+  click-through rate: 28,000 / 100,000 = 28 percent
+
+State held by the join (buffers only, per this window):
+  search side: 100,000 x 400 B = 40,000,000 B = 40 MB
+  click side:   30,000 x 150 B =  4,500,000 B = 4.5 MB
+  total window state: 44.5 MB
+
+Widen the window to 24 hours and the same math gives
+  roughly 24 x 44.5 MB, about 1.07 GB of state - plus
+  the now-inclusive abandoned-tab matches. The window
+  length is a price knob on memory, paid per key range.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+The diagram shows the enrichment join — the most common shape in production — with the CDC-fed local table and the repartition topic for the mismatched activity key.
+
+<ArchitectureDiagram
+  title="Stream-Table Enrichment Join With Repartitioning"
+  caption="Activity events are repartitioned by user ID to co-locate with the profile changelog; the join operator enriches each event from its local, CDC-maintained table copy."
+>
+```mermaid
+flowchart LR
+  ACT["Activity events (keyed by device ID)"] --> RP["Repartition topic (keyed by user ID)"]
+  RP --> JOIN["Join operator"]
+  DB[("Profile database")] --> CDC["CDC changelog (keyed by user ID)"]
+  CDC --> JOIN
+  JOIN --> STATE["Local profile table (keyed state, log-compacted semantics)"]
+  STATE --> JOIN
+  JOIN --> OUT["Enriched events (activity + profile fields)"]
+```
+</ArchitectureDiagram>
+
+1. **Pick the join key first** — user ID here — and make it the partition key of both inputs. The activity stream arrives keyed by device ID, so a repartition stage re-keys it; the cost is one extra broker hop and an internal topic.
+2. **Materialize the table side locally.** The profile changelog feeds the operator's keyed state store: new versions overwrite old ones (the beginning-of-time window), deletes are tombstones.
+3. **Join locally, per event.** Each activity event triggers a state-store lookup, not a database round trip — throughput is bounded by the processor, not the profile database.
+4. **Bound both sides deliberately.** The activity side needs a window only if the join is stream-stream; here it is unwindowed. The table side is bounded by compaction — the *current* dataset, not its history.
+5. **Recover from checkpoints.** Keyed state and input offsets advance together, so after a failure the operator restores state and replays the input tail; the [fault tolerance lesson](/courses/data-intensive-applications/11-stream-processing/stream-fault-tolerance-and-exactly-once) covers the duplicate-suppression endgame.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="The three stream join shapes, compared on state, ordering, and output."
+  headers={["Dimension", "Stream-stream (windowed)", "Stream-table (enrichment)", "Table-table (view maintenance)"]}
+  rows={[
+    ["Inputs", "Two event streams", "Event stream plus table changelog", "Two table changelogs"],
+    ["State held", "Both streams' recent events, per key", "The table's current contents, per key", "Both tables' current contents, per key"],
+    ["Window semantics", "Fixed, business-chosen window", "Stream side unwindowed; table side beginning-of-time", "Both sides beginning-of-time"],
+    ["Unmatched input", "Timeout event (absence is meaningful)", "Event passes through or drops the join", "n/a: every change updates the view"],
+    ["Ordering requirement", "Order within each key matters", "Which table version an event joins is time-dependent", "Cross-stream order undefined: view may be nondeterministic"],
+    ["Typical output", "Matched pairs plus timeouts (e.g. CTR)", "Enriched activity events", "Change stream of the materialized view (e.g. timelines)"]
+  ]}
+/>
+
+Two further trade-offs deserve prose. **Versioning versus denormalization** for time-dependent joins: version identifiers make the join deterministic but forfeit compaction and require keeping every version; denormalization embeds the answer in the event and avoids the join entirely but freezes the value at write time. **Remote lookup versus local replica** for the table side: the remote lookup is simpler and always current but couples your stream's throughput to a database; the local replica decouples them at the price of changelog plumbing and a staleness window equal to the [replication lag](/courses/data-intensive-applications/05-replication/replication-lag-and-consistency-guarantees) of the CDC feed.
+
+## Real-World Engineering Context
+
+- **Verified — the search-click pattern:** Google's Photon paper (SIGMOD 2013) describes exactly this fault-tolerant continuous join of click and request streams for ad billing and reporting at internet scale — evidence that the search-and-click join is a production problem, not just a teaching example.
+- **Verified — Kafka Streams:** Kafka Streams implements these shapes as the `join` of two KStream objects (windowed, with grace periods for late events), KStream-KTable joins, and KTable-KTable joins for materialized view maintenance, with internal repartition topics auto-created when the partitioner output key differs from the input key.
+- **Verified — Flink:** Flink provides the same taxonomy — windowed co-group and interval joins for stream-stream, temporal table joins for stream-table (joining an event against the table version valid at the event time, the SCD remedy) — with keyed state checkpointed for recovery.
+- **Verified — incremental view maintenance:** Materialize, RisingWave, ClickHouse, and Feldera maintain materialized views incrementally as streams of changes, the industrialized table-table join.
+- **Hypothetical teaching example:** the specific search volumes, session IDs, and timeline rules are invented for arithmetic clarity; the shapes and failure modes mirror the cited systems.
+
+## Code Example
+
+A minimal stream-stream join showing the two buffers, matching on arrival from either side, and timeout emission. Inputs are events; outputs are matched pairs and timeouts. Limitations: single key range, no watermark handling, purely in-memory.
+
+```ts
+interface SearchEvent { sessionId: string; query: string; at: number }
+interface ClickEvent  { sessionId: string; url: string; at: number }
+type JoinResult =
+  | { kind: "matched"; sessionId: string; query: string; url: string }
+  | { kind: "abandoned"; sessionId: string; query: string };
+
+class SearchClickJoin {
+  private searches = new Map<string, SearchEvent>();
+  private clicks = new Map<string, ClickEvent>();
+
+  constructor(private readonly windowMs: number) {}
+
+  onSearch(s: SearchEvent): JoinResult[] {
+    const click = this.clicks.get(s.sessionId);
+    if (click && Math.abs(click.at - s.at) <= this.windowMs) {
+      this.clicks.delete(s.sessionId);
+      return [{ kind: "matched", sessionId: s.sessionId, query: s.query, url: click.url }];
+    }
+    this.searches.set(s.sessionId, s);   // wait for the click
+    return [];
+  }
+
+  onClick(c: ClickEvent): JoinResult[] {
+    const s = this.searches.get(c.sessionId);
+    if (s && Math.abs(c.at - s.at) <= this.windowMs) {
+      this.searches.delete(c.sessionId);
+      return [{ kind: "matched", sessionId: c.sessionId, query: s.query, url: c.url }];
+    }
+    this.clicks.set(c.sessionId, c);     // click can arrive first
+    return [];
+  }
+
+  // Called by the processing loop: absence is an output.
+  expireOlderThan(now: number): JoinResult[] {
+    const out: JoinResult[] = [];
+    for (const [id, s] of this.searches) {
+      if (now - s.at > this.windowMs) {
+        out.push({ kind: "abandoned", sessionId: id, query: s.query });
+        this.searches.delete(id);
+      }
+    }
+    return out;
+  }
+}
+```
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Embedding the Search in the Click Event and Calling It a Join">
+Copying the search context into the click event answers only the matched half of the question. Click-through rates — and every quality metric like them — live in the denominator: the searches with no click. If you discard unmatched events, you have not implemented the join; you have implemented half of it and lost the ability to measure the thing you built the pipeline for.
+</Warning>
+
+<Warning title="Joining Two Streams Without Co-Partitioning">
+If the two inputs are keyed differently, records that belong together land on different operator instances, each holding half a match that can never complete. The silent symptom is not an error — it is an all-timeouts output. Repartition both inputs by the join key before the join, or key the producers correctly at the source.
+</Warning>
+
+- **Unbounded patience on a windowed join.** Waiting forever maximizes match quality and grows state without limit; a window that is generous but finite (with late matches counted or dropped) is the operable design.
+- **Treating the local table copy as a static snapshot.** A stream processor runs for months; the enrichment table will change under it. Without the CDC feed, every profile update silently enriches with stale data.
+- **Assuming table-table joins are deterministic.** With no defined order across two changelogs, a replay can interleave events differently and produce a different view. If determinism matters, reach for version identifiers or denormalization.
+- **Forgetting that deletions propagate.** In view maintenance, a deleted post must leave every timeline it entered, and an unfollow must remove an entire author's posts. Join logic that only handles appends leaves zombie records in the view.
+
+## Failure Scenarios
+
+1. **The repartition topic becomes the bottleneck.** A team keys clicks by URL at the source, forcing a repartition stage; a hot partition (one viral URL) saturates the internal topic and the join's lag rises even though the logical join keys are balanced. *Detection:* per-topic and per-partition lag metrics. *Recovery:* key producers by session ID at the source, removing the extra hop.
+2. **The enrichment table silently rots.** The CDC feed into the join's state store breaks for a day (connector crash); every enriched event meanwhile carries day-old profile data, and downstream segmentation quietly mislabels users. *Detection:* changelog consumer lag on the table side; state-store last-update timestamps per key. *Recovery:* restore the connector, let the compacted changelog bring the state store current, and quantify the mislabeled window.
+3. **The nondeterministic replay.** After a bug fix, the team reprocesses the week's two input changelogs; because follow and post changes interleave differently in the replay, rebuilt timelines differ from the originals, and users notice posts appearing and disappearing. *Detection:* diff rebuilt views against originals. *Recovery:* adopt version-identified reference records or per-event denormalization for the fields where correctness demands determinism.
+4. **State growth beyond checkpoints.** The windowed join's buffer outgrows the operator's memory during a traffic surge, so checkpoints take longer than the checkpoint interval and the job stalls in a checkpoint loop. *Detection:* state-size and checkpoint-duration metrics. *Recovery:* shrink the window, scale partitions, or spill state to disk — and re-derive the memory budget from the surge volume, not the average.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="In a stream-table enrichment join, why does the stream processor subscribe to the table's CDC changelog instead of loading a one-time snapshot of the table into local state, as a batch job would?"
+  options={["Because snapshots cannot be deserialized fast enough", "Because the processor is long-running and the table changes under it; without the changelog the local copy goes stale and events are enriched with outdated data", "Because changelogs are always faster than reads", "Because a snapshot would need to be replicated for durability"]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> A batch job is short-lived, so a point-in-time snapshot is valid for the duration of the job. A stream operator runs indefinitely; profiles, catalogs, and tax rates all change while it runs. The CDC changelog turns the local copy into a living replica: each change event updates local state, newer versions overwriting older ones — a window that reaches back to the beginning of time, bounded in storage by log compaction.</p>
+    <p>The remaining wrinkle is time dependence: an event processed while a profile update is still in flight joins against the old version. That nondeterminism is intrinsic to cross-stream joins and must be handled by version identifiers or denormalization when it matters, not by the changelog itself.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You are implementing a 30-minute windowed join between ad impressions and ad clicks, both keyed by impression ID. Operations reports that the join emits zero matched pairs but a steady stream of timeout events, and both input topics show healthy, equal rates. What is the most likely structural cause, and how do you confirm and fix it?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The signature of this failure — healthy inputs, all timeouts, no matches — is that the two halves of each pair are being processed by different operator instances. The most likely cause is that the two input topics are not co-partitioned: although both carry the impression ID, their partition counts differ, or one producer hashes the key differently, so the impression and its click land on different partitions and no single instance ever sees both.</p>
+    <p>Confirm by inspecting the partition assignments: compare partition counts of the two topics and, for a sample impression ID, compute which partition each producer's hasher assigns it to on each topic. Fix by repartitioning one or both inputs onto a common partition count with an identical keying scheme (an explicit repartition topic, or aligning the producers). The timeouts should convert to matches immediately after the fix — no code in the join itself needed to change.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain the product-rule view of table-table joins — why a change to either input table is joined against the current state of the other — and use the timeline example to show what happens when a user follows and later unfollows someone."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Regard each table's changelog as the derivative of the table, and the materialized join of two tables as their product. The derivative of a product of two tables is each factor's derivative times the other factor: so the stream of changes to the joined view is each input change joined against the current value of the other input. Concretely: a new post is joined against the current follower set (the post fans out to all current followers' timelines), and a new follow relationship is joined against the current post set (the followed author's recent posts are backfilled into the new follower's timeline).</p>
+    <p>The follow-then-unfollow sequence shows why order matters within a key: following fans the author's posts into the timeline; unfollowing must remove them. Because each key's changelog is totally ordered, the operator sees these in the correct sequence and the view converges. But across the two streams there is no order guarantee, so a post event racing a follow event for the same pair may interleave either way on a replay — the deeper reason table-table joins need versioning or denormalization when determinism is required.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "A stream join is keyed state plus waiting: buffer records by join key, match arrivals from either side, and treat timeout as a first-class output — the search-click join pairs clicks with searches and emits abandonment events so click-through rates have honest denominators.",
+    "Stream-stream joins are windowed by a business-chosen interval; the window length is a price knob on memory paid per key range, and out-of-order arrivals from either side must be tolerated.",
+    "Stream-table joins enrich events from a local replica of the table, kept current by consuming its CDC changelog — a join whose table side uses a beginning-of-time window with compaction semantics.",
+    "Table-table joins are materialized view maintenance: each input change joins against the current state of the other (the product rule), producing the change stream of the joined view — the timeline cache is the canonical example.",
+    "Join inputs must be co-partitioned by the join key; when they are not, a repartitioning stage re-keys events at the cost of an extra broker hop — the silent all-timeouts failure is the symptom of getting this wrong.",
+    "Cross-stream ordering is undefined, so time-dependent joins are nondeterministic; version identifiers restore determinism at the price of retaining every version (no compaction), while denormalization embeds the answer in the event at write time."
+  ]}
+/>

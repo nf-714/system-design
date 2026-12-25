@@ -1,0 +1,541 @@
+---
+title: "Design WhatsApp"
+description: "Architect a planetary-scale mobile messenger: persistent connection gateways, conversation-scoped message ordering and delivery states, multi-device sync, encrypted offline queues, media pipelines with client-side compression, and throttled presence and read receipts."
+module: "09-case-studies"
+order: 10
+difficulty: "advanced"
+readingTime: 25
+prerequisites: ["websockets", "message-queues", "delivery-guarantees", "idempotency"]
+tags: ["case-study", "whatsapp", "messaging", "websockets", "delivery-receipts", "presence", "media", "e2e-encryption"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Design a real-time messaging platform comparable to **WhatsApp**: a service where hundreds of millions of people hold always-on mobile connections, exchange over **100 billion messages a day**, receive sub-second delivery of text, and share photos, videos, and voice notes — all while the server stores **no readable message history**, because messages are end-to-end encrypted.
+
+The defining tension in messenger design is that **the server is trusted with delivery, not with content**. Every design decision — per-conversation ordering, delivery states, offline queues, multi-device sync — must work while the server only ever sees opaque ciphertext blobs it cannot read, merge, or de-duplicate semantically. On top of that, the traffic pattern is viciously spiky: normal evenings run a few times the daily average, and events like New Year's Eve concentrate a full day of traffic into a few hours, all landing on phones with intermittent connectivity that switch between Wi-Fi and cellular, roam between regions, and sleep to save battery.
+
+If you want the full background on real-time transport options, read the [chat application case study](/courses/system-design/09-case-studies/chat-application) first — this lesson goes deeper into the delivery machinery that a generic chat service can skip: conversation-scoped ordering, per-device receipts, and encrypted media pipelines.
+
+## 2. Clarifying Assumptions
+
+- **Scale:** `2 billion` registered users, `500 million` concurrently online at evening peak, `100 billion` messages sent per day.
+- **Fan-out:** `80%` of messages are 1:1; the average message reaches `2.2` recipients (small groups dominate; no broadcast-to-millions requirement like a social feed).
+- **Delivery states:** senders see one check mark (accepted by server), two gray check marks (delivered to recipient device), two blue check marks (read). Group chats aggregate per-recipient states.
+- **Retention:** end-to-end encrypted; the server keeps an undelivered message in a transient queue for up to `30 days`, then discards it. Full history lives only on user devices (with encrypted backups being an optional add-on we will not design here).
+- **Media:** `5%` of messages carry media — `5 billion` media messages/day, averaging `700 KB` after client-side compression, with client-generated thumbnails riding in the message envelope.
+- **Out of scope:** voice/video calling (RTP media servers), status/stories features, and encrypted server-side backups.
+
+## 3. Functional Requirements
+
+1. **Real-time message delivery:** a message sent to an online recipient appears on their device in under `500 ms` (p95); offline recipients receive it when they reconnect.
+2. **Delivery state machine:** senders see per-recipient sent, delivered, and read states that update in near real time.
+3. **Conversation ordering:** within a conversation, messages from each sender are displayed in send order, even across retries, reconnects, and multi-device send.
+4. **Multi-device sync:** a user with a phone plus linked laptop receives every message and receipt on every device; sending from any device stays consistent.
+5. **Media sharing:** photos, videos, voice notes, and documents upload once and stream to every recipient, with previews visible instantly even before the bytes download.
+6. **Presence and read receipts:** users see whether contacts are online and when they last read messages — respecting per-user privacy toggles.
+
+## 4. Non-Functional Requirements
+
+- **Availability (`99.99%`):** messaging survives single datacenter loss; connection gateways never become a global single point of failure.
+- **Delivery durability:** an accepted message (the first check mark) is never silently lost — at-least-once delivery with client-side dedup to give users effectively exactly-once behavior.
+- **Low latency:** p95 send-to-notify under `500 ms` for online recipients; reconnect-and-catch-up under `2 s` after network restoration.
+- **Battery and bandwidth frugality:** no polling on the message path — clients hold one persistent connection and rely on push notifications when the app is backgrounded.
+- **Scale headroom:** absorb a `5x` evening peak and `20x` New Year's Eve bursts without re-architecture.
+- **Privacy by design:** the server routes and stores only ciphertext; ordering metadata is the most sensitive data we keep.
+
+## 5. Capacity Estimation
+
+<Calculation title="Message QPS, Connection Count, Receipt Storage, and Media Volume" summary="1.16M msg/s average (3.5M peak) · 500M persistent connections · 220B receipt rows/day (11 TB/day) · 3.5 PB/day media">
+1. Message send rate:
+   - 100 billion messages/day ÷ 86,400 s ≈ 1,157,400 msg/s average.
+   - Evening peak (3x) ≈ 3.47 million msg/s. New Year's Eve bursts reach 20x average for short windows ≈ 23 million msg/s of enqueue pressure — the system must queue, not crash.
+2. Delivery and receipt fan-out:
+   - 100 billion messages × 2.2 recipients ≈ 220 billion delivery attempts/day.
+   - Per-delivery state row (message_id, recipient, device, state, timestamp) ≈ 50 bytes → 220e9 × 50 B = 11 TB/day of receipt state, retained only until all devices acknowledge plus 7 days.
+3. Persistent connections:
+   - 500 million concurrent connections at peak. A tuned connection gateway handles ~1 million concurrent WebSocket/TCP sessions → ~500 gateway hosts plus headroom ≈ 700 hosts, partitioned by consistent hashing on user_id.
+   - Gateway heartbeat traffic: one 50-byte keepalive per 30 s per connection = 500e6 × 50 B / 30 s ≈ 833 MB/s ≈ 6.7 Gbps inbound — trivial, but it must be sampled, not stored.
+4. Media volume:
+   - 5 billion media messages/day × 700 KB = 3.5 PB/day of stored media (before erasure coding).
+   - Upload ingress = 3.5e15 bytes × 8 ÷ 86,400 s ≈ 324 Gbps average (≈ 1 Tbps peak). Receivers download at least the same bytes via CDN/blob storage, plus more for re-downloads on device change.
+   - Undelivered media retention: assume 8% of media waits in queue for 1 day average → ~280 PB hot working set, erasure-coded at 1.4x → ~390 PB raw.
+5. Transient message queue (text):
+   - If 10% of text messages wait for an offline recipient averaging 12 hours, pending text ≈ 95e9 × 0.10 × 2 KB ≈ 19 TB — small, but with 20x New Year spikes the queue must tolerate 400 TB of transient overflow.
+</Calculation>
+
+## 6. Core Entities
+
+- **User:** identity, phone number, device list, privacy settings (presence visible to: everyone / contacts / nobody; read receipts on/off).
+- **Device:** a linked, encryption-key-holding endpoint of a user (`device_id`, platform, push token, last_seen_cursor).
+- **Conversation (Chat):** a 1:1 or group conversation (`chat_id`, type, member list, per-sender sequence counters).
+- **Message:** an immutable encrypted envelope (`message_id = (chat_id, sender_id, sender_seq)`, ciphertext blob, media_ref, created_at). The server never sees plaintext.
+- **DeliveryState:** per (message, recipient_device) state row driving check marks: `QUEUED → DELIVERED → READ`.
+- **MediaObject:** blob in object storage (`media_id`, owner, encrypted by a per-media content key shared out-of-band inside the message envelope).
+- **PresenceRecord:** per-user online/offline flag and `last_seen` timestamp, throttled on write.
+
+## 7. Database Schema Design
+
+Two stores with opposite characters: a **metadata store** (small rows, must be up-to-date, keyed by user/chat) and a **transient queue store** (ciphertext envelopes and receipts, written at millions per second, deleted once delivered).
+
+```sql
+-- Metadata store (sharded by chat_id hash; e.g., sharded MySQL or Cassandra)
+CREATE TABLE chats (
+  chat_id        VARCHAR(40) PRIMARY KEY,
+  chat_type       SMALLINT NOT NULL,          -- 1 = one-to-one, 2 = group
+  member_ids      TEXT NOT NULL,              -- list of user_ids (2..512)
+  created_at      TIMESTAMPTZ NOT NULL
+);
+
+-- Per-sender monotonic sequence inside a chat: the ordering backbone
+CREATE TABLE chat_sequences (
+  chat_id      VARCHAR(40) NOT NULL,
+  sender_id    VARCHAR(40) NOT NULL,
+  last_seq     BIGINT NOT NULL,
+  PRIMARY KEY (chat_id, sender_id)
+);
+
+-- Conversation-level version used for lightweight sync cursors
+CREATE TABLE chat_heads (
+  chat_id      VARCHAR(40) PRIMARY KEY,
+  head_version BIGINT NOT NULL,
+  updated_at   TIMESTAMPTZ NOT NULL
+);
+```
+
+```sql
+-- Transient delivery store (Cassandra-style, partition key = recipient device)
+CREATE TABLE device_inbox (
+  recipient_device_id VARCHAR(60) NOT NULL,
+  bucket_ts           BIGINT NOT NULL,       -- time bucket for pruning
+  chat_id             VARCHAR(40) NOT NULL,
+  sender_id           VARCHAR(40) NOT NULL,
+  sender_seq          BIGINT NOT NULL,
+  ciphertext          BLOB NOT NULL,
+  media_ref           VARCHAR(80) NULL,
+  created_at          TIMESTAMPTZ NOT NULL,
+  expires_at          TIMESTAMPTZ NOT NULL,  -- 30-day TTL
+  PRIMARY KEY ((recipient_device_id, bucket_ts), chat_id, sender_id, sender_seq)
+);
+
+-- Delivery/read receipts, written and read per device
+CREATE TABLE delivery_states (
+  message_key    VARCHAR(120) NOT NULL,   -- chat_id:sender_id:sender_seq
+  recipient_id   VARCHAR(40) NOT NULL,
+  state          SMALLINT NOT NULL,        -- 0 queued, 1 delivered, 2 read
+  delivered_at   TIMESTAMPTZ NULL,
+  read_at        TIMESTAMPTZ NULL,
+  PRIMARY KEY (message_key, recipient_id)
+);
+```
+
+The `device_inbox` is a **mailbox per device, not per user**: multi-device support means each of a user's devices independently drains its own inbox, and receipts are aggregated across devices before the sender sees blue ticks.
+
+## 8. API Design
+
+The client keeps **one persistent WebSocket** to a connection gateway. All of the below ride as frames inside it (or via push notifications when backgrounded).
+
+### Send a message (WebSocket frame or HTTP fallback)
+
+```json
+{
+  "op": "msg.send",
+  "client_msg_ref": "c9f2-1a",
+  "chat_id": "chat_84b2",
+  "ciphertext": "base64-enveloped-plaintext-for-recipient-keys",
+  "media_ref": null,
+  "client_ts": "2026-01-01T10:04:31.220Z"
+}
+```
+
+Response from the gateway:
+
+```json
+{
+  "op": "msg.ack",
+  "client_msg_ref": "c9f2-1a",
+  "chat_id": "chat_84b2",
+  "sender_id": "user_4412",
+  "sender_seq": 1523,
+  "server_ts": "2026-01-01T10:04:31.381Z",
+  "delivery_id": "3ea0-bc71"
+}
+```
+
+The first gray check mark renders when this ack arrives. `client_msg_ref` is the client-generated idempotency key: if the phone retries after a flap, the server returns the same `sender_seq` instead of double-inserting.
+
+### Fetch inbox delta after reconnect
+
+```json
+// Request
+{
+  "op": "inbox.fetch",
+  "device_id": "dev_771c",
+  "cursor": { "chat_id": "chat_84b2", "version": 48291 },
+  "limit": 200
+}
+
+// Response
+{
+  "op": "inbox.delta",
+  "items": [
+    {
+      "chat_id": "chat_84b2",
+      "sender_id": "user_9910",
+      "sender_seq": 1523,
+      "ciphertext": "base64...",
+      "media_ref": "med_5f0a",
+      "created_at": "2026-01-01T10:04:31.381Z"
+    }
+  ],
+  "next_cursor": { "chat_id": "chat_84b2", "version": 48304 },
+  "has_more": false
+}
+```
+
+### Upload media (resumable HTTP, out-of-band from the chat path)
+
+```json
+// POST /v1/media/sessions
+// Request
+{ "total_bytes": 734003200, "content_sha256": "9f2c..." }
+
+// Response 201
+{
+  "media_id": "med_5f0a",
+  "upload_endpoint": "/v1/media/med_5f0a",
+  "chunk_size_bytes": 1048576
+}
+```
+
+After the upload completes, the client sends a message whose envelope contains `media_ref: "med_5f0a"` plus a tiny encrypted thumbnail, so recipients see a preview instantly and download the full blob lazily.
+
+## 9. Initial Naive Architecture
+
+A first prototype puts a single monolith in front of one database: clients poll for new messages, the monolith stores plaintext rows in a global `messages` table with a global auto-increment id, and media is uploaded through the same monolith into a network share.
+
+<ArchitectureDiagram
+  title="Initial Naive WhatsApp Prototype"
+  caption="A polling monolith with a globally ordered plaintext messages table fails on latency, lock contention, and privacy at the same time."
+>
+```mermaid
+flowchart LR
+  PhoneA["Phone A"] -->|"HTTP poll every 5s"| Mono["Monolith Chat Server"]
+  PhoneB["Phone B"] -->|"HTTP poll every 5s"| Mono
+  Mono -->|"INSERT with global AUTO_INCREMENT lock"| DB[("Single Postgres messages table")]
+  Mono -->|"Full media uploads through app server"| NAS["Network File Share"]
+```
+</ArchitectureDiagram>
+
+## 10. End-to-End Request Flow (Naive Design)
+
+1. Phone A sends a message; the monolith inserts into `messages` with a global auto-increment `id`, then fans out a row per recipient in the same transaction.
+2. Phone B polls every 5 seconds, so delivery latency averages 2.5 seconds and the server answers `500 million users × 0.2 polls/s = 100 million` empty "nothing new" responses per second at peak.
+3. A photo upload streams `40 MB` through the monolith's request handlers, tying up workers while the user waits.
+4. When B reconnects after a flight, "give me everything since message N" becomes a query against a table whose ordering column is **global** — A's messages interleave with 200 other conversations under one lock.
+
+## 11. Bottlenecks in the Initial Design
+
+1. **Polling burns the planet's batteries:** the empty-response load (100M QPS) dwarfs the useful payload (1.16M msg/s) by ~90x, and delivery latency is bounded by the poll interval, not the network.
+2. **Global ordering lock:** one auto-increment sequence serializes every message on Earth; at 1.16M inserts/s this is a contention wall far below our peak.
+3. **Plaintext server storage:** the design violates the end-to-end promise at its root — the server can read, index, and merge message content, and so can every operator with database access.
+4. **Media through the app server:** each photo doubles the monolith's connection occupancy and collapses throughput during media-heavy events.
+5. **No offline model:** a recipient with no connection forces the sender's request to wait (or the message is dropped), because there is no per-recipient queue.
+
+## 12. Incremental Architectural Evolution
+
+### Stage 1 — Connection gateways, conversation-scoped ordering, and per-device mailboxes
+
+Replace polling with **persistent connections**: clients hold one WebSocket to a **connection gateway** chosen by consistent hashing on `user_id`. Gateways are stateless relays: they authenticate the session, forward sends into the message pipeline, and push notifications down the socket. A **presence directory** (in-memory cluster map) tracks which gateway currently holds each user's socket, so the pipeline can route "notify user_9910" to the right host in one lookup.
+
+Replace the global sequence with **per-(chat, sender) sequence numbers**: `message_id = (chat_id, sender_id, sender_seq)` where `sender_seq` comes from an atomic increment of `chat_sequences`. Ordering inside a conversation is what users actually perceive; two unrelated chats never need to be ordered against each other, so the lock space shrinks from *all messages* to *one sender in one chat* — millions of independent counters instead of one.
+
+Replace recipient-waits with **per-device mailboxes**: the pipeline writes the ciphertext envelope into `device_inbox` for *each member device* (at-least-once enqueue), then best-effort pushes a "new message" ping to online devices. Delivery is decoupled from sender latency: the sender's ack returns after durable enqueue, not after the recipient acknowledges.
+
+<ArchitectureDiagram
+  title="Stage 1: Gateways, Ordering, and Per-Device Mailboxes"
+  caption="Senders get a durable ack after per-device enqueue; online devices get an instant push ping, while offline devices drain their mailbox on reconnect."
+>
+```mermaid
+flowchart LR
+  PhoneA["Sender Device"] -->|"msg.send + client_msg_ref"| GW["Connection Gateway (consistent hash by user)"]
+  GW --> Pipe["Message Pipeline"]
+  Pipe -->|"atomic seq++ per chat and sender"| MetaDB[("Metadata store: chat_sequences")]
+  Pipe -->|"enqueue ciphertext per member device"| Inbox[("Device inbox store (30-day TTL)")]
+  Pipe -->|"receipt row: QUEUED"| States[("Delivery states")]
+  Pipe -->|"push ping"| Dir["Presence directory (user to gateway map)"]
+  Dir --> GW2["Recipient gateway"]
+  GW2 -->|"push frame"| PhoneB["Recipient Device"]
+  PhoneB -->|"inbox.fetch + cursor"| GW2
+  GW2 --> Inbox
+```
+</ArchitectureDiagram>
+
+### Stage 2 — Delivery states, multi-device sync, and presence throttling
+
+With delivery decoupled, the check marks become a small state machine:
+
+1. **Sent (single tick):** pipeline confirmed durable enqueue to all member devices.
+2. **Delivered (two ticks):** a device fetched and persisted the envelope locally, sending a `device.ack` for `(message_key, device_id)`. When *any* device of the recipient acknowledges, the recipient-level state flips to delivered and a compact `receipt` frame flows back to the sender's devices.
+3. **Read (blue ticks):** the recipient's client displays the message and sends `msg.read`; the pipeline stamps `read_at` and pushes the receipt to the sender. In groups, states aggregate: "delivered to 12 of 20" until the slowest devices catch up.
+
+**Multi-device sync** falls out of the mailbox model: each device drains its own `device_inbox` and maintains its own cursor; receipts are fanned out to all of the *sender's* devices so a laptop shows the same ticks as the phone. A device that was offline for a week catches up with paginated `inbox.fetch` calls rather than one giant dump.
+
+**Presence and last-seen** are write-throttled gossip, not a database read path: devices send heartbeats every 30–60 s; the gateway updates an in-memory presence shard only on transitions, and presence *changes* (online ↔ offline) are pushed to conversation participants with at most one update per user per few seconds. When a user goes offline, `last_seen` is written at most once per ~10 minutes — the classic trick to keep a 500M-user presence store from melting on lock storms.
+
+<WorkedExample title="Receipt storm math for a 200-member group">
+A viral message to a 200-member group triggers up to 200 delivered receipts and up to 200 read receipts that must all flow back to the sender's devices — 400 extra frames for one message. Naively pushing each receipt as its own WebSocket frame costs 400 frames per message; instead the pipeline **batches receipts per (sender_device, chat) into 1-second micro-batches**: "seq 1523..1580 delivered by 198/200 members". That is 2 frames per message instead of 400, a 200x reduction in receipt traffic, at the cost of tick updates lagging by up to one second — invisible to humans.
+</WorkedExample>
+
+### Stage 3 — Media pipeline with client-side compression and CDN fetch
+
+Media leaves the chat path entirely:
+
+1. The **sender's client** compresses (images re-encoded, video transcoded to a bandwidth ladder on-device), generates a thumbnail, encrypts the blob with a fresh random content key, and uploads via a **resumable chunked session** directly to object storage fronted by an upload service — never through the chat gateways.
+2. The message envelope carries only `media_ref`, the encrypted thumbnail, and the content key wrapped for each recipient device. A 2 KB envelope stays as cheap as text.
+3. Recipients fetch media lazily over CDN-backed HTTPS GETs, decrypt locally, and cache. Queue retention for undelivered media is enforced by TTL on the blob (`30 days`, matching inbox expiry), with a background reaper deleting objects whose every `delivery_states` row shows delivered plus 7 days.
+
+### Delivery pipeline skeleton (TypeScript)
+
+```ts
+interface Envelope {
+  chatId: string;
+  senderId: string;
+  clientMsgRef: string;
+  ciphertext: Buffer;
+  mediaRef: string | null;
+}
+
+interface InboxStore {
+  insert(msgKey: string, deviceId: string, env: Envelope, seq: number, expiresAt: Date): Promise<void>;
+}
+interface SeqStore {
+  nextSeq(chatId: string, senderId: string): Promise<number>;
+}
+interface ReceiptStore {
+  markQueued(msgKey: string, recipientId: string): Promise<void>;
+}
+interface Directory {
+  gatewaysFor(userId: string): Promise<string[]>;
+}
+
+export class MessagePipeline {
+  constructor(
+    private readonly seq: SeqStore,
+    private readonly inbox: InboxStore,
+    private readonly receipts: ReceiptStore,
+    private readonly dir: Directory,
+    private readonly push: (gatewayId: string, frame: unknown) => Promise<void>,
+  ) {}
+
+  async deliver(env: Envelope, members: string[], devicesOf: (u: string) => Promise<string[]>): Promise<number> {
+    // 1. Conversation-scoped ordering: one atomic counter per (chat, sender).
+    const senderSeq = await this.seq.nextSeq(env.chatId, env.senderId);
+    const msgKey = `${env.chatId}:${env.senderId}:${senderSeq}`;
+
+    // 2. Per-device mailbox enqueue — the durability point for the first tick.
+    let enqueued = 0;
+    for (const member of members) {
+      for (const deviceId of await devicesOf(member)) {
+        await this.inbox.insert(msgKey, deviceId, env, senderSeq, this.expiresIn30Days());
+        enqueued++;
+      }
+      await this.receipts.markQueued(msgKey, member);
+    }
+
+    // 3. Best-effort push ping to online devices; fetch is the reliable path.
+    await Promise.all(
+      members.flatMap(async (member) => {
+        for (const gw of await this.dir.gatewaysFor(member)) {
+          await this.push(gw, { op: "notify", chat_id: env.chatId, hint: msgKey }).catch(() => undefined);
+        }
+      }),
+    );
+    return enqueued;
+  }
+
+  private expiresIn30Days(): Date {
+    return new Date(Date.now() + 30 * 24 * 3600 * 1000);
+  }
+}
+```
+
+**Rationale and limits:** idempotency is layered: the client's `client_msg_ref` dedups retries at the gateway, the unique `(chat_id, sender_id, sender_seq)` key dedups double-enqueues in the inbox, and device-side dedup by `sender_seq` collapses at-least-once redeliveries into exactly-once display. What this skeleton omits — and production systems must add — is per-tenant backpressure when a single group fans out to thousands of devices, and rate limiting on sends (see the [rate limiter case study](/courses/system-design/09-case-studies/rate-limiter) for the token-bucket mechanics).
+
+## 13. Caching Strategy
+
+- **Presence directory:** fully in-memory with async snapshots; gateway registration is re-registered on heartbeat so a lost shard self-heals in one heartbeat interval (~30 s). It is a *hint* — a wrong gateway simply means the recipient fetches on next reconnect.
+- **Chat membership cache:** the pipeline reads group member lists on every send; members change rarely, so a Redis `chat:{id}:members` cache with outbox-driven invalidation absorbs virtually all of the 1.16M msg/s reads.
+- **Inbox pagination hints:** the newest inbox bucket per device is kept warm in a small LRU so the common case (reconnect, fetch last 20 messages) never hits disk on the wide storage tier.
+- **Media CDN:** recipient-side media GETs are signed-URL, immutable-blob fetches — perfect CDN candidates with `max-age` equal to the blob's remaining TTL.
+
+## 14. Asynchronous Processing & Queues
+
+- **Notification fan-out queue:** after durable enqueue, "push ping" jobs flow through a per-region message queue (Kafka-style), so a gateway outage backs pressure up cleanly instead of failing sends.
+- **Receipt aggregation workers:** stream `device.ack` and `msg.read` events keyed by `message_key`, batched into 1-second windows per sender device before pushing — the 200x batching win from Stage 2.
+- **TTL reapers:** two sweepers — one pruning expired `device_inbox` rows past 30 days, one deleting media objects whose delivery states are complete plus 7 days — run continuously with rate-limited deletes to protect the storage tier.
+- **Offline queue overflow spillover:** when a recipient is unreachable for days, the inbox keeps the newest `N` thousand messages per device and moves older ones to a compressed cold queue, so a returning device with a slow connection doesn't fetch gigabytes before showing anything.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Inbox and delivery states:** hash-partitioned by `recipient_device_id` into a wide-column store (Cassandra-style) — every write and read for a device hits exactly one partition; cross-partition transactions never exist on this tier. Replication factor 3 across availability zones, with quorum writes for the durability point.
+- **Metadata store:** sharded relational store keyed by `chat_id` for conversations/sequences; a second lookup shard set keyed by `user_id` maps users to their conversation list. Dual-homing two keys in different shards is acceptable because they are updated through different, idempotent paths.
+- **Gateways:** consistent hashing with virtual nodes by `user_id`; one gateway owns a user's socket, making push routing a single-map lookup.
+- **Media:** erasure-coded object storage (`1.4x` overhead vs `3x` replication), partitioned by content hash; the 30-day TTL makes this a churn-heavy, not archival, tier.
+
+## 16. Consistency Model
+
+- **Message acceptance:** strongly consistent per (chat, sender): the `seq++` and inbox insert commit before the sender sees tick one. A user never sees an ack for a message that was not durably enqueued.
+- **Ordering:** per-sender FIFO within a conversation, guaranteed by the monotonic `sender_seq`; cross-sender interleaving is arrival-order and is fine — users only notice *their own* messages out of order.
+- **Delivery and read states:** eventually consistent, converging within seconds; group state displays "delivered to 18/20" style aggregates rather than pretending per-recipient ticks are atomic.
+- **Presence:** explicitly stale by design — a wrong "online" hint self-corrects on the next missed heartbeat. No correctness decision ever depends on presence being accurate.
+
+<Warning title="Do not let the server merge or reorder encrypted payloads">
+Because envelopes are opaque ciphertext, the server cannot merge simultaneous edits, de-duplicate semantically similar sends, or fix client bugs by rewriting history. Every "fix the data" instinct from web-backend engineering is unavailable: ordering must be enforced with metadata (sequence numbers), dedup with keys (`sender_seq`), and conflict resolution must live in clients. Designing the metadata as if the payload were readable is the most common mistake in E2E systems.
+</Warning>
+
+## 17. Failure Handling and Recovery
+
+- **Gateway crash:** the socket dies; clients auto-reconnect to a healthy gateway (consistent hashing spreads them), re-register with the presence directory, and drain their inbox with a cursor. No message is lost because durability happened at enqueue time, not in gateway memory.
+- **Inbox partition or node loss:** quorum writes mean the enqueue survives the loss of one replica; a user on a minority side simply cannot *receive* until the partition heals — availability of reads is AP, durability of accepted sends is never violated.
+- **Duplicate delivery:** at-least-once semantics mean a flapping gateway may re-push a ping; devices dedup by `(chat_id, sender_id, sender_seq)` — the universal pattern from the [delivery guarantees lesson](/courses/system-design/06-event-driven-architecture/delivery-guarantees).
+- **New Year's Eve surge:** the enqueue path degrades first by design: pings are batched harder, receipts lag by seconds, and media upload concurrency is capped — while the durable write path stays untouched. Users see slower ticks, not lost messages.
+
+## 18. Security Considerations
+
+- **End-to-end encryption:** the server stores and routes ciphertext only; content keys live in the envelope wrapped per recipient device. The server's compromise exposes *who talks to whom and when*, not *what*.
+- **Transport:** TLS with certificate pinning on mobile clients; gateway authentication via short-lived device tokens refreshed over the socket.
+- **Media access control:** CDN fetch URLs are short-lived signed tokens bound to the recipient's device session — a leaked link expires in minutes.
+- **Abuse controls:** rate limiting per device and per chat, spam classifiers on metadata (message sizes, fan-out patterns, graph features — not content), and report/block flows, as covered in [abuse prevention](/courses/system-design/07-security-reliability/abuse-prevention).
+- **Metadata minimization:** conversation graphs and last-seen data are the crown jewels; they get strict access controls, short retention for deleted accounts, and privacy toggles honored at the pipeline level (a user who hides last-seen has throttled writes *suppressed*, not just filtered at read).
+
+## 19. Observability
+
+- **Delivery SLO metrics:** `enqueue_p99_ms` (first tick), `send_to_deliver_p95_ms` (second tick) split by recipient online/offline, `reconnect_catchup_p95_ms`, and `receipt_lag_p95_ms`.
+- **Queue health:** inbox depth per device-age bucket (how many messages are older than 1h/1d/7d), TTL reaper lag, and media reaper backlog.
+- **Connection plane:** gateway session counts, heartbeat loss rate, reconnect storm counters after regional failures.
+- **Invariants audited continuously:** no `delivery_states` row may reference a missing inbox message past TTL; per-(chat, sender) sequence gaps of zero must never exist (a gap means a visible ordering bug).
+- **Distributed tracing:** a trace id rides each send from gateway through pipeline to inbox write, so "user says message vanished" investigations resolve in minutes: the trace shows the enqueue, the push ping, and the device ack — or its absence.
+
+## 20. Trade-offs and Alternatives
+
+<TradeOffTable
+  title="Messenger Design Trade-offs"
+  caption="WhatsApp-style systems trade global guarantees for conversation-scoped ones and push freshness for durable-then-notify delivery."
+>
+
+| Design Choice | Selected Solution | Alternative Rejected | Trade-off & Justification |
+| :--- | :--- | :--- | :--- |
+| **Client update model** | Persistent WebSocket + push ping | HTTP polling every 5 s | Polling burns ~90x more server capacity on empty responses and caps latency at the interval; sockets cost connection-state complexity at gateways. |
+| **Ordering scope** | Per-(chat, sender) sequence | Global auto-increment id | Users only perceive ordering within a conversation; per-sender counters remove the global lock entirely, but clients must merge multiple senders by arrival. |
+| **Delivery semantics** | Durable enqueue first, then best-effort notify | Deliver-only-to-online sockets | Offline users get messages on reconnect for free; cost is a transient inbox tier with TTL reapers and at-least-once dedup on clients. |
+| **Media path** | Direct blob upload + CDN fetch, thumbnail in envelope | Media bytes through chat servers | Keeps 1 KB envelopes on the hot path and lets CDNs absorb the 3.5 PB/day; cost is signed-URL machinery and TTL lifecycle on blobs. |
+| **History storage** | On-device only, 30-day server TTL | Server-side searchable history | Required by end-to-end encryption; cost: no server search, no cross-device merge without encrypted backup infrastructure. |
+| **Presence** | In-memory hint, write-throttled | Strongly consistent presence DB | Presence is cosmetic; throttling writes (once per transition, last-seen every ~10 min) prevents a 500M-user write storm. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final WhatsApp-Style Architecture"
+  caption="Connection gateways relay into a pipeline that durably enqueues per-device mailboxes with conversation-scoped ordering; receipts, presence, and media run on separate decoupled planes."
+>
+```mermaid
+flowchart LR
+  Phones["Mobile and Web Clients"] -->|"1 persistent WebSocket each"| GWs["Connection Gateway Fleet (hash by user_id)"]
+  GWs -->|"msg.send"| Pipe["Message Pipeline"]
+  Pipe --> Seq[("Metadata shard: chat_sequences")]
+  Pipe --> Inbox[("Per-device inbox store, TTL 30d")]
+  Pipe --> Rcp[("Delivery states")]
+  Pipe --> Bus["Notification bus (Kafka-style)"]
+  Bus --> Push["Push workers (batched pings and receipts)"]
+  Push --> Dir["Presence directory"]
+  Push --> GWs
+  GWs -->|"inbox.fetch with cursors"| Inbox
+
+  Media["Media upload service (resumable chunks)"] --> Blob[("Erasure-coded object storage")]
+  Blob --> CDN["CDN signed-URL fetch"]
+  CDN --> Phones
+  Reap["TTL reapers (inbox + media)"] --> Inbox
+  Reap --> Blob
+```
+</ArchitectureDiagram>
+
+**Verified real-world context vs. teaching simplification:** WhatsApp has publicly documented end-to-end encryption via the Signal protocol, client-side media compression, and delivery/read receipts with check marks; engineering talks have described handling of New Year's Eve spikes and connection scale in the hundreds of millions. The specific store names, batch windows, and gateway counts here are a teaching architecture in the same shape, not a disclosed internal design.
+
+## 22. Requirement Verification
+
+- **Real-time delivery:** the push ping plus persistent socket delivers online recipients in tens of milliseconds after the durable enqueue; p95 under 500 ms holds even when pings batch.
+- **Never-lost accepted messages:** the first tick fires only after quorum inbox writes for every member device — reconnect fetch, not ping delivery, is the reliable path.
+- **Ordering:** per-(chat, sender) sequences give each sender FIFO order in every conversation without any global coordination point.
+- **Multi-device:** per-device mailboxes and cursors make sync additive rather than negotiated; receipts fan out to all sender devices.
+- **Scale:** every tier partitions by recipient device or chat — no component sees global traffic, so the New Year's 20x burst only stresses the batchable planes (pings, receipts), not the durability path.
+
+## 23. Interview Follow-Up Questions
+
+1. **How do you guarantee a user's own messages appear in order across their multiple devices?**
+   - *Reasoning:* The same `(chat_id, sender_id, sender_seq)` key applies regardless of which device sent: the sender's user id owns the sequence. The sending device stamps `client_msg_ref`; the pipeline returns the authoritative `sender_seq` in the ack; other devices observe the message in inbox order. Retries reuse the same ref so the sequence never double-advances.
+2. **Two group members are offline for 29 days; a third keeps sending media. What breaks first, and how do you protect it?**
+   - *Reasoning:* The per-device inbox and media TTL collide: the inbox wants to keep messages 30 days, but the oldest undelivered media faces expiry. Production systems bound per-device inbox size (newest-N plus cold spillover) and mark nearly-expired media by re-uploading nothing — instead the spillover queue stores the envelope and the media_ref, and the reaper extends TTL only for blobs with genuinely undelivered state rows, which it can check without reading content.
+3. **Why is presence designed as a hint rather than consistent state?**
+   - *Reasoning:* Presence feeds UX (typing indicators, online dots) where seconds of staleness are invisible, but the write volume (500M devices × transitions) is enormous. Heartbeat registration makes wrong hints self-correcting within one interval, and no delivery-correctness decision reads presence — the pipeline always enqueues to the inbox regardless of online status.
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Why does this design use a per-(chat, sender) sequence number instead of a single global auto-increment message id for ordering?"
+  options={[
+    "A global id cannot be represented in fewer than 128 bits",
+    "Only per-conversation ordering is user-visible, and independent counters let millions of chats proceed without contending on one lock",
+    "Per-sender sequences encrypt better than global ids",
+    "Group chats forbid global ordering by specification",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> A single global sequence is one logical lock serialized by ~1.16M inserts/s average and far more at peak — an instant bottleneck. Users perceive ordering only inside a conversation and only per sender, so `chat_sequences` splits the counter space into billions of independent keys that contend almost never. Cross-chat arrival order is irrelevant: two chats never need to agree on which message came 'first'.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A user flies from London to Singapore, and their phone roams onto a new network with a new IP while the app holds an open socket to a London gateway. The socket breaks mid-catch-up, after the client fetched 40 of 200 queued messages. Describe exactly how the design delivers the remaining 160 without duplicates or loss."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Step 1 — durability was already done:</strong> all 200 messages were durably in the per-device inbox before the plane took off; nothing lives only in the socket.</p>
+    <p><strong>Step 2 — reconnect anywhere:</strong> the client reconnects to the nearest gateway (consistent hashing routes by user id, but any gateway can serve any user; the socket is just a relay). It re-authenticates and resumes <code>inbox.fetch</code> with its saved cursor at message 41, not at 0 — cursors make fetches idempotent pagination.</p>
+    <p><strong>Step 3 — dedup:</strong> if the broken socket had already delivered items 41–44 in flight, the client sees them again in the next fetch and drops them by <code>(chat_id, sender_id, sender_seq)</code>. At-least-once transport plus client-side key dedup gives exactly-once display — the same recipe as the [delivery guarantees lesson](/courses/system-design/06-event-driven-architecture/delivery-guarantees).</p>
+    <p><strong>Step 4 — receipts catch up:</strong> for each fetched message the client sends <code>device.ack</code>; the pipeline flips delivery states, so the London sender's blue ticks arrive even though the recipient changed continents.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Using the capacity numbers from section 5, compute the peak inbox write throughput for a New Year's Eve burst where 20x average message rate hits for one minute, with average fan-out of 2.2 recipients and 1.6 devices per recipient. How does batching receipts protect the gateways in that minute?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Sends:</strong> average 1.157M msg/s × 20 = ~23.1 million sends/s during the burst minute.</p>
+    <p><strong>Inbox writes:</strong> 23.1M × 2.2 recipients × 1.6 devices ≈ <code>81.4 million inbox writes/s</code> — a heavy but partitioned load across recipient-device hash space.</p>
+    <p><strong>Receipt frames without batching:</strong> delivered+read could reach 2 receipts × 2.2 recipients = ~100M receipt frames/s pushed back to senders — gateway-melting.</p>
+    <p><strong>With 1-second per-(sender_device, chat) micro-batching:</strong> each sender device receives at most one aggregated frame per chat per second, so receipt frames collapse to roughly (burst senders × their active chats) per second — two to three orders of magnitude fewer frames, and recipients see ticks lag by at most ~1 s, which nobody notices at midnight.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways points={[
+  "Durable enqueue first, then best-effort notify: the first check mark means the message is in every recipient device's mailbox, so offline users, crashed gateways, and reconnects never lose accepted messages.",
+  "Order only what users perceive: per-(chat, sender) sequence numbers deliver FIFO ordering per conversation without any globally serialized id.",
+  "Per-device mailboxes make multi-device sync additive: each device drains its own inbox with cursors, and receipts aggregate across devices before ticks update.",
+  "Media never rides the chat path: client-side compression, resumable direct uploads, thumbnails in 2 KB envelopes, and CDN fetch with signed URLs keep petabytes off the gateways.",
+  "Presence is a throttled hint, not a source of truth: heartbeat-registered routing self-heals, and no correctness decision depends on it.",
+  "End-to-end encryption inverts server duties: the server manages metadata (ordering, keys, receipts) and can never merge, rewrite, or semantically dedupe content — every correctness mechanism must be metadata-based.",
+]} />

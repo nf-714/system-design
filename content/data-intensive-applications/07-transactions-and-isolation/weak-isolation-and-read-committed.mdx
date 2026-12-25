@@ -1,0 +1,316 @@
+---
+title: "Weak Isolation and Read Committed"
+description: "Why databases ship with isolation weaker than serializability, what dirty reads and dirty writes look like as concrete interleavings, how read committed is implemented with row-level write locks plus old-value snapshot reads, and how the lock manager detects and breaks deadlocks."
+module: "07-transactions-and-isolation"
+order: 2
+difficulty: "intermediate"
+readingTime: 19
+prerequisites: ["transactions-and-acid-meaning", "replication-lag-and-consistency-guarantees"]
+tags: ["isolation", "read-committed", "dirty-reads", "dirty-writes", "locks", "deadlock", "lock-manager"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why databases run at isolation levels weaker than serializability: the performance and deadlock costs of locking everything, and why concurrency bugs survive testing anyway.
+- Define read committed by its two guarantees — no dirty reads and no dirty writes — and reproduce concrete interleavings that violate each, including the mixed-outcome car sale.
+- Describe how read committed is implemented in practice: row-level write locks held until commit, and old-value snapshot reads so that readers never wait on writers.
+- Reason about the lock manager: how the waits-for graph exposes deadlocks, why databases detect and abort rather than prevent them, and how lock hold time drives throughput.
+
+## Introduction
+
+The previous lesson established [isolation as a dial](/courses/data-intensive-applications/07-transactions-and-isolation/transactions-and-acid-meaning): textbook ACID imagines serializability — every transaction behaves as if it ran alone — but almost no database runs there by default. The dial's most common resting point is **read committed**, which is the default isolation level of Oracle Database, PostgreSQL, SQL Server, and many others.
+
+This lesson is about the engineering reality on both sides of that choice. First, why weaker isolation exists at all: serializable isolation was classically implemented by locking everything a transaction touches, and locking everything is slow, badly tail-latent, and deadlock-prone. Second, what read committed actually promises — and, just as importantly, what it permits: two specific race conditions called dirty reads and dirty writes are eliminated, while others, like lost updates, sail through. Third, the machinery underneath: row-level write locks, the old-value/new-value trick that keeps readers from ever waiting on writers, and the lock manager's deadlock detector.
+
+A warning before we start. Concurrency bugs are the worst kind of production bug: they are triggered only by unlucky timing, they usually cannot be reproduced on demand, and they have caused real financial damage — including, famously, the bankruptcy of a Bitcoin exchange. "Use an ACID database for financial data" is not a sufficient defense, because most popular relational databases *are* considered ACID and still run at weak isolation by default. The defense is knowing precisely which anomalies your isolation level permits and checking that your application can tolerate them.
+
+## The Problem Before the Solution
+
+You run a used-car marketplace. A sale is one logical operation with two writes: update the `listings` row to mark the car sold to the buyer, and insert a row into `invoices` addressed to that buyer. Two buyers, Priya and Marcus, click "buy" on the same car at nearly the same moment. With no write-write coordination at all, the database interleaves the four writes like this:
+
+| Step | Priya's transaction | Marcus's transaction |
+| :--- | :--- | :--- |
+| 1 | writes `listings.buyer = 'Priya'` (not committed) | |
+| 2 | | writes `listings.buyer = 'Marcus'` (overwrites Priya's uncommitted value) |
+| 3 | | writes `invoices` row for Marcus |
+| 4 | | **commits** |
+| 5 | writes `invoices` row for Priya | |
+| 6 | **commits** | |
+
+The final state: the listing says the car belongs to Marcus (his later write to `listings` won), but the invoice is addressed to Priya (her later write to `invoices` won). Marcus drives away; Priya pays. Both transactions committed successfully, and the database silently produced a nonsensical outcome — because step 2 overwrote a value the first transaction had not yet committed. That is a **dirty write**, and it is exactly the class of failure that even the weakest serious isolation level exists to prevent.
+
+Now ask the natural follow-up question: why not simply prevent *all* such interleavings by having every transaction lock everything it touches until it commits — full serializable isolation? Because the cure, applied naively, is worse than the disease in a different dimension: throughput collapses, tail latency becomes unstable, and deadlocks multiply. The rest of this lesson is the story of how little locking you can get away with while still preventing the worst anomalies — and of what still slips through.
+
+## First-Principles Explanation
+
+### Why weaker isolation exists
+
+Concurrency problems only arise when transactions touch the same data: if two transactions read and write disjoint data, or are both read-only, they can run in parallel with perfect safety. So a database *could* give every pair of transactions a serial outcome by serializing everything — but that wastes parallelism on the common case in order to be safe in the rare one.
+
+Serializability via locking (the classic **two-phase locking** design, covered in a [later lesson](/courses/data-intensive-applications/07-transactions-and-isolation/two-phase-locking)) makes concurrent transactions wait whenever their accesses might possibly conflict. The costs are structural:
+
+- **Reduced concurrency by design.** If two transactions might interact in any way, one must wait for the other to finish entirely. Short transactions queue behind long ones with no limit on the wait.
+- **Unstable latency.** Traditional databases do not bound transaction duration — they are built for interactive applications that wait for humans. One slow or lock-heavy transaction can make queues form everywhere, so high-percentile latency degrades badly under contention.
+- **Deadlocks.** The more locks transactions hold simultaneously, the more often two transactions end up waiting on each other in a circle. Every deadlock forces an abort and a retry — wasted work at the worst time.
+
+Faced with those costs, database vendors made a product decision decades ago: ship an isolation level that is cheap, prevents the *most visible* anomalies, and document the rest. That level is read committed. It is worth being honest about the trade: the anomalies read committed permits are rarer than the ones it prevents, but they are not rare enough to ignore — and they are harder to reason about, precisely because the guarantee is subtler than "it just runs as if serialized."
+
+### Guarantee 1: no dirty reads
+
+A **dirty read** occurs when transaction B reads data that transaction A has written but not yet committed. Read committed forbids it: any writes by a transaction become visible to others only when that transaction commits — and then all of its writes become visible together.
+
+Two distinct hazards make dirty reads worth forbidding:
+
+1. **Torn multi-object state.** If a transaction updates several rows, a dirty read lets another transaction see some of the updates and not others. The email application of the previous lesson is the canonical example: a reader sees the newly arrived message but not yet the incremented unread counter, and observes a database that contradicts itself.
+2. **Reading what will be rolled back.** If a transaction aborts, its writes are undone — but a transaction that already dirty-read those values has acted on data that never officially existed. If the database allowed this, aborting the reader too would be the only safe response, causing **cascading aborts**. Forbidding dirty reads keeps aborts contained.
+
+### Guarantee 2: no dirty writes
+
+A **dirty write** occurs when transaction B overwrites a value that transaction A has written but not committed. Read committed forbids this too, normally by *delaying* the second write until the first transaction commits or aborts — B waits, then applies its write on top of a committed value.
+
+Preventing dirty writes eliminates the mixed-outcome car sale: with the anomaly forbidden, Marcus's write to `listings` in step 2 must wait for Priya's transaction to finish. Whatever the final listing says, the invoice and listing are written by consistent orderings, so a sale's two writes can no longer be split between buyers.
+
+What read committed does *not* prevent is equally important. The two-counter race from the previous lesson — both transactions read the counter, both add one, both write back, one increment lost — is **not** a dirty write, because the second transaction's write happens after the first *committed*. Each write lands on committed data; the bug is that the second transaction's computation was based on a value that was already stale by the time its write applied. That anomaly — the **lost update** — is legal under read committed, and we deal with it in the next lesson.
+
+### Implementing read committed
+
+How do real databases deliver these two guarantees cheaply? Write and read coordination use different mechanisms.
+
+**Preventing dirty writes: row-level write locks.** When a transaction wants to modify a row (or document, or record), it must first acquire a lock on that row, and it holds the lock until the transaction commits or aborts — never releasing it mid-transaction. Only one transaction can hold a given row's lock, so a second writer to the same row waits until the first one's outcome is settled. This locking happens automatically in read committed mode (and at every stronger level); the application sees nothing but occasional waiting.
+
+**Preventing dirty reads: give readers the old value, not a lock.** The naive approach would be to also lock rows for reading: a reader briefly acquires the lock, reads, and releases. This does prevent dirty reads — but it means a long-running write transaction forces every reader of those rows to wait, even though readers do not modify anything. Read-only latency would become hostage to unrelated write transactions elsewhere in the application: a slowdown in one module would knock on to a completely different module through lock waits. A few databases do take this approach — IBM Db2, and SQL Server when its `read_committed_snapshot` setting is off — but it is deliberately old-school.
+
+The mainstream approach is cheaper: for every row that is being written, the database keeps **both** the old committed value and the new value set by the transaction that currently holds the write lock. While the writing transaction is in flight, any reader is simply handed the old value; when the writer commits, readers switch to the new value. Readers never block, and writers never block readers. This two-version trick is the seed of **multiversion concurrency control**, generalized extensively in the [next lesson](/courses/data-intensive-applications/07-transactions-and-isolation/snapshot-isolation-and-mvcc).
+
+A few databases also expose **read uncommitted**, an even weaker level: it prevents dirty writes but permits dirty reads, returning the latest written value whether or not it is committed. It saves the database from storing two versions of a written row, and can slightly reduce lost updates — but it exposes your application to both hazards above, so it is rarely the right choice outside of niche administrative queries.
+
+### The lock manager and deadlocks
+
+Row locks are tracked by the database's **lock manager**. Conceptually it maintains, for every locked object, who holds it and who is waiting for it — and therefore a graph of who is waiting for whom: the **waits-for graph**. Most of the time a waiting transaction is simply a queue entry on a hot row. But two transactions that each lock one row and then want the other's row produce a cycle:
+
+- Transaction A holds a lock on row 1, waits for row 2.
+- Transaction B holds a lock on row 2, waits for row 1.
+
+Neither can ever proceed. This is a **deadlock**, and databases handle it not by prevention but by **detection**: the lock manager periodically searches the waits-for graph for cycles (or a lock request times out after a threshold). When it finds one, it picks a victim — typically the transaction whose work is cheapest to redo — aborts it, and returns a deadlock error. The abort releases all of the victim's locks, the other transaction proceeds, and the application retries the aborted transaction.
+
+Why detection instead of prevention? Prevention schemes (forcing every transaction to declare and acquire all locks up front, or imposing a global lock ordering) kill concurrency or push impossible discipline onto every application. Detection plus retry preserves throughput and pays only when a deadlock actually occurs. The retry is the application's job, though — as the previous lesson's retry discipline covered: back off, jitter, cap attempts, and never retry permanent errors.
+
+One more lock manager behavior matters operationally: **how long a transaction waits before giving up.** A lock-wait timeout that is too short converts ordinary contention into spurious aborts (adding retry load); too long, and a stuck transaction ties up connections and cascades waits across the application. Production databases expose this as a tunable, and it is one of the first things to check when an application suddenly reports a storm of "lock wait timeout exceeded" errors.
+
+## Practical Worked Examples
+
+### Worked Example: a dirty read interleaving, step by step
+
+Back to the mailbox. A message arrives for user 2, handled by transaction T1; a separate read-only transaction T2 renders the user's inbox summary. There is no write-write conflict — only a read watching a write in flight:
+
+| Step | T1 (message ingest) | T2 (inbox render) |
+| :--- | :--- | :--- |
+| 1 | inserts email row (uncommitted) | |
+| 2 | | reads email list: **sees the new message** (dirty read) |
+| 3 | | reads `unread_count`: **0** (the increment has not happened yet) |
+| 4 | increments `unread_count` to 1 | |
+| 5 | commits | |
+
+The user sees a message in the list and a counter that says zero unread — a visible contradiction. Under read committed this cannot happen: at step 3, T2 is handed the old committed value for the email row (nothing is visible until T1 commits), so the message and its counter appear together or not at all. Substitute "payment record" and "account balance" for "email" and "counter" to see why the guarantee is not cosmetic.
+
+### Worked Example: how much lock hold time your hot row can take
+
+<Calculation title="Hot-Row Lock Utilization and Queueing" summary="Lock hold time times arrival rate must stay well below 1, or queues explode">
+A single promotions row is updated by transactions arriving at
+50 per second. Each transaction holds the row's write lock for
+20 milliseconds (its own work, plus commit).
+
+Lock utilization = arrival rate x hold time
+  = 50 x 0.020 s = 1.0
+
+Utilization of exactly 1.0 means the lock is busy every instant:
+any hiccup - one slow commit, one retried transaction - and a
+queue grows without bound. Practical systems need headroom.
+
+Now shorten the transaction so it holds the lock for 5 ms:
+  utilization = 50 x 0.005 s = 0.25
+
+At 0.25 utilization, waits are short and bounded, and a small
+burst of traffic or one slow transaction degrades gracefully.
+
+Rule of thumb: for a hot row, lock hold time should be small
+enough that (arrival rate x hold time) stays below roughly 0.3.
+Lock queues at high utilization grow non-linearly, which is why
+lock contention shows up first in tail latency, not averages.
+</Calculation>
+
+The same arithmetic explains a classic production fix: moving a slow step *out* of the transaction (send the email after commit, not inside) or batching hot-row updates to arrive less often each carries more benefit than buying faster hardware.
+
+## Step-by-Step Walkthrough
+
+Let us trace what actually happens inside the database for a simple concurrent write, and see exactly where each guarantee is enforced:
+
+<ArchitectureDiagram
+  title="Read Committed in Action: Write Locks and Old-Value Reads"
+  caption="Writers take row locks held to commit; readers are served the old committed value while a write is in flight, so reads never wait on writes."
+>
+```mermaid
+sequenceDiagram
+  participant W as Writer transaction
+  participant LM as Lock manager
+  participant DB as Row storage (old and new values)
+  participant R as Reader transaction
+  W->>LM: lock row 1
+  LM->>DB: write new value (uncommitted), keep old committed value
+  R->>LM: read row 1
+  LM-->>R: no lock needed for reads
+  DB-->>R: old committed value served
+  W->>DB: commit
+  DB->>LM: release lock, new value becomes the committed value
+  R->>DB: read row 1 again
+  DB-->>R: new value served
+```
+</ArchitectureDiagram>
+
+1. **Writer takes the lock.** The first update on a row acquires that row's write lock from the lock manager. A second writer to the same row now blocks here — the no-dirty-writes guarantee in action.
+2. **The new value is staged, not published.** The database stores the new value alongside the old committed one. To readers, the row still has its old value — the no-dirty-reads guarantee, with no read locks and no reader waits.
+3. **Commit publishes and releases.** On commit, the new value becomes the committed value (after the durability flush from the [previous lesson](/courses/data-intensive-applications/07-transactions-and-isolation/transactions-and-acid-meaning)), the old value becomes garbage, and the row lock is released. A queued writer wakes up and acquires the lock.
+4. **Abort rolls back.** On abort, the staged value is simply discarded and the lock released — readers were never exposed to it, so no cascade.
+5. **Deadlock watch runs throughout.** Every blocked writer is an edge in the waits-for graph. The lock manager periodically checks for cycles and, finding one, aborts a victim so the system always makes progress.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Isolation levels from the lock manager's point of view — what each costs and what each still permits."
+  headers={["Level", "How it is enforced", "What it costs", "What still goes wrong"]}
+  rows={[
+    ["Read uncommitted", "Write locks only", "Cheapest; no two-version storage needed", "Dirty reads: torn multi-row state, acting on data that will be rolled back"],
+    ["Read committed", "Write locks + old-value reads", "Two versions per written row; writers queue on hot rows", "Lost updates, read skew (inconsistent multi-row views), all write-skew style races"],
+    ["Serializable (locking everything)", "Shared and exclusive locks on everything touched", "Heavy blocking, unstable tail latency, frequent deadlocks", "Throughput collapses under contention; deadlock retries waste work"]
+  ]}
+/>
+
+Read committed is the equilibrium point most databases chose: it removes the anomalies that would make even casual applications visibly wrong, at a cost that is invisible for most workloads. But note what the third column quietly admits: the anomalies that remain — above all lost updates — are exactly the ones that financial and inventory applications care about most. Choosing read committed is choosing to review your read-modify-write code paths carefully (next lesson), or to move sensitive transactions up the dial.
+
+## Real-World Engineering Context
+
+- **Verified — defaults:** read committed is the default isolation level in Oracle Database, PostgreSQL, and SQL Server, and a widely available level in MySQL (InnoDB calls it simply `READ COMMITTED`). An application that never specifies an isolation level is almost certainly running at read committed today.
+- **Verified — the lock-for-reads minority:** IBM Db2 and Microsoft SQL Server (with `read_committed_snapshot` off) use short read locks instead of old-value reads for read committed; SQL Server with the snapshot setting on switches to the version-store approach. This is why the same level can perform so differently across engines.
+- **Verified — real-world damage from weak isolation:** race conditions of exactly the kind permitted by weak isolation levels have bankrupted a Bitcoin exchange, triggered financial audits, and corrupted customer data; the response "just use an ACID database" fails because the popular relational databases themselves run at weak isolation by default.
+- **Verified — deliberate attackers:** concurrency bugs are not only triggered by unlucky timing; an attacker can deliberately fire a burst of highly concurrent requests at your API hoping to land inside a race window, which is one reason the anomalies in this module must be systematically prevented rather than statistically tolerated.
+- **Hypothetical teaching example:** the used-car marketplace, the mailbox, and the hot promotions row are invented to make interleavings concrete; map them onto any multi-table write and any counter row in a system you operate.
+
+## Code Example
+
+The lost-update hazard that read committed permits, in SQL you can reproduce on any default-configured relational database. Two sessions run the same read-modify-write against one counter row:
+
+```sql
+-- Session A                          -- Session B
+BEGIN;
+SELECT value FROM counters            BEGIN;
+  WHERE key = 'page_views';           SELECT value FROM counters
+-- sees 42                              WHERE key = 'page_views';
+                                      -- sees 42 (A has not committed - fine,
+                                      --  the row was not being written)
+UPDATE counters                       UPDATE counters
+  SET value = 43                        SET value = 43
+  WHERE key = 'page_views';             WHERE key = 'page_views';
+                                     -- waits for A's write lock, then applies
+COMMIT;                               COMMIT;
+
+-- Final value: 43. Two increments happened; one is lost.
+-- No dirty read or dirty write occurred anywhere in this trace.
+```
+
+Inputs: two sessions, one row at 42. Output: 43, despite two committed increments. Limitation of the demonstration: the exact interleaving requires timing (add a `sleep` between read and write to make it deterministic) — which is precisely why such bugs escape test suites.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming the Default Isolation Level Prevents All Races">
+Read committed prevents dirty reads and dirty writes — nothing else. Lost updates, read skew, and write skew all remain possible at the default settings of most relational databases. Code that "works in tests and code review" can still lose increments in production, because the interleavings that trigger the bug are timing-dependent and rare. The correct mental model is a checklist: for every isolation-sensitive code path, ask which anomaly class it is exposed to at your configured level.
+</Warning>
+
+<Warning title="Treating a Deadlock Error as a Bug Rather Than a Weather Report">
+A deadlock abort is not corruption, and it is not usually a code defect — it is the lock manager doing its job: detecting a cycle and sacrificing one transaction so the rest make progress. Deadlocks become pathological only when they are frequent (a sign of transactions touching many rows in inconsistent order) or when the application does not retry the victim (throwing away the whole unit of work). Fix frequency by shrinking lock scope and ordering lock acquisition; handle individual events with a disciplined retry.
+</Warning>
+
+- **Holding locks across human-scale waits.** A transaction that opens, writes one row, then waits on an external API call holds that row's lock for seconds, converting your hot-row utilization to saturation. Do external calls before `BEGIN` or after `COMMIT`.
+- **Updating rows in inconsistent order.** Two jobs that update the same set of rows in different orders are a deadlock generator. Sorting row IDs before updating gives transactions a consistent lock order and removes most cycles.
+- **Believing read locks are how dirty reads are prevented.** In mainstream databases, reads take no locks at all; readers get the old committed value instead. This matters for capacity planning: read load does not queue on write locks, but write contention still queues on itself.
+- **Assuming lock-wait timeouts are corruption events.** A timeout aborts only the waiting transaction, cleanly. The operational failure is misconfigured thresholds: too short creates abort storms under ordinary contention; too long lets a stuck transaction pin connections.
+
+## Failure Scenarios
+
+1. **The silent lost counter.** A page-views counter loses roughly one increment per few thousand under load. Nobody notices until a per-million billing dispute surfaces. *Detection:* end-to-end reconciliation — compare increments issued (application logs) against the counter's total drift. *Recovery:* rebuild the counter from the event log. *Prevention:* atomic increments or explicit locking, which the next lesson implements.
+2. **The hot-row stampede.** A flash sale updates one inventory row per purchase; lock utilization crosses 1.0, wait queues explode, lock-wait timeouts cascade into retry storms, and the checkout endpoint's p99 goes from 40 ms to 30 seconds. *Detection:* lock-wait and queue-depth metrics per table. *Recovery:* shed load, then drain. *Prevention:* shard the counter (per-slot rows summed at read time), shorten transactions, or queue hot-row updates through a single writer.
+3. **The deadlock retry loop.** Two batch jobs update overlapping row sets in opposite orders every night, each deadlock abort retried immediately, colliding again — three hours of zero progress. *Detection:* deadlock-rate metrics grouped by statement pair. *Recovery and prevention:* a consistent global row order, plus exponential backoff with jitter on deadlock retries.
+4. **The long transaction that froze reads elsewhere.** A misconfigured job runs a multi-minute write transaction touching rows that another module reads; on a read-locking engine (Db2, or SQL Server without snapshot reads), read-only pages start timing out in a module the job had never heard of. *Detection:* lock-wait graphs showing the reader-wait chain. *Prevention:* enable version-based reads (the old-value mechanism) and bound write transaction durations.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Two transactions concurrently update the same two rows. Which outcome is prevented by read committed isolation, and which is still permitted?"
+  options={[
+    "Prevented: one transaction reading the other's uncommitted row. Permitted: the two transactions ending with row updates mixed from different transactions",
+    "Prevented: updates to the same row being mixed from different transactions. Permitted: one transaction reading a value the other wrote then rolled back",
+    "Prevented: mixed updates from different transactions across rows AND reading uncommitted values. Permitted: a read-modify-write cycle losing an update",
+    "Prevented: all race conditions between the two transactions. Permitted: none",
+  ]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: C.</strong> Read committed's two guarantees are exactly "no dirty reads" (option's first half: you cannot read uncommitted or later-rolled-back values, because readers are served the last committed value) and "no dirty writes" (the second transaction's write to a row must wait until the first commits, so a multi-row update cannot end up half from one transaction and half from another — the car-sale outcome).</p>
+    <p>What read committed does <em>not</em> prevent is the lost update: both transactions can read the same committed value, compute on it, and write back, with the second write clobbering the first — both writes apply to committed data, so nothing is dirty. Option A inverts the guarantees; option B inverts them too (dirty writes are prevented, dirty reads are also prevented); option D describes serializability, not read committed.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why do mainstream databases implement the no-dirty-reads guarantee by serving readers the old committed value instead of by making readers briefly acquire a lock on the row?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Read locks would work — a reader that must wait for the writer's lock can never see an uncommitted value, and a couple of engines (IBM Db2; SQL Server with `read_committed_snapshot` off) still do it that way. The problem is what it does to the system's operability: databases do not bound transaction duration, so a single long-running write transaction would force <em>every</em> reader of those rows to queue behind it, even though readers change nothing. Latency in one part of an application would propagate to completely unrelated read paths through lock waits.</p>
+    <p>Serving the old committed value breaks that coupling: readers never wait for writers, writers never wait for readers, and the visible state of a row still flips atomically from old to new at commit. The cost is that the database must briefly keep two versions of a row that is being written — the seed of multiversion concurrency control, which the next lesson generalizes into snapshot isolation.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="During a flash sale, purchases update a single inventory row at 60 transactions per second. Profiling shows each transaction holds the inventory row's write lock for 15 ms of its own work. The team proposes moving the inventory update into the same transaction as a 100 ms third-party fraud check that precedes it. Evaluate the current utilization, then the proposal's effect, and suggest a better design."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Current utilization:</strong> arrival rate times hold time is 60 x 0.015 s = 0.9. The lock is busy 90 percent of the time — already past the healthy threshold; queues are short but one slow commit away from exploding, and tail latency will be degrading.</p>
+    <p><strong>The proposal's effect:</strong> if the fraud check runs inside the transaction before the row write, the lock is still held only 15 ms — but the transaction takes 115 ms, so throughput per concurrent slot drops and more transactions overlap, raising the arrival rate of <em>lock holders</em>; worse, if the check runs after the write, hold time balloons to ~115 ms: 60 x 0.115 s = 6.9 — utilization far above 1, guaranteed queue explosion and lock-wait timeouts.</p>
+    <p><strong>Better design:</strong> run the fraud check before `BEGIN` (or after commit, reversing the flow); shrink the write transaction to the inventory update alone; and shard the hot row — for example, per-slot inventory counters summed at read time, so concurrent purchases spread across rows instead of queueing on one.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="advanced"
+  prompt="Your nightly job and a background reindexing job both update rows in tables A and B, in opposite orders, and deadlock several times per run. The lock manager aborts one of them each time. Explain how the lock manager detected the deadlock, why neither job is corrupt, and what two changes eliminate the deadlocks."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Detection:</strong> every blocked lock request adds an edge to the lock manager's waits-for graph — "job X waits for the lock job Y holds." When the nightly job holds rows in A and waits for B while the reindexer holds rows in B and waits for A, the graph contains a cycle. The lock manager searches for cycles (or a lock request exceeds its timeout), picks a victim, aborts it, and releases its locks so the other job proceeds.</p>
+    <p><strong>Why no corruption:</strong> an abort is a full rollback of the victim transaction — every one of its writes is undone and its locks released, exactly as if it never ran. The deadlock error is a clean, retryable outcome, not partial damage.</p>
+    <p><strong>Elimination:</strong> (1) Give both jobs the same row acquisition order — for example, always sort and update table A rows before table B rows, or use a fixed table order — which makes a waits-for cycle between them impossible. (2) Add exponential backoff with jitter to the victim's retry so the two jobs do not immediately re-collide; combined with the consistent order, deadlocks between them disappear.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Weaker isolation exists because serializable locking of everything reduces concurrency by design, destabilizes tail latency, and multiplies deadlocks; read committed is the industry's chosen compromise.",
+    "Read committed guarantees exactly two things: no dirty reads (you only see committed data) and no dirty writes (your writes only overwrite committed data).",
+    "Dirty reads cause torn multi-row views and action-on-rolled-back data; dirty writes cause mixed-outcome multi-row updates like the car sale split between two buyers.",
+    "The implementation is asymmetric: writers take row-level write locks held until commit, while readers take no locks at all — they are served the old committed value until the writer commits.",
+    "The lock manager tracks a waits-for graph, detects cycles, aborts one victim transaction, and expects the application to retry it; deadlocks are weather, not corruption, unless frequent.",
+    "Lock utilization — arrival rate times hold time — must stay well below 1 on hot rows; contention shows up first in tail latency, and the cheapest fixes are shorter transactions and smaller lock scope, not faster hardware."
+  ]}
+/>

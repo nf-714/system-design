@@ -1,0 +1,364 @@
+---
+title: "Two-Phase Locking"
+description: "How the classic algorithm for true serializability works: shared and exclusive locks, the growing and shrinking phases, lock upgrades, predicate and index-range locks against phantoms, deadlock detection, and why 2PL is correct but slow."
+module: "07-transactions-and-isolation"
+order: 5
+difficulty: "advanced"
+readingTime: 16
+prerequisites: ["snapshot-isolation-and-mvcc", "write-skew-and-phantoms"]
+tags: ["two-phase-locking", "2pl", "serializability", "predicate-locks", "index-range-locking", "deadlocks", "concurrency-control"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- State the **two-phase rule** — acquire all locks before releasing any, and never acquire again once the shrinking phase begins — and prove to yourself with a concrete interleaving why breaking it destroys serializability.
+- Explain how **shared and exclusive locks** make writers block readers and readers block writers, and how lock **upgrades (conversions)** fit into the discipline.
+- Describe **predicate locks** and their practical approximation, **index-range (next-key) locks**, and why they are what makes 2PL phantom-proof.
+- Diagnose **deadlocks** via the waits-for graph, and articulate why 2PL is *correct but slow*: reduced concurrency, unstable tail latencies, and the coarse-versus-fine lock granularity trade-off.
+
+## Introduction
+
+The previous lesson ended on a hard truth: every check-then-act transaction is unsafe below serializability, and the manual patches — explicit locks, constraints, materialized conflicts — must be applied perfectly, everywhere, forever. The database research community's answer since the 1970s has been blunt: stop patching, and use *serializable* isolation, where the database itself guarantees that concurrent transactions produce the same result as some serial order, one at a time.
+
+For roughly thirty years, there was only one widely deployed algorithm for that guarantee: **two-phase locking (2PL)** — in the strict variant databases actually implement, often called **strong strict two-phase locking (SS2PL)**. It is a beautifully direct idea: if any possible race between two transactions exists, force one to wait for the other. 2PL is pessimistic in the extreme, and that pessimism is exactly why it is correct — and exactly why so many systems spent decades avoiding it.
+
+<Callout type="info" title="2PL is not 2PC">
+Two-phase locking and two-phase commit are unrelated algorithms with unfortunately similar names. 2PL provides serializable *isolation* among concurrent transactions; 2PC provides atomic *commit* across multiple nodes. Keep them entirely separate in your head — we cover 2PC with distributed transactions later in the course, and the system design course has an accessible companion in [distributed transactions](/courses/system-design/05-distributed-systems/distributed-transactions).
+</Callout>
+
+This lesson builds 2PL from the locks you already know from [read committed](/courses/data-intensive-applications/07-transactions-and-isolation/weak-isolation-and-read-committed), adds the two-phase rule that makes it correct, extends it with predicate locks so it stops the [phantoms](/courses/data-intensive-applications/07-transactions-and-isolation/write-skew-and-phantoms) from the last lesson, and then confronts the performance bill.
+
+## The Problem Before the Solution
+
+Recall the on-call doctors failure: at [snapshot isolation](/courses/data-intensive-applications/07-transactions-and-isolation/snapshot-isolation-and-mvcc), two doctors each counted two doctors on call, each updated their own row, and both committed — leaving the shift uncovered. Snapshot isolation never noticed because the two transactions' *write sets* were disjoint.
+
+What would it take for the database to catch this *automatically*, with no `FOR UPDATE` discipline from developers? The count query in each transaction *depended on* the rows describing both doctors. The moment Aaliyah's transaction decides to change her own row, Bryce's transaction's earlier decision — "two are on call, safe to leave" — is built on data that Aaliyah is about to invalidate. A correct engine must therefore prevent a *write* from arriving after a concurrent transaction has already *read* the affected data and acted on it. Reads must be protected the way writes already are.
+
+That is a conflict snapshot isolation structurally cannot see: its design principle is that readers never block writers and writers never block readers, which is precisely what makes it fast and precisely what makes write skew invisible. To fix the doctors automatically, we need a mechanism where the *reader* holds something the writer must respect. Row-level write locks from the read-committed lesson get us halfway — they already make writers block writers. The question this lesson answers: what minimal, systematic discipline over locks makes *every* possible interleaving — lost updates, write skew, phantoms — come out equivalent to a serial run?
+
+## First-Principles Explanation
+
+### From Write Locks to Shared and Exclusive Locks
+
+2PL starts from the lock-per-object machinery you already know, but strengthens the lock modes. Every object (row, or index range as we will see) has a lock that can be held in two modes:
+
+- **Shared mode** for reads. Many transactions may hold the same lock in shared mode simultaneously — concurrent readers are harmless as long as nobody is writing.
+- **Exclusive mode** for writes. Exactly one transaction may hold it, and nobody else may hold it in *any* mode while it is held.
+
+The rules of engagement:
+
+- To read an object, acquire its lock in shared mode; if another transaction currently holds it exclusively, wait.
+- To write an object, acquire its lock in exclusive mode; if *any* other transaction holds the lock in any mode, wait.
+- If a transaction reads an object and later writes it, it may **upgrade** its shared lock to exclusive — the upgrade follows the same waiting rules as acquiring exclusive mode outright.
+
+The consequence is the inversion of snapshot isolation's mantra. Under 2PL, **writers block readers, and readers block writers**. If transaction A has read an object, a writer B must wait until A commits or aborts — so B can never change data behind A's back after A has seen it. If A has written an object, a reader B must wait — reading the *old* committed version while a write is in flight, which MVCC happily serves, is not acceptable when the guarantee is serial equivalence.
+
+### The Two-Phase Rule: Why It Is Called Two-Phase
+
+The locks above are not enough on their own; the *schedule* of acquiring and releasing them is the actual theorem. 2PL splits every transaction's life into two phases that must never overlap:
+
+1. **Growing phase** (while the transaction executes): locks are acquired, one per object as it is read or written. No locks are released yet.
+2. **Shrinking phase** (at the end of the transaction): all locks are released together — in the strong strict variant databases actually use, released only at commit or abort, in one fell swoop.
+
+The rule that gives the algorithm its name: **once a transaction releases its first lock, it may never acquire another.** A transaction may upgrade locks during the growing phase, but after the shrinking phase begins, its locking career is over.
+
+Why is this so important? Because releasing a lock early lets another transaction "squeeze in" on one side of you while a third has already seen your work — leaving no consistent serial order. Watch a concrete violation. Suppose transaction T1 writes object `x`, releases `x`'s lock mid-transaction, and then locks and writes object `y`:
+
+- T2 runs after T1 released `x` and reads T1's write to `x` — so in any equivalent serial order, T2 must come **after** T1.
+- Meanwhile T1's later write to `y` happened after T3 had already read `y` — wait, let us make the cycle explicit: T3 read `y` *before* T1's write (so T3 must come **before** T1 in any serial order), and T2's write to `x` happened... to build the full cycle, suppose T3 later writes `x` after T2 read `x` (T3 after T2), and T2's read of T1's `x`-write puts T2 after T1.
+
+Now trace the ordering constraints: T1 before T2 (T2 saw T1's `x` write), T2 before T3 (T3's `x` write came after T2's read), T3 before T1 (T1's `y` write came after T3's read of `y`). T1 before T2 before T3 before T1 — a cycle. No serial execution could ever reproduce this outcome, yet every individual lock was held correctly *at the moment of use*. The early release is what made the schedule non-serializable. Holding every lock until commit (the strong strict discipline) makes such cycles impossible, which is why real systems implement SS2PL.
+
+### Predicate Locks: Making 2PL Phantom-Proof
+
+Plain object locks still miss the booking system from the previous lesson: a transaction counts overlapping bookings, finds none, and inserts one. The conflicting booking *does not exist yet*, so there is no object to lock — a phantom. A serializable database must prevent phantoms, and this is where **predicate locks** come in.
+
+A predicate lock is a shared or exclusive lock on *all objects that match a search condition* — including objects that do not exist yet but might be added:
+
+- When a transaction runs a query such as `SELECT * FROM bookings WHERE room_id = 123 AND end_time > ... AND start_time < ...`, it acquires a **shared-mode predicate lock** on that exact condition. If another transaction holds an exclusive lock on any object matching the condition, the reader waits.
+- When a transaction inserts, updates, or deletes any object, it checks whether the object's **old or new value** matches any predicate lock held by another transaction. If so, it waits until that transaction commits or aborts.
+
+The second rule is the magic: it evaluates the predicate against *what the row would look like after the write*, so it blocks the phantom insert before the row exists. With predicate locks covering both reads and writes, 2PL prevents every flavor of write skew, and the resulting isolation is serializable: every dangerous interleaving has been converted into somebody waiting for somebody else.
+
+### Index-Range Locks: The Practical Approximation
+
+Predicate locks as specified are expensive: with many active locks, every incoming write must be matched against every outstanding predicate, and general predicate matching has no cheap index. So production databases approximate them with **index-range locks** (also called **next-key locking**).
+
+The key insight is that **widening a predicate is always safe**: any write matching the original narrow condition necessarily matches the wider one. So the database attaches the lock to a convenient *approximation* of the query's condition, anchored in an index the query actually used:
+
+- If the booking query used the index on `room_id`, the database takes a shared lock on the index entry for room `123` — effectively "all bookings for room 123 at any time."
+- If it used a time-based index, it locks the index range covering 12:00 to 13:00 — effectively "all rooms during that window."
+
+Now a concurrent insert of a booking for room 123 must modify the same index entry (or range), encounters the shared lock there, and waits. Protection against phantoms is preserved; precision is not — the lock blocks more writes than strictly necessary (a booking for room 123 at 6 p.m. now waits behind a noon booking's check). That coarseness buys a dramatic drop in bookkeeping cost, which is why index-range locking is the compromise real 2PL engines implement. And when no suitable index exists to anchor a range lock, the database falls back to a shared lock on the **entire table** — always safe, occasionally catastrophic for concurrency.
+
+### Deadlocks: The Inevitable Side Effect
+
+With every transaction grabbing and holding many locks, two transactions inevitably end up waiting for each other: T1 holds lock A and wants lock B; T2 holds lock B and wants lock A. This is a **deadlock**, and it is far more frequent under 2PL than at read committed, because readers block writers too — every shared lock is a potential rendezvous.
+
+Databases handle deadlocks by detection rather than prevention: the lock manager maintains a **waits-for graph** (an edge from each transaction to the transaction whose lock it is waiting for) and periodically searches for cycles. When it finds one, it aborts a victim transaction — typically the one whose abort is cheapest — releasing all its locks so the others can proceed. The aborted transaction's work is discarded, and the application must **retry it**.
+
+Note the asymmetry with snapshot isolation: an MVCC engine aborts only at commit when write sets collide; 2PL aborts mid-flight, arbitrarily deep into the transaction's work. If deadlocks are frequent, retrying half-finished transactions wastes real work — this is a measurable performance cost, not just a code requirement.
+
+### Performance: Why Serializable 2PL Is Correct but Slow
+
+Two costs combine to give 2PL its reputation.
+
+**Lock management overhead.** Every read and write acquires, checks, and eventually releases a lock; shared-to-exclusive upgrades add conversions on top. Against the per-operation cost of MVCC visibility checks, this is a real per-statement tax, though rarely the dominant one.
+
+**Lost concurrency.** The dominant cost. By design, if two transactions *might* interact, one waits for the other. In practice this produces characteristic pathologies:
+
+- **The table-scan problem.** A transaction that reads an entire table (a backup, an analytical scan, an integrity check) takes shared locks on effectively everything. While it runs — possibly hours — all writers to that table are blocked. Under snapshot isolation the same scan would have been invisible to writers.
+- **Unbounded waiting.** Traditional databases do not limit how long a transaction runs, and a queue can form on any hot object: your transaction may wait for several others to finish before it starts. This shows up as **unstable latencies** — fine at the median, terrible at high percentiles, which is precisely where user-visible pain and timeout-driven retry storms live.
+- **One slow transaction poisons all.** A single slow or data-hungry transaction holding many locks stalls everyone behind it.
+
+The classic tuning response is a **granularity trade-off**: coarse locks (table-level) are cheap to manage but serialize everything; fine locks (row-level, key-range) restore concurrency but multiply lock bookkeeping, upgrade deadlocks, and waits-for graph work. Engines pick defaults per operation — row locks for row touches, range locks for index-driven predicates, table locks as the fallback — and expose escalation thresholds, but the underlying tension never disappears.
+
+And still, after paying all of it, you must implement application-side retry handling for deadlock victims and lock-wait timeouts, because aborts are part of the protocol.
+
+## Practical Worked Examples
+
+### Worked Example: The Doctors Under 2PL
+
+Run the on-call scenario from the previous lesson under serializable 2PL with index-range locks on `shift_id`:
+
+1. **T1 begins** (growing phase). Its count query takes a shared predicate lock on `shift_id = 1234` — anchored as a shared lock on that index entry — plus shared locks on the two doctor rows it reads.
+2. **T2 begins** and issues the same count query. It needs the same shared index-range lock. Shared locks are compatible with shared locks, so T2 *also* acquires it, reads "2 on call," and proceeds. (Yes — under 2PL, the check phase still overlaps.)
+3. **T1 decides** to take Aaliyah off call. It upgrades its shared lock on Aaliyah's row to exclusive. No conflict yet — T2 holds only shared locks.
+4. **T2 decides** to take Bryce off call. It upgrades its shared lock on Bryce's row to exclusive. Still no conflict — different rows!
+5. **T1 commits** (shrinking phase: releases everything). Did the anomaly slip through after all, since T2's decision was already made at step 4?
+
+No — and the reason is the write check against T2's shared locks. T1's `UPDATE` changes a row matching the predicate `shift_id = 1234`, and the row still matches that condition after the write. Before T1 can apply the update, it must check for conflicting locks on everything its write touches: T2 holds shared locks on both doctor rows and on the `shift_id = 1234` index range. A shared lock is incompatible with the exclusive lock T1 needs, so **T1 blocks on T2**. Meanwhile T2, trying to upgrade its lock on Bryce's row (or apply its own update to a row T1 has locked exclusively), blocks on T1. Each waits for the other: **deadlock**. The lock manager finds the cycle in the waits-for graph and aborts one transaction — typically the later arrival. Say T2 is the victim: T1 commits with Aaliyah off call, T2's work is discarded and retried, its count now returns `1`, and the application correctly rejects Bryce. Invariant preserved — at the price of a mid-flight abort and a retry.
+
+The takeaway is honest: 2PL does not make the conflict disappear; it converts the silent anomaly into a loud, recoverable one. That is the entire meaning of "correct."
+
+### Worked Example: Lock Wait Arithmetic on a Hot Row
+
+<Calculation title="Queueing Behind a Hot Row" summary="Small lock hold times cap throughput per hot object and grow tail latency fast">
+Assume a row updated by many transactions, each holding the exclusive
+lock for about 20 ms of transaction body (a couple of statements plus
+application round-trips).
+
+Sequential capacity of that row:
+  1 update per 20 ms = 50 successful updates per second max
+
+If 60 update requests per second arrive:
+  offered load 60/s vs capacity 50/s - the queue grows without bound;
+  the row is saturated and lock-wait timeouts are inevitable.
+
+If each transaction instead touches the row for 2 ms (short body,
+single-statement update):
+  capacity = 1 / 0.002 s = 500 updates per second on the same row.
+
+At 400 requests/s against that 500/s capacity, utilization is
+  400 / 500 = 0.8, and average queueing delay for a simple M/M/1 queue
+  is roughly hold_time x rho / (1 - rho):
+  2 ms x 0.8 / 0.2 = 8 ms of average wait, with p99 far above that.
+</Calculation>
+
+The numbers make the operational lesson concrete: under 2PL, transaction *duration* on hot objects is the throughput dial. Long transactions holding locks across application round-trips do not just slow themselves down — they serialize everyone behind them.
+
+## Step-by-Step Walkthrough
+
+A 2PL transaction's life cycle, from first lock to commit:
+
+<ArchitectureDiagram
+  title="The Two Phases of Two-Phase Locking"
+  caption="Locks are only acquired during the growing phase and only released during the shrinking phase; once shrinking begins, no new locks may be taken."
+>
+```mermaid
+stateDiagram-v2
+  [*] --> Growing : BEGIN
+  Growing --> Growing : acquire shared lock on read
+  Growing --> Growing : acquire exclusive lock on write
+  Growing --> Growing : upgrade shared to exclusive
+  Growing --> Waiting : block if lock held by another transaction
+  Waiting --> Growing : holder commits or aborts
+  Growing --> Shrinking : COMMIT or ROLLBACK
+  Shrinking --> [*] : release all locks at once
+  note right of Growing : no lock may be released yet
+  note right of Shrinking : no new lock may be acquired
+```
+</ArchitectureDiagram>
+
+1. **BEGIN — enter the growing phase.** Each read acquires a shared lock (row or index range; predicate approximated as needed). Each write acquires an exclusive lock, upgrading an existing shared lock if the transaction read the object earlier.
+2. **Block on conflicts.** If another transaction holds a blocking lock, the transaction waits. A lock manager records the wait as an edge in the waits-for graph.
+3. **Continue until the application finishes.** All locks accumulate; nothing is released early. The two-phase rule is what makes the final schedule provably serializable.
+4. **COMMIT or abort — enter the shrinking phase.** Every lock is released together. In practice the commit record is written to the log first, then locks are released; an abort (deadlock victim, timeout, constraint) releases the same locks but discards the work.
+5. **Retry on abort.** The application layer catches the deadlock or serialization error and re-runs the transaction from the beginning — this retry loop is mandatory 2PL plumbing, not an optional nicety.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Serializable 2PL against the other routes to serializability and to snapshot isolation."
+  headers={["Dimension", "Snapshot isolation (MVCC)", "Serial execution", "2PL (SS2PL)", "SSI (next lesson)"]}
+  rows={[
+    ["Guarantee", "No dirty or nonrepeatable reads; lost updates maybe; write skew allowed", "Serializable by construction", "Serializable, phantom-proof with predicate or range locks", "Serializable, detected at commit"],
+    ["Reader blocks writer", "Never", "Yes (one transaction at a time)", "Yes - and writer blocks reader", "Never"],
+    ["Long read-heavy transactions", "Excellent - consistent snapshot, zero blocking", "Disastrous - stall the single thread", "Poor - shared locks stall all writers on touched ranges", "Good for read-only; read/write must stay short"],
+    ["Abort behavior", "Rare, at commit, write-set overlaps only", "None needed (queueing instead)", "Frequent deadlock victims, mid-flight, must retry", "Conflicts abort at commit; false aborts possible"],
+    ["Latency profile", "Stable, predictable", "Queueing, but uniform if transactions are short", "Unstable at high percentiles under contention", "Stable while spare capacity exists"],
+    ["Write throughput scaling", "Good", "Capped at one CPU core", "Good cores-wise, poor under hot keys", "Good, degrades with contention"],
+    ["Ideal workload", "General OLTP without multi-row invariants", "Tiny, fast, in-memory OLTP (stored procedures)", "Contention-light or correctness-critical workloads", "Read-heavy OLTP with occasional read/write transactions"]
+  ]}
+/>
+
+Choosing 2PL is choosing pessimism: you pay in concurrency and tail latency to buy the guarantee that *no* interleaving can corrupt an invariant. Modern practice reaches for [SSI](/courses/data-intensive-applications/07-transactions-and-isolation/serializable-snapshot-isolation) first when read/write contention is moderate, and falls back on 2PL-family schemes where contention is either negligible (few conflicts to wait on) or where commit-time abort/retry loops are unacceptable.
+
+## Real-World Engineering Context
+
+- **Verified — who implements it:** the serializable isolation level in MySQL/InnoDB and in SQL Server is based on 2PL-style locking (InnoDB layers shared next-key locks on reads at `SERIALIZABLE`), and IBM Db2's "repeatable read" level implements strong strict 2PL semantics.
+- **Verified — next-key locking is real:** InnoDB's documented behavior uses next-key locks — index-record locks combined with gap locks — for range scans and unique checks, which is precisely the index-range approximation of predicate locks described above.
+- **Verified — 30 years of dominance:** 2PL (in its SS2PL variant) was for decades essentially the only practical serializability algorithm in commercial databases, which is why "serializable = slow" became folk wisdom — and why the SQL default isolation levels across the industry settled at read committed or snapshot isolation instead.
+- **Verified — deadlock retry is the application's job:** all major engines return a distinct error (for example, MySQL error 1213, PostgreSQL SQLSTATE 40P01, SQL Server error 1205) and expect the client to retry; ORM defaults that surface these as user-facing exceptions convert a recoverable condition into an outage.
+- **Hypothetical teaching example:** the doctors-under-2PL trace is a teaching simplification; real engines differ in whether the count query holds row locks, range locks, or table locks depending on plan and indexes, but every correct variant forces the same outcome — one transaction waits or aborts.
+
+## Code Example
+
+A minimal lock manager with waits-for cycle detection, in TypeScript. Inputs: object IDs and requested modes; outputs: grant, wait, or a deadlock abort. Limitations: single-node, no predicate or range locks (each index range would be one "object"), and the victim policy is trivial.
+
+```ts
+type Mode = "shared" | "exclusive";
+
+interface HeldLock {
+  tx: string;          // transaction id
+  mode: Mode;
+}
+
+class LockManager {
+  // object id -> transactions currently holding it
+  private locks = new Map<string, HeldLock[]>();
+  // waiter -> holder it is blocked on (the waits-for graph edges)
+  private waitingOn = new Map<string, string>();
+
+  request(obj: string, tx: string, mode: Mode): "granted" | "wait" | "deadlock-abort" {
+    const held = this.locks.get(obj) ?? [];
+    const conflict = held.some(
+      (h) =>
+        h.tx !== tx &&
+        (mode === "exclusive" || h.mode === "exclusive")
+    );
+    if (!conflict) {
+      const mine = held.find((h) => h.tx === tx);
+      if (mine) {
+        mine.mode = "exclusive"; // upgrade: shared -> exclusive
+      } else {
+        this.locks.set(obj, [...held, { tx, mode }]);
+      }
+      this.waitingOn.delete(tx);
+      return "granted";
+    }
+    // record the wait edge and check for a cycle among blockers
+    const blockers = held.filter((h) => h.tx !== tx).map((h) => h.tx);
+    this.waitingOn.set(tx, blockers[0]);
+    const cycle = this.findCycle(tx);
+    return cycle ? "deadlock-abort" : "wait";
+  }
+
+  private findCycle(start: string): boolean {
+    let cur: string | undefined = start;
+    const seen = new Set<string>();
+    while (cur !== undefined) {
+      if (seen.has(cur)) return true; // start is on a cycle
+      seen.add(cur);
+      cur = this.waitingOn.get(cur);
+    }
+    return false;
+  }
+
+  // SHRINKING PHASE: called only at commit/abort - release everything at once
+  releaseAll(tx: string): void {
+    for (const [obj, held] of this.locks) {
+      const rest = held.filter((h) => h.tx !== tx);
+      if (rest.length) this.locks.set(obj, rest);
+      else this.locks.delete(obj);
+    }
+    this.waitingOn.delete(tx);
+  }
+}
+```
+
+Note what the code enforces: `releaseAll` is the only release path, called once per transaction — the strong strict discipline. There is no `release(obj)` method, because a method like that would be exactly the early-release bug that breaks serializability.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Confusing 2PL with 2PC">
+Two-phase *locking* serializes concurrent transactions inside one database. Two-phase *commit* makes a transaction atomic across multiple nodes. The shared "two-phase" is historical coincidence; mixing them up in a design review is a reliable way to propose the wrong fix for the wrong problem.
+</Warning>
+
+<Warning title="Assuming aSerializable setting is cheap because your transactions are short">
+Under 2PL, short transactions reduce the damage but do not remove the blocking: readers wait for writers on the same rows and index ranges. A single analytical query or a hot primary key converts your p99 into a lock queue. Measure tail latency under serializable *before* shipping it as a default, and keep large scans on snapshot-isolated read replicas.
+</Warning>
+
+- **Releasing locks early "for performance."** Application-level locking schemes that unlock a resource mid-transaction (or read-then-release row locks) reintroduce exactly the cycle built in the first-principles section. The whole guarantee rests on locks never being released before the transaction ends.
+- **Believing deadlock detection prevents deadlocks.** Detection only picks a victim after the fact; the work of the aborted transaction is lost and must be redone. Under high contention, deadlock-and-retry cycles can consume more resources than the original work — design hot-object access to be short and consistent in order.
+- **Ignoring the upgrade deadlock.** Two transactions holding shared locks on the same two objects who both upgrade in opposite order deadlock *even though neither ever held an exclusive lock*. Engines handle it by aborting one; your code must retry. Where upgrades are common, acquiring exclusive mode from the start can be cheaper than the abort.
+- **Expecting predicate-lock precision.** Index-range locks are approximations: your transaction may wait behind conflicts that would never actually affect it (all rooms during your hour, not just yours). Coarse-but-correct is the design contract; plan indexes so ranges stay narrow.
+
+## Failure Scenarios
+
+1. **Lock convoy on a hot key.** A batch job updates a popular row inside a transaction that also does slow application work, holding the exclusive lock for seconds. Every request touching that row queues behind it; timeouts cascade into retries that pile more load on the queue. *Detection:* lock-wait metrics, waits-for graph sizes, p99 latency spikes. *Recovery:* move the slow work out of the transaction, shrink the transaction to a single-statement update, or convert the read-validate-write into an atomic conditional update.
+2. **Deadlock storms from consistent ordering violations.** Many transactions update rows A then B while others update B then A; waits-for graphs fill with cycles and the abort rate spikes, each abort discarding real work. *Detection:* engine deadlock counters (victims per second). *Recovery:* fix the application to touch objects in a consistent global order — the classic cure — and keep retry loops with exponential backoff.
+3. **The table-lock fallback.** A predicate-heavy query has no supporting index, so the engine takes a shared lock on the whole table to protect the predicate. Every writer on that table stalls for the duration. *Detection:* lock lists showing table-granularity waits. *Recovery:* add the index the query needs so the range lock can anchor to it.
+4. **Long transaction during failover.** A transaction holding many locks sits through a leader failover; after recovery, lock state is rebuilt from the log while queued transactions pile up, extending the outage's tail. *Detection:* transaction-age and lock-age monitoring. *Recovery:* cap transaction duration at the driver level and re-issue idempotent retries after failover.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="Under 2PL, why must a transaction never acquire a new lock after it has released its first one?"
+  options={[
+    "Because acquiring locks after a release is slower than acquiring them all at the start",
+    "Because early release plus later acquisition can create a cycle of ordering constraints, making the schedule equivalent to no serial order at all",
+    "Because the lock manager cannot track locks acquired after a release",
+    "Because shared locks are only valid during the growing phase of MVCC snapshots"
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> The two-phase rule is a correctness theorem, not a performance guideline. If a transaction releases a lock and later acquires a new one, other transactions can observe part of its work (things it wrote before the release) while it remains uncommitted on other objects. As traced in the lesson, three transactions each pairwise "after" one another form a cycle — an ordering no serial execution could reproduce. Holding all locks until commit (the strong strict discipline) makes such cycles impossible.</p>
+    <p>Option A is a performance intuition, not the reason; option C is false — engines can track any lock; option D mixes up MVCC snapshots with lock phases entirely.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your serializable 2PL database runs a nightly integrity check that scans every row of a large orders table, plus a continuous stream of small order updates. During the check, update throughput collapses and lock-wait timeouts spike. Explain why 2PL behaves this way, and describe two fixes and their trade-offs."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Why:</strong> the scan takes shared locks on the rows and index ranges it traverses — effectively the entire table. Under 2PL, writers must wait for readers (the inverse of MVCC's mantra), so every update blocks until the scan's transaction commits. Read-committed or MVCC engines would let updates proceed around the scan; 2PL cannot, because a writer slipping past the reader is exactly the anomaly serializability exists to prevent.</p>
+    <p><strong>Fix 1 — move the scan off the serializable path.</strong> Run the integrity check on a [snapshot-isolated](/courses/data-intensive-applications/07-transactions-and-isolation/snapshot-isolation-and-mvcc) read replica or at snapshot isolation. Trade-off: the check reads a point-in-time view, not the live serializable state — usually fine for integrity reports, unacceptable if the check must feed writes back into the database.</p>
+    <p><strong>Fix 2 — chunk the scan.</strong> Split the check into many short transactions, each scanning one key range, so each holds its shared locks briefly and writers interleave between chunks. Trade-off: per-chunk snapshots are only individually consistent, so cross-chunk invariants are approximate, and the check takes longer in wall-clock time while contending less.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain what a predicate lock is, why 2PL without predicate locks is not serializable, and how index-range locks approximate them cheaply — including what precision is lost."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A predicate lock is a shared or exclusive lock attached to a <em>search condition</em> rather than to an existing object. Readers acquire it in shared mode on the condition of their query; writers must check whether the old or new value of any row they touch matches a held predicate and wait if so. Because the write check evaluates the predicate against the row's would-be new state, it blocks inserts that would change the answer to someone's earlier query — a phantom — before the row exists.</p>
+    <p>Without predicate locks, 2PL only synchronizes on objects that exist. A check-then-act transaction whose query returns zero rows attaches no locks, so a concurrent insert matching the condition commits unimpeded, and write skew via phantoms survives — meaning the level is not truly serializable.</p>
+    <p>Index-range locks approximate the predicate by anchoring it in an index the query used: instead of "room 123, 12:00 to 13:00," lock the index entry for room 123 (all times) or the time range (all rooms). Widening the predicate is always safe because every write matching the narrow condition also matches the wide one. The precision lost is <em>false blocking</em>: a booking for room 123 at 6 p.m. now waits behind a noon check, and with no usable index at all the fallback is a whole-table shared lock — correct, but disastrous for write concurrency.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Two-phase locking achieves serializability by making readers block writers and writers block readers: every read takes a shared lock, every write an exclusive lock, and every potential conflict becomes a wait.",
+    "The two-phase rule is the correctness core: locks are only acquired during the growing phase and only released at the end (shrinking phase); acquiring a lock after releasing one permits ordering cycles that no serial execution could reproduce.",
+    "Lock upgrades (shared to exclusive) are part of the protocol — and two transactions upgrading in opposite order are a classic deadlock even though neither ever held an exclusive lock first.",
+    "Predicate locks extend 2PL to objects that do not exist yet, blocking phantom writes that would change the result of a prior search; index-range (next-key) locks approximate them by anchoring widened predicates in index entries, trading precision for cheap bookkeeping, with a whole-table lock as the safe fallback.",
+    "Deadlocks are detected via the waits-for graph and resolved by aborting a victim — mid-flight, discarding real work — so application-level retry logic is mandatory 2PL plumbing.",
+    "Serializable 2PL is correct but slow: reduced concurrency, unstable tail latency under contention, hot-object queueing proportional to transaction duration, and the coarse-versus-fine lock granularity trade-off — which is why snapshot isolation remained the practical default for decades and why the next lesson's optimistic algorithm exists."
+  ]}
+/>

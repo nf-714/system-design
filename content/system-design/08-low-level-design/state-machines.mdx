@@ -1,0 +1,383 @@
+---
+title: "State Machines: Modeling Entity Lifecycles"
+description: "Replace boolean-soup status flags with explicit finite state machines—states, events, guards, and transitions—so illegal lifecycles become unrepresentable, testable, and auditable."
+module: "08-low-level-design"
+order: 7
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["class-diagrams", "common-design-patterns", "transactions-and-acid"]
+tags: ["state-machines", "finite-state-machine", "lifecycle", "discriminated-unions", "guards", "low-level-design"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Model an entity lifecycle (orders, payments, elevator controllers) as an explicit **finite state machine** with named states, events, guards, and transitions.
+- Diagnose **boolean soup**—overlapping status flags that create combinatorially many (mostly illegal) states—and quantify why it collapses under change.
+- Implement type-safe state machines in TypeScript using **discriminated unions** and **transition tables**, so the compiler rejects illegal transitions.
+- Persist state transitions safely with **optimistic concurrency** and produce an append-only **audit log** for compliance and debugging.
+
+## Introduction
+
+Almost every interesting object in a software system has a *lifecycle*. An order is created, paid, packed, shipped, and delivered—or it is cancelled, refunded, or returned. A payment is authorized, captured, then settled or disputed. An elevator is idle, then moving up with a target floor, then doors-opening, then idle again. A deployment is queued, in progress, healthy, or rolled back.
+
+The naive way to track a lifecycle is a pile of booleans and timestamps: `isPaid`, `isShipped`, `isCancelled`, `shippedAt`, `refundRequestedAt`. This works for two flags. It fails spectacularly at four, because booleans do not encode *which combinations are legal*. What does `isPaid = true, isShipped = false, isCancelled = true` mean? Is that a refund-in-progress or data corruption? Nobody knows—not the code, not the database, not the on-call engineer at 3 a.m.
+
+A **finite state machine (FSM)** fixes this by inverting the model. Instead of recording independent facts and hoping their combinations stay legal, you declare up front: here are the states an entity may occupy, here are the events it can receive, and here is the complete table of which event moves which state to which next state. Anything not in the table is not just discouraged—it is *impossible to express*. This lesson shows how to design such machines, implement them in type-safe TypeScript, persist them under concurrency, and audit them. It builds directly on the structural modeling tools from [Class Diagrams](/courses/system-design/08-low-level-design/class-diagrams) and the behavioral seams from [Common Design Patterns](/courses/system-design/08-low-level-design/common-design-patterns).
+
+## The Problem Before the Solution
+
+Consider an e-commerce order service written the "obvious" way. The `orders` table has these columns:
+
+```sql
+status        TEXT,        -- 'new', 'confirmed', 'closed' (free-text, 14 distinct values in prod)
+is_paid       BOOLEAN,
+is_shipped    BOOLEAN,
+is_cancelled  BOOLEAN,
+shipped_at    TIMESTAMPTZ,
+paid_at       TIMESTAMPTZ
+```
+
+Six months in, the codebase contains 40+ scattered checks like `if (order.isPaid && !order.isShipped && !order.isCancelled)`. Then these bugs arrive, one per sprint:
+
+1. **The zombie order.** A webhook marks `is_paid = true`. Concurrently, a customer-service click sets `is_cancelled = true`. The order is now paid *and* cancelled, but the refund job only queries `is_cancelled AND NOT is_paid`—so this order never refunds and the customer opens a chargeback.
+2. **The impossible transition.** A retry of the shipping webhook fires *after* delivery. The handler blindly sets `is_shipped = true` again and re-appends a tracking event, so the customer receives two "your package is on its way" emails for an already-delivered order.
+3. **The mystery state.** A staging bug wrote `status = 'Closed'` (capital C). Every code path comparing `status === 'closed'` silently misses it, and the order sits in limbo forever because the nightly reconciliation job does not recognize it.
+
+The root cause is not any single bug. The root cause is that **the set of legal states was never modeled**—the codebase encodes it implicitly, redundantly, and inconsistently across 40 branch conditions, and each new flag multiplies the combinations.
+
+## First-Principles Explanation
+
+### States, Events, Transitions, Guards
+
+Formally, a finite state machine is a set `(S, E, T, s0, F)` where `S` is a finite set of states, `E` is a set of events, `T` is a transition relation mapping `(state, event)` to a next state, `s0` is the initial state, and `F` is the set of final (terminal) states. Four vocabulary items matter for engineering:
+
+- **State:** A named, mutually exclusive condition of the entity. "An order is `PAID`" is a state; "an order is paid and pending shipment" is *two* facts smuggled into one description—smell that you need `PAID` and `PACKING` as separate states.
+- **Event:** Something that *happens*, named as a past-tense fact: `PAYMENT_CONFIRMED`, `SHIPMENT_DELIVERED`, `CUSTOMER_CANCELLED`. Events are inputs; states are outputs.
+- **Transition:** A legal move `state + event -> next state`. If it is not in the table, it does not exist.
+- **Guard:** A boolean predicate attached to a transition that decides whether the event applies. The event `PAYMENT_CONFIRMED` might only transition `PENDING -> PAID` when the guard `amount === orderTotal` holds—otherwise it lands in `PAYMENT_UNDER_REVIEW`.
+
+<Callout type="info" title="States vs. Extended State">
+Real entities carry more than a state label: amounts, addresses, carrier names. This is called **extended state**. Keep the *control-flow* facts (what phase of life) in the machine's state, and the *data* facts in ordinary fields. The guard reads extended state; it never mutates it.
+</Callout>
+
+### Why Booleans Explode Combinatorially
+
+Each independent boolean doubles the number of representable states. Three booleans give 8 combinations; four give 16. But real lifecycles only permit a fraction of those—say 7 of 16. The remaining 9 are *representable but illegal*, and every one of them is a latent bug waiting for a code path that forgets to check it. A state machine shrinks the state space to *exactly* the legal states: **illegal states become unrepresentable**, a principle popularized in the typed-functional world as "make illegal states unrepresentable." The number of code branches drops from "every combination that might occur" to "every legal transition," and the compiler or a unit test can enumerate all of them.
+
+### Moore, Mealy, and Statecharts
+
+Two classical variants differ in *when* actions fire. In a **Moore machine**, outputs (side effects) depend only on the current state: entering `SHIPPED` always sends the shipment email. In a **Mealy machine**, outputs depend on state *plus* event: `SHIPMENT_CONFIRMED` on a `PACKING` order sends email, but on an already-`SHIPPED` order it just updates tracking. Most backend systems are pragmatically Mealy—actions attach to transitions—and persistence prefers the Moore-style "on entry" hook for things like timestamps.
+
+Flat FSMs grow painful for big lifecycles, which is why David Harel's **statecharts** extension (1987) added hierarchy, history states, and parallel regions. A `CANCELLED` state can be a superstate whose substates (`REFUND_PENDING`, `REFUNDED`) all share the rule "no shipping events accepted." In TypeScript, the XState library implements statecharts; for most services, a flat table with a handful of states is enough, and you should reach for hierarchy only when the flat table exceeds roughly a dozen states.
+
+### Type-Safe Implementation: Discriminated Unions
+
+TypeScript's discriminated unions let the *type system* encode the transition table. Each state becomes a variant tagged by a literal `status` field, and each variant carries exactly the fields that make sense in that state. A `PENDING` order has no `trackingNumber`; a `SHIPPED` order must have one. The compiler then rejects `order.trackingNumber` on a `PENDING` order—no runtime check needed.
+
+### Transition Tables
+
+For anything persisted or audited, prefer a **transition table**: a data structure (or database table) that maps `(currentState, event)` to `(nextState, guard, action)`. A `switch` statement is also a transition table, but it is scattered; a declarative table gives you one artifact to review, test, render as a diagram, and dump to an audit log.
+
+### Persistence and Audit
+
+State machines shine in distributed systems because transitions are **idempotent, conditional writes**. To move an order from `PENDING` to `PAID`, you do not write "set status = PAID". You write "set status = PAID **where** current status = PENDING". If a webhook retries and the order is already `PAID`, the update matches zero rows: the transition is a no-op instead of a double-send. This is optimistic concurrency, the same idea as the conditional updates covered in [Transactions and ACID](/courses/system-design/03-databases/transactions-and-acid).
+
+For auditability, never overwrite history silently. Each successful transition appends a row to a `state_transitions` table: who, what event, from-state, to-state, when, and the payload that triggered it. The current state column becomes a *cache* of the last row—which you can rebuild by replaying the log if it ever diverges. This pairing (current-state cache + append-only log) is the persistence backbone of workflow engines.
+
+## Practical Worked Examples
+
+<Calculation title="Boolean Soup State-Space Audit" summary="4 booleans represent 16 states; only 7 are legal, so 9 states are latent bugs">
+Consider the order model with four independent flags:
+is_paid, is_shipped, is_cancelled, is_refunded.
+
+Representable combinations = 2^4 = 16
+Legal lifecycle states = 7:
+  1. PENDING          (none set)
+  2. PAID             (is_paid)
+  3. SHIPPED          (is_paid + is_shipped)
+  4. DELIVERED        (is_paid + is_shipped, post-delivery event)
+  5. CANCELLED        (is_cancelled, never paid)
+  6. REFUND_PENDING   (is_paid + is_cancelled)
+  7. REFUNDED         (is_paid + is_cancelled + is_refunded)
+Illegal-but-representable states = 16 - 7 = 9
+Examples of latent bugs: is_shipped without is_paid (shipped a
+  never-paid order); is_refunded without is_cancelled (refund on a
+  still-active order); is_cancelled + is_shipped and nothing else
+  (cancelled after shipping with no refund path).
+Branch check growth: guarding each legal combination needs
+  on the order of 7 * 4 flag reads in conditions scattered
+  across the codebase, versus 1 discriminated-union switch.
+</Calculation>
+
+<WorkedExample title="Guarding a Payment Transition">
+The event `PAYMENT_CONFIRMED` arrives with `amountCents = 5400` for an order whose total is `5900`. The transition table says `PENDING + PAYMENT_CONFIRMED -> PAID` under guard `amountCents === totalCents`. The guard fails, so the machine instead takes the transition `PENDING + PAYMENT_CONFIRMED -> PAYMENT_UNDER_REVIEW`, firing the action `notifyFinance(orderId, shortfall=500)`.
+
+Without the guard, a partial payment webhook would have flipped the order to `PAID` and released shipment for a `500`-cent shortfall. Guards are where business rules live: minimum balances, inventory availability, KYC status, timing windows. Keep them pure predicates—side effects belong to the transition's action, after the guard passes.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Here is the disciplined sequence for turning a flag-riddled entity into a state machine:
+
+1. **Enumerate events, not states, first.** List everything that can *happen* to the entity: `PAYMENT_CONFIRMED`, `SHIPMENT_DISPATCHED`, `SHIPMENT_DELIVERED`, `CUSTOMER_CANCELLED`, `REFUND_ISSUED`. Events come from integration points and user actions, so they are easy to gather from webhooks and API routes.
+2. **Derive states from event outcomes.** Each distinct "phase" between events becomes a state. If you find yourself saying "state X, but also...", split it.
+3. **Draw the transition table.** For every `(state, event)` pair decide: next state, guard, action—or explicitly "ignore" (a delivered webhook on a cancelled order) versus "error" (an unknown event). Indifference is a decision; record it.
+4. **Pick terminal states.** `DELIVERED`, `REFUNDED`, `CANCELLED` have no outgoing transitions; encode that (empty columns in the table, and a final state in the diagram).
+5. **Implement as a discriminated union + reducer.** One pure function `reduce(state, event) -> next state`, exhaustively checked by the compiler.
+6. **Persist conditionally and append audit rows.** The write is `UPDATE orders SET status = 'PAID' WHERE id = $1 AND status = 'PENDING'`, followed by an insert into `state_transitions` in the same transaction.
+7. **Test by enumeration.** Unit tests walk every `(state, event)` pair—legal and illegal—asserting outcomes. The table's size is the test plan.
+
+## Architecture Diagram
+
+The diagram below is the order lifecycle we will implement. Note that every transition is labeled with its event, guards appear in square brackets, and terminal states have no outgoing edges.
+
+<ArchitectureDiagram
+  title="Order Lifecycle State Machine"
+  caption="A payment-to-refund order lifecycle: events drive transitions, guards gate the payment path, and CANCELLED/DELIVERED/REFUNDED are terminal."
+>
+```mermaid
+stateDiagram-v2
+  [*] --> PENDING : create_order
+  PENDING --> PAID : PAYMENT_CONFIRMED [amount = total]
+  PENDING --> PAYMENT_UNDER_REVIEW : PAYMENT_CONFIRMED [amount != total]
+  PAYMENT_UNDER_REVIEW --> PAID : SHORTFALL_RECOVERED
+  PAYMENT_UNDER_REVIEW --> CANCELLED : CUSTOMER_CANCELLED
+  PENDING --> CANCELLED : CUSTOMER_CANCELLED
+  PAID --> SHIPPED : SHIPMENT_DISPATCHED [inventory_reserved]
+  SHIPPED --> DELIVERED : SHIPMENT_DELIVERED
+  PAID --> REFUND_PENDING : CUSTOMER_CANCELLED
+  SHIPPED --> REFUND_PENDING : CUSTOMER_CANCELLED
+  REFUND_PENDING --> REFUNDED : REFUND_ISSUED
+  CANCELLED --> [*]
+  DELIVERED --> [*]
+  REFUNDED --> [*]
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **Reducer (pure core):** Maps `(state, event)` to the next state. No I/O, no clock, no randomness—fully unit-testable in microseconds.
+- **Guard registry:** Business predicates (amounts match, inventory reserved) injected into the reducer call site, keeping policy separate from mechanics.
+- **Transition repository:** The only component that touches the database. It performs the conditional `UPDATE ... WHERE status = expected`, inserts the audit row, and reports whether a row matched.
+- **Event ingress (webhooks, API handlers):** Translates transport payloads into typed domain events, then delegates to the reducer and repository. Ingress contains no lifecycle logic of its own.
+
+## Code / Pseudocode Example
+
+The implementation below encodes the diagram as a discriminated union and a transition table in TypeScript, then persists with a conditional update.
+
+```ts
+// 1. States as a discriminated union: each variant carries
+//    only the fields that exist in that state.
+type OrderState =
+  | { status: "PENDING"; totalCents: number }
+  | { status: "PAYMENT_UNDER_REVIEW"; totalCents: number; shortfallCents: number }
+  | { status: "PAID"; totalCents: number; paidAt: string }
+  | { status: "SHIPPED"; totalCents: number; trackingNumber: string }
+  | { status: "DELIVERED"; totalCents: number; trackingNumber: string }
+  | { status: "REFUND_PENDING"; totalCents: number }
+  | { status: "REFUNDED"; totalCents: number; refundId: string }
+  | { status: "CANCELLED"; reason: string };
+
+// 2. Events, named as past-tense facts.
+type OrderEvent =
+  | { type: "PAYMENT_CONFIRMED"; amountCents: number }
+  | { type: "SHORTFALL_RECOVERED" }
+  | { type: "SHIPMENT_DISPATCHED"; trackingNumber: string }
+  | { type: "SHIPMENT_DELIVERED" }
+  | { type: "CUSTOMER_CANCELLED"; reason: string }
+  | { type: "REFUND_ISSUED"; refundId: string };
+
+// 3. The reducer is the transition table. It never performs I/O.
+export function reduce(state: OrderState, event: OrderEvent): OrderState {
+  switch (state.status) {
+    case "PENDING":
+      if (event.type === "PAYMENT_CONFIRMED") {
+        return event.amountCents === state.totalCents
+          ? { status: "PAID", totalCents: state.totalCents, paidAt: new Date().toISOString() }
+          : { status: "PAYMENT_UNDER_REVIEW",
+              totalCents: state.totalCents,
+              shortfallCents: state.totalCents - event.amountCents };
+      }
+      if (event.type === "CUSTOMER_CANCELLED") {
+        return { status: "CANCELLED", reason: event.reason };
+      }
+      return state; // event ignored in this state
+    case "PAYMENT_UNDER_REVIEW":
+      if (event.type === "SHORTFALL_RECOVERED") {
+        return { status: "PAID", totalCents: state.totalCents, paidAt: new Date().toISOString() };
+      }
+      if (event.type === "CUSTOMER_CANCELLED") {
+        return { status: "CANCELLED", reason: event.reason };
+      }
+      return state;
+    case "PAID":
+      if (event.type === "SHIPMENT_DISPATCHED") {
+        return { status: "SHIPPED", totalCents: state.totalCents,
+                 trackingNumber: event.trackingNumber };
+      }
+      if (event.type === "CUSTOMER_CANCELLED") {
+        return { status: "REFUND_PENDING", totalCents: state.totalCents };
+      }
+      return state;
+    case "SHIPPED":
+      if (event.type === "SHIPMENT_DELIVERED") {
+        return { status: "DELIVERED", totalCents: state.totalCents,
+                 trackingNumber: state.trackingNumber };
+      }
+      if (event.type === "CUSTOMER_CANCELLED") {
+        return { status: "REFUND_PENDING", totalCents: state.totalCents };
+      }
+      return state;
+    case "REFUND_PENDING":
+      return event.type === "REFUND_ISSUED"
+        ? { status: "REFUNDED", totalCents: state.totalCents, refundId: event.refundId }
+        : state;
+    // Terminal states ignore everything by construction.
+    case "DELIVERED":
+    case "REFUNDED":
+    case "CANCELLED":
+      return state;
+  }
+}
+```
+
+And the persistence layer, which makes the transition a conditional, idempotent write:
+
+```sql
+-- Attempt the transition atomically; only a matching row moves.
+UPDATE orders
+   SET status = 'PAID',
+       paid_at = now()
+ WHERE id = $1
+   AND status = 'PENDING';        -- optimistic concurrency on state itself
+
+-- In the SAME transaction, append the audit trail.
+INSERT INTO state_transitions
+  (entity_id, entity_type, event, from_status, to_status, actor, payload, occurred_at)
+VALUES ($1, 'order', 'PAYMENT_CONFIRMED', 'PENDING', 'PAID', $2, $3, now());
+```
+
+If two payment webhooks race, exactly one `UPDATE` matches `status = 'PENDING'`; the loser sees zero rows affected and treats the event as a duplicate no-op—precisely the webhook-retry behavior you want.
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** `reduce` takes an immutable state and a typed event, returns the next state; the repository takes the transition and commits it conditionally. Tests feed pairs directly with no mocks.
+- **Design rationale:** The `switch` over `state.status` is exhaustive—if you add a state and forget a branch, `tsc` fails. Guards are inline predicates here; for many rules, extract them into a registry passed to the reducer.
+- **Limitations:** A flat machine grows unwieldy past a dozen states (use statecharts/XState). The reducer uses `new Date()` for `paidAt`, which hurts replay testing—inject a clock, as discussed in [Designing Maintainable Services](/courses/system-design/08-low-level-design/designing-maintainable-services). And the conditional `UPDATE` serializes on the row: hot entities become contention points, exactly the concurrency topic the next lesson covers.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="Four ways to track an entity lifecycle; type safety and auditability rise down the table, as does upfront cost."
+  headers={["Approach", "Pros", "Cons", "When It Fits"]}
+  rows={[
+    ["Boolean flags", "Zero upfront modeling; trivial to start", "Combinatorial illegal states; scattered checks; audit impossible", "Entities with 1-2 flags and no ordering"],
+    ["Single status enum column", "One field; simple queries and indexes; familiar to every team", "Illegal transitions still possible; no per-event data; guards live in app code only", "Most CRUD apps with simple, linear lifecycles"],
+    ["Discriminated union + transition table", "Compiler-enforced legality; exhaustive tests; pure core", "Requires TS or sum types; per-state schemas in storage", "Backend services in typed languages with real invariants"],
+    ["Statechart library (XState, AWS Step Functions)", "Hierarchy, parallel regions, visualizer, built-in persistence", "Framework lock-in; learning curve; heavier runtime", "Long-running workflows, approval chains, complex UX flows"]
+  ]}
+/>
+
+The trade-off that surprises people is **flat FSM versus statecharts**. A flat machine is boring, serializable, and enumerable for tests; a statechart handles nested and parallel lifecycles but becomes its own subsystem. A good rule: if the transition table has more rows than you can hold in your head, reach for the tooling—but only *after* you have written the table, because the table is the design and the library is just the runtime.
+
+## Real-World Engineering Context
+
+- **Verified — AWS Step Functions:** Amazon's workflow service executes state machines natively: you define states and transitions in JSON (Amazon States Language), and the service persists execution state, retries, and history—evidence that "state machine as a service" is a production pattern, not a textbook curiosity.
+- **Verified — XState:** The open-source XState library implements Harel statecharts in JavaScript/TypeScript, with a visual inspector, and is widely used in complex front-end and Node workflows where `useEffect`-soup or boolean flags otherwise accumulate.
+- **Verified — Stripe PaymentIntents:** Stripe's payment lifecycle (`requires_payment_method` -> `requires_confirmation` -> `processing` -> `succeeded`/`canceled`) is a documented status machine; clients are told to treat statuses as the source of truth rather than infer them from flags—an API-level adoption of exactly this lesson.
+- **Verified — Git and TCP:** The TCP connection lifecycle (`LISTEN`, `SYN_SENT`, `ESTABLISHED`, `TIME_WAIT`, ...) is one of the most battle-tested FSMs in computing, and its precise state/transition definitions are why two implementations interoperate. Elevator and traffic-light controllers are classic hardware FSMs: an elevator is `IDLE`, `MOVING_UP`, `MOVING_DOWN`, `DOORS_OPEN`; its transitions depend on floor-request events and a guard (doors closed before motion).
+- **Teaching contrast:** In interviews, candidates often model a parking lot or elevator with boolean flags. The strong candidates draw the state diagram first, then map it to classes—using the UML vocabulary from [Class Diagrams](/courses/system-design/08-low-level-design/class-diagrams) to name entities and this lesson's table to define behavior.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Encoding State in Timestamps">
+A column like `shipped_at IS NOT NULL` *is* a state machine—one where the transitions are implicit, untyped, and unguardable. The moment you see `WHERE shipped_at IS NOT NULL AND delivered_at IS NULL AND cancelled_at IS NULL`, you are reading a hand-rolled FSM with the audit log bolted on. Make the state explicit; keep timestamps as extended state.
+</Warning>
+
+<Warning title="Transitions Implemented in Multiple Places">
+If the webhook handler, the admin panel, and the nightly job each contain their own `if`-chain to decide whether a transition is legal, you have three transition tables that will drift apart. There must be exactly one reducer/table, and every ingress calls it.
+</Warning>
+
+- **Confusing events with commands:** `cancelOrder()` is a command (a request); `CUSTOMER_CANCELLED` is an event (a fact). A command can be rejected by a guard; an event that matches no transition is either ignored or errored, but it cannot be "un-happened." Modeling commands as events (or vice versa) produces APIs that cannot express rejection.
+- **Storing derived state:** If `status` can be recomputed from other columns, it will eventually disagree with them. Decide which is the source of truth (the transition log), and treat everything else as a projection.
+- **Forgetting the ignored-event policy:** For every `(state, event)` pair you must choose: transition, ignore, or error. Unhandled pairs are where webhooks crash production. Enumeration tests make this mechanical.
+
+## Failure Scenarios
+
+1. **Duplicate webhook double-transition.** A payment provider retries a `PAYMENT_CONFIRMED` webhook three times. Without a conditional update, an already-`PAID` order gets its `paid` entry-point actions re-run (duplicate emails, double inventory reservation). **Detection:** transition log shows repeated same-event rows. **Recovery:** idempotency keys on the event plus the `WHERE status = 'PENDING'` guard turns replays into no-ops. This connects to the idempotency discipline from [Idempotency](/courses/system-design/05-distributed-systems/idempotency).
+2. **Divergent cache and log.** The `orders.status` column says `SHIPPED` but the transition log's last row says `PAID`—an engineer "hot-fixed" the column directly in the database. **Detection:** nightly job compares the last log row to the column. **Recovery:** rebuild the column from the log; add a DB permission that blocks manual writes to `status`.
+3. **Unenumerated transition hole.** A new `RETURN_REQUESTED` event is added to the enum but the reducer's `switch` was not updated. In JavaScript, the unhandled case falls through silently and the return request vanishes. **Detection:** in TypeScript, add a never-check (`const _exhaustive: never = state`) so the compiler fails; in tests, iterate all `(state, event)` pairs.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An order entity has booleans is_paid, is_shipped, is_cancelled, and is_refunded. Roughly how many representable states exist, and why is that a problem even if only 7 are legal?"
+  options={[
+    "7 states; the flags exactly encode the legal lifecycles",
+    "16 states (2^4); the 9 illegal-but-representable combinations are latent bugs that every code path must remember to exclude",
+    "4 states; each boolean is one state",
+    "24 states; flags can be combined in any order",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>Four independent booleans represent <code>2^4 = 16</code> combinations. Only a lifecycle-shaped subset (7 here) is meaningful; the remaining 9 are representable in the database but have no business meaning. Every code path touching orders must remember to exclude them, and each new flag doubles the surface. A state machine shrinks the state space to exactly the legal states, converting a class of latent bugs into compiler errors.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain the difference between an event and a guard in a state machine, using the payment of an order as an example."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>An <strong>event</strong> is an external fact that has already happened: <code>PAYMENT_CONFIRMED</code> with an amount. It is input to the machine and cannot be undone. A <strong>guard</strong> is a predicate evaluated when the machine is deciding which transition the event triggers: <code>amountCents === totalCents</code>.</p>
+    <p>Guards let one event fan out to different transitions: a full payment moves <code>PENDING</code> to <code>PAID</code>, while a partial payment moves <code>PENDING</code> to <code>PAYMENT_UNDER_REVIEW</code>. Events say what happened; guards say whether it applies; the transition says what the entity becomes. Guards must stay pure—side effects belong to the transition's action, executed only after the guard passes.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your payment provider retries webhooks with at-least-once delivery. Design the persistence write that moves an order from PENDING to PAID such that duplicate webhooks are harmless, and explain what happens on the duplicate."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Write the transition conditionally: <code>UPDATE orders SET status = 'PAID', paid_at = now() WHERE id = $1 AND status = 'PENDING'</code>, and in the same transaction append a row to a <code>state_transitions</code> audit table.</p>
+    <p>On the first webhook, exactly one row matches, the status becomes <code>PAID</code>, and the audit row is committed. On a duplicate delivery, the <code>WHERE</code> clause matches zero rows (the status is no longer <code>PENDING</code>), so the handler observes "0 rows affected," returns success to the provider (stopping retries), and performs no side effects. The state itself doubles as the idempotency token—no separate deduplication table required for this class of duplicate.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="advanced"
+  prompt="Model an elevator controller as a state machine. List the states, the events, at least two guards, and one transition that must be illegal by construction (not merely discouraged)."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>States:</strong> <code>IDLE</code>, <code>DOORS_OPEN</code>, <code>MOVING_UP</code>, <code>MOVING_DOWN</code>.</p>
+    <p><strong>Events:</strong> <code>FLOOR_REQUESTED(floor)</code>, <code>ARRIVED_AT_FLOOR</code>, <code>OBSTACLE_DETECTED</code>, <code>DOORS_CLOSED</code>, <code>DOORS_TIMER_EXPIRED</code>.</p>
+    <p><strong>Guards:</strong> <code>FLOOR_REQUESTED</code> only moves <code>IDLE</code> to a moving state when <code>requestedFloor != currentFloor</code>; <code>ARRIVED_AT_FLOOR</code> only opens doors when the cabin's current floor equals the target. A real controller also guards motion on <code>doorsClosed == true</code> (a hardware interlock).</p>
+    <p><strong>Illegal by construction:</strong> transitioning from <code>DOORS_OPEN</code> directly to <code>MOVING_UP</code> without the <code>DOORS_CLOSED</code> event. In a discriminated-union implementation, the moving states carry no door-open data path and the reducer simply has no case for it—expressing the safety rule as a type error rather than a runtime check.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways points={[
+  "Model lifecycles as an explicit finite state machine: named states, past-tense events, guarded transitions—anything not in the table does not exist.",
+  "Boolean flags explode combinatorially: n flags represent 2^n states, most of them illegal. A state machine shrinks the space to exactly the legal states, making illegal states unrepresentable.",
+  "TypeScript discriminated unions encode states so the compiler rejects both unreachable fields and non-exhaustive reducers; keep one transition table and make every ingress call it.",
+  "Persist transitions as conditional writes (UPDATE ... WHERE status = expected) paired with an append-only audit log; the state column is a cache of the last log row.",
+  "Guards hold the business rules (amounts, inventory, timing) and stay pure; side effects attach to transitions and run only after the guard passes.",
+  "Flat tables fit most services; reach for statecharts (XState, AWS Step Functions) only when hierarchy or parallel regions genuinely appear."
+]} />

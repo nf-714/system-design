@@ -1,0 +1,287 @@
+---
+title: "Unbundling Databases: Composable Storage and Dataflow Applications"
+description: "See a database as a bundle of composable subsystems - log, indexes, materialized views, triggers - and rebuild those subsystems from Kafka, storage engines, and stream processors; design applications around dataflow and the write-path/read-path boundary, and understand what transaction guarantees you give up when you unbundle."
+module: "12-designing-data-systems"
+order: 2
+difficulty: "advanced"
+readingTime: 17
+prerequisites: ["data-integration", "materialized-views-and-data-cubes", "event-driven-dataflow"]
+tags: ["unbundling", "derived-data", "dataflow", "materialized-views", "kafka", "database-inside-out", "caching"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Describe a database as a composition of reusable subsystems — a write-ahead log, secondary and full-text indexes, [materialized views](/courses/data-intensive-applications/03-storage-and-retrieval/materialized-views-and-data-cubes), triggers — and map each subsystem onto an unbundled equivalent built from message logs, stream processors, and storage engines.
+- Explain the Unix-versus-relational philosophical split in information management, and how federated databases (unifying reads) and unbundled databases (unifying writes) each borrow from one of the two traditions.
+- Contrast distributed transactions with the ordered-log-plus-idempotent-consumers approach for keeping writes synchronized across heterogeneous systems, and describe the loose-coupling benefits at both the system level and the team level.
+- Design applications around dataflow: application code as a derivation function, the exchange-rate pattern of subscribing to state changes instead of querying services, and the write path/read path boundary that caches, indexes, and materialized views shift.
+- Extend the dataflow model to end-user devices (stateful clients, pushed state changes) and to representing reads as events, including the costs and benefits of doing so.
+- State honestly what unbundling costs — cross-system transaction guarantees, more moving parts, less predictable performance — and when an integrated database remains the right answer.
+
+## Introduction
+
+The previous lesson argued that organizations end up combining many specialized data systems, and that a single ordered log of derived-data flows is the practical way to keep them consistent. This lesson takes the argument one level deeper: if pipelines that maintain derived data do the same *kind of work* a database does internally, then the whole organization starts to look like one enormous database — one whose "internals" happen to be spread across machines, products, and teams.
+
+Databases, batch and stream processors, and operating systems all fundamentally do the same two things: store data, and let you process and query it. But they grew from opposite philosophies. Unix (born in the early 1970s, alongside the relational model) gave programmers a *low-level* abstraction: files as byte sequences, pipes, and small tools that do one thing well. Relational databases gave programmers a *high-level* abstraction: a short declarative query that silently draws on query optimization, indexes, join algorithms, concurrency control, and replication. Neither is simply "better" — and the tension between them has never been resolved. You can even read the NoSQL movement as an attempt to apply the Unix philosophy of low-level, composable abstractions to distributed transactional storage.
+
+This lesson reconciles the two traditions. The idea, sometimes called the **unbundled database** or "database inside-out" approach, is not a new product but a design pattern: take the subsystems a database bundles together — log, index, materialized view, trigger — and recognize that Kafka topics, Elasticsearch clusters, caches, and stream processors are the same subsystems, rebuilt independently. Composing them deliberately gives you the breadth of many data models with a single consistent write story; the price is that guarantees an integrated database provided for free (atomic commits, single-system transactions) must be re-engineered on purpose.
+
+## The Problem Before the Solution
+
+Return to the product catalog from the [data integration lesson](/courses/data-intensive-applications/12-designing-data-systems/data-integration): PostgreSQL as system of record, Elasticsearch for keyword search, a cache, a warehouse, a recommendation model. The previous lesson fixed the write ordering problem — one log, deterministic consumers. But a second class of questions remains unanswered:
+
+1. **Where does the derivation *logic* live?** Keeping a search index fresh requires language detection, word segmentation, stemming, and synonym handling. Inside a database, `CREATE INDEX` gives you the standard derivation functions for free — but the moment your derivation is application-specific (ML feature extraction, UI-shaped caches, ranking), databases offer only triggers and stored procedures, which are notoriously awkward deployment targets for application code: no dependency management, no rolling upgrades, poor observability.
+2. **Who owns what, operationally?** A single integrated product is one learning curve, one set of quirks, one upgrade path. A composed system of five products is five of each — and some team has to make them behave as one system.
+3. **What happens to transactions?** Inside PostgreSQL, an update to a table and the corresponding index update happen in one transaction — either both happen or neither does. Unbundled, the "index" is a different product; the write crossed a system boundary and atomicity stopped being free.
+
+These three questions — where derivation code lives, how teams own the pieces, and what happens to transactional guarantees — define what the rest of this lesson works through.
+
+## First-Principles Explanation
+
+### A Database Is a Bundle of Reusable Subsystems
+
+Look inside a relational database and you find a small set of composable ideas:
+
+- **A log.** The write-ahead log is the source of truth for durability; the [replication log](/courses/data-intensive-applications/05-replication/replication-log-implementations) keeps followers in sync from it.
+- **Indexes.** Secondary indexes and full-text indexes are derived datasets, maintained incrementally as the base data changes.
+- **Materialized views.** Precomputed caches of query results, updated when their inputs change.
+- **Triggers and stored procedures.** Application code executed *in response to* data changes.
+
+Now observe what modern data infrastructure actually does, and the correspondence becomes exact. `CREATE INDEX` on a live table takes a consistent snapshot, sorts the indexed columns, writes out the index, then processes the backlog of writes that happened during the build — and then keeps the index up to date as writes continue. That is *the same procedure* as bootstrapping a new follower replica in [single-leader replication](/courses/data-intensive-applications/05-replication/single-leader-replication), and the same procedure as starting a new CDC consumer: snapshot, backfill, then tail the log. In all three cases, the system is **reprocessing existing data to derive a new view**, then maintaining that view from the change stream.
+
+Seen through this lens, the dataflow across an organization *is* one huge database. Every ETL job, stream processor, and indexer is playing the role of a materialized view maintenance routine or a trigger; every derived store is playing the role of an index type. The difference is that the "internals" are separate products, on separate machines, run by separate teams.
+
+### Two Ways to Compose: Federation and Unbundling
+
+If no single data model suits all access patterns, there are two ways to glue diverse systems into a coherent whole:
+
+- **Federated databases (unifying reads):** provide one query interface over many underlying storage engines. PostgreSQL's foreign data wrappers and federated query engines such as Trino follow this pattern — applications needing a specialized interface go directly to the underlying store, while ad hoc analysis joins across systems through the federated layer. Federation is the relational tradition's answer: high-level declarative language, elegant semantics, complicated implementation.
+- **Unbundled databases (unifying writes):** ensure that every change ends up in all the right places across systems, even in the face of faults, by making it easy to plug storage systems together through CDC and event logs. Unbundling is the Unix tradition's answer: small tools that do one thing well, communicating through a uniform low-level interface (the event log instead of the pipe), composed by higher-level languages.
+
+Federation is the easier half — mapping one data model onto another for read-only querying is a bounded problem. Keeping *writes* synchronized across systems is the hard engineering problem, and it is where the rest of this lesson focuses.
+
+### Making Unbundling Work: The Log and Idempotence
+
+The traditional answer to cross-system writes is a [distributed transaction](/courses/data-intensive-applications/09-consistency-and-consensus/distributed-transactions-and-two-phase-commit), and in the previous lesson we saw why it disappoints in heterogeneous settings: XA-style coordination has poor fault-tolerance characteristics, and there is no standardized transaction protocol spanning products written by different groups of people.
+
+The unbundled alternative: an **ordered log of events with idempotent consumers**. A single-message append is atomic in almost every system, so a write either enters the log or it does not. Every downstream system is derived from the log by deterministic consumers that tolerate duplicates. This simpler abstraction is implementable across almost any technology, and it buys loose coupling at two levels:
+
+- **System level:** asynchronous event streams contain failures. If a consumer is slow or down, the log buffers; producers and other consumers continue unaffected, and the faulty consumer catches up without missing data. Synchronous distributed transactions do the opposite — any participant's failure aborts the whole operation, escalating local faults into system-wide failures.
+- **Human level:** independent components mean independent teams. Each team specializes in one system and exposes a log as its interface — an interface strong enough to carry ordering and durability guarantees, yet generic enough to apply to any kind of data. Teams can deploy, evolve, and even replace their components without coordinated lockstep releases.
+
+Within a *single* system, transactions remain valuable: a stream processor maintaining local state can use small-scope transactions internally, and some stream processors use distributed transactions among their own components to achieve [exactly-once semantics](/courses/data-intensive-applications/11-stream-processing/stream-fault-tolerance-and-exactly-once). The unbundling insight is that the transaction boundary should stay inside one technology; across technology boundaries, the log is the contract.
+
+### Designing Applications Around Dataflow
+
+If derivations are functions over change streams, the next question is where application logic sits. The unbundled answer treats **application code as a derivation function**: a stream operator that consumes change events, applies arbitrary application logic, and emits further changes. A secondary index is the degenerate case — a standard derivation so common it is built into databases. A full-text index adds language processing. A recommendation model is a derivation of training data. A UI-shaped cache is a derivation that depends on the frontend's field structure. Everything is a function from one dataset to another; the only difference is who writes the function.
+
+This also settles the question of where *state* lives. Modern practice already separates the two — stateless application services scaled by Kubernetes-style deployment tools, durable state in databases — precisely because databases are poor deployment environments for application code (they lack the versioning, dependency management, and rolling-upgrade machinery that orchestrators provide) and application servers are poor homes for durable state. Unbundling keeps the separation but renegotiates the *relationship*: the database is no longer a passive mutable variable that the application polls, but a stream of changes the application *subscribes* to. When a record changes, every index, cache, and view depending on it should update automatically — the behavior a spreadsheet has had since 1979, and which most data systems still have not caught up with.
+
+<Callout type="info" title="The Exchange-Rate Pattern">
+A purchase in one currency paid in another needs the current exchange rate. The service style queries a rate service over the network on every purchase. The dataflow style subscribes to a stream of rate updates ahead of time, stores the latest rate in a local store, and serves purchases from local state. The synchronous remote call becomes a stream-table join — faster (the most reliable network request is no network request) and robust to the rate service being down. The join is time-dependent, though: replaying historical purchases requires the *historical* rate at purchase time, so the stream must retain rate history.
+</Callout>
+
+### Observing Derived State: The Write Path and the Read Path
+
+Dataflow applications have two directions of work:
+
+- The **write path** is everything done eagerly, as data arrives: indexing the document, updating the cache, training the model — regardless of whether anyone will ever ask to see it. It is precomputation.
+- The **read path** is everything done lazily, only when someone asks: running the keyword query, applying Boolean logic over posting lists, ranking the results. It is computation at query time.
+
+A derived dataset is precisely the **meeting point** of the two paths. A full-text index shifts work from the read path (no index means a grep-style scan of all documents at query time) to the write path (every document must update its postings). Precomputing *all* search results is the opposite extreme — a trivial read path and an impossible write path, since the space of distinct queries is exponential in the corpus's terms. Caching the results of the most common queries is the middle ground: a write-path expense that pays off for popular reads. Indexes, caches, and materialized views are all the same thing viewed this way — **mechanisms that move work between the write path and the read path** to fit the workload's shape.
+
+Two extensions of this boundary idea matter for real systems:
+
+- **Push the write path to the client.** A browser page that reads state once and never learns about later changes is a stale cache with no invalidation. WebSockets and server-sent events let the server push state changes to connected clients — extending the write path all the way to the user's screen, exactly the model of [event-driven dataflow](/courses/data-intensive-applications/04-encoding-and-evolution/event-driven-dataflow) and local-first applications, where each device is a small subscriber to a small stream with consumer-offset-style resume after disconnects.
+- **Treat reads as events too.** Instead of reads going directly to the store holding the data, read requests can themselves be events fed through the same stream processor, which responds on an output stream — making request serving literally a stream-table join between the read-query stream and the database. This is overkill for single-shard lookups, but it enables multi-shard request processing (fraud checks joining reputation scores across differently sharded datasets; counting all users who saw a URL by unioning follower sets) using the routing and joining machinery stream processors already provide. Recording read events also creates a durable record of *what the user saw*, which becomes valuable for analyzing decisions and for capturing causality — at the cost of storage and I/O for logging every read.
+
+### What Unbundling Costs
+
+Be precise about the trade, because unbundling is not free:
+
+1. **Transaction guarantees.** An integrated database gives you atomic commits across everything it stores. In an unbundled system, a write crossing a product boundary is no longer transactional; you must engineer end-to-end idempotence, deduplication, and constraint checking yourself. (The next lesson, [aiming for correctness](/courses/data-intensive-applications/12-designing-data-systems/aiming-for-correctness), builds exactly those mechanisms.)
+2. **Operational surface area.** Every added product is a learning curve, a configuration surface, and an upgrade path. Deploy as few moving parts as your requirements allow.
+3. **Performance predictability.** An integrated product can optimize for exactly the workload it was designed for; a composed system's performance is only as predictable as your glue code and your consumers' lag.
+
+The goal of unbundling is **breadth, not depth**: not to beat any single database at its own workload, but to combine several databases so that a much wider range of workloads performs well. If a single technology satisfies all your requirements today, use it — building an unbundled pipeline you do not need is premature optimization with extra moving parts. Unbundling earns its keep only when no single product covers your access patterns.
+
+## Practical Worked Examples
+
+### Worked Example: Rebuilding a UI Cache When the UI Changes
+
+<Calculation title="Write-Path/Read-Path Budget for a Product Page Cache" summary="Where the boundary sits decides per-event and per-query cost">
+Scenario: a shopping site serves 2,000 product-page queries per second.
+Each query renders 6 records; the read path without a cache requires
+6 remote fetches plus 1 search-index query per request.
+
+Option A - no cache (boundary at the index only):
+  Read-path cost: 2,000 req/s x (6 record fetches + 1 index query) = 14,000 remote lookups/s
+  Write-path cost: 0 additional
+
+Option B - precomputed page cache (boundary pushed to the write path):
+  95% of queries hit the cache of pre-rendered page fragments.
+  Read-path cost: 2,000 x 95% x 1 local cache lookup
+                 + 2,000 x 5% x 14 remote lookups
+                 = 1,900 + 140,000 x 0.05 x 14 = 1,900 + 1,400 = 3,300 remote-equivalent lookups/s
+  Write-path cost: every product change must re-render fragments for all
+  affected pages. At 40 product changes/s and an average fan-out of
+  12 cached fragments per product: 40 x 12 = 480 re-derivation tasks/s.
+
+Conclusion: option B trades 480 write-path tasks per second for roughly
+a 4x reduction in read-path load - but note the coupling: the cache's
+derivation function depends on which fields the UI displays. When the UI
+changes, the derivation must change, and the cache must be rebuilt by
+replaying the change log - the write path buys its speed with a
+maintenance obligation.
+</Calculation>
+
+### Worked Example: Replacing a Service Call with a Subscription
+
+<WorkedExample title="The Exchange-Rate Switch, Measured">
+A checkout service processes 500 purchases/s across 4 currency pairs. In the service style, each purchase calls the rates service: 500 remote round trips per second, each with p99 latency of 120 ms on a bad network path, and a hard dependency — if the rates service is down, checkout fails.
+
+In the dataflow style, the checkout service subscribes to the rates stream and keeps the latest rates in a local store. Purchase processing does one local read (sub-millisecond). The p99 of purchase processing is now governed by the purchase logic alone; the rates service being down is invisible to checkout until the stream goes stale, and rate freshness becomes a measurable property: the age of the newest applied rate event. The cost: the stream join is time-dependent, so the checkout service must also store historical rates (append the rate and its effective timestamp, not just the latest value) to correctly reprice or replay older orders.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Let us assemble the catalog system from the previous lesson explicitly as an unbundled database, naming each component's database-equivalent role.
+
+<ArchitectureDiagram
+  title="The Catalog Pipeline as an Unbundled Database"
+  caption="Each composed component plays the role of a database subsystem: the log is the WAL, consumers are triggers, derived stores are index types."
+>
+```mermaid
+flowchart LR
+  APP["Catalog application - stateless services"] --> DB[("PostgreSQL - records + WAL")]
+  DB -->|CDC| LOG[("Kafka - the log, in commit order")]
+  LOG --> P1["Indexer consumer - NLP derivation"]
+  LOG --> P2["Cache builder consumer - UI-shaped derivation"]
+  LOG --> P3["Warehouse loader - batch-style derivation"]
+  LOG --> P4["Model trainer - ML derivation"]
+  P1 --> ES[("Elasticsearch - full-text index")]
+  P2 --> RD[("Redis - materialized view for pages")]
+  P3 --> WH[("Warehouse - analytical index")]
+  P4 --> MODEL[("Recommendation model")]
+  ES --> READER["Read path - queries"]
+  RD --> READER
+  WH --> READER
+```
+</ArchitectureDiagram>
+
+1. **Identify the system of record and its log.** PostgreSQL owns writes; its WAL (via CDC) becomes the Kafka topic — the unbundled equivalent of the database's internal log.
+2. **Assign each derived store the role of an index type.** Elasticsearch is a full-text index; the Redis page cache is a materialized view shaped by the UI; the warehouse is a column-store index for analytics; the model is a derived artifact of training data. None of them accepts direct writes from the application.
+3. **Write derivation logic as stream operators.** Each consumer is an independent deployment — versioned, observable, and upgradable without touching the others — playing the role a trigger plays inside a database, but with full application tooling.
+4. **Bootstrap new views like `CREATE INDEX`.** To add a new derived store, snapshot the system of record, backfill from the snapshot, then tail the log from the snapshot's position — the same procedure `CREATE INDEX` performs internally.
+5. **Serve reads at the boundary.** Queries hit the derived store that fits the access pattern; the cache-vs-index decision is a write-path/read-path budget question, as in the worked example above.
+6. **Scope transactions inside components.** Each consumer may use transactions on its own local state; nothing spans the Kafka-to-Elasticsearch boundary. Cross-boundary correctness comes from the log's ordering plus idempotent, deterministic consumers — and from the end-to-end mechanisms in the next lesson.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Integrated database versus composed (unbundled) dataflow, on the axes that decide real architectures."
+  headers={["Dimension", "Integrated Database", "Unbundled (Composed) Dataflow"]}
+  rows={[
+    ["Write consistency", "Atomic transactions across everything it stores", "Log ordering plus idempotent consumers - atomicity must be engineered"],
+    ["Access-pattern breadth", "One data model, tuned for its designed workload", "Many data models composed - breadth over depth"],
+    ["Custom derivation logic", "Triggers and stored procedures - awkward for modern app code", "Application code as stream operators - full deployment tooling"],
+    ["Operational surface", "One product to learn, configure, upgrade", "One product per component plus the glue between them"],
+    ["Performance predictability", "High for the designed workload", "Depends on consumer lag, replay costs, and glue code"],
+    ["Team scaling", "One shared system - coordination concentrates", "Independent components and teams joined by log interfaces"],
+    ["Failure containment", "Partition-level - a node failure affects the database", "Component-level - a failed consumer buffers in the log while others continue"]
+  ]}
+/>
+
+The pattern from the previous lesson applies here unchanged at the decision level: if one product covers all your access patterns, stay integrated. Compose only when requirements genuinely span data models — and when you do, keep the transaction boundary inside components while the event log carries the write story between them.
+
+## Real-World Engineering Context
+
+- **Verified — Kafka, Samza, and the Unix philosophy:** the 2015 paper "Kafka, Samza and the Unix Philosophy of Distributed Data" (Kleppmann and Kreps) explicitly framed stream processing as the Unix-pipe model applied to durable event logs — the intellectual foundation of the unbundled-database pattern. The "turning the database inside-out" formulation came from a 2014 conference talk that popularized the idea.
+- **Verified — Debezium and log-based integration:** Debezium's CDC connectors make PostgreSQL or MySQL play the role of system of record with Kafka as its exported log, which is the single most common production shape of this architecture.
+- **Verified — federated query engines:** PostgreSQL foreign data wrappers and Trino are deployed in production precisely as the "unifying reads" half of the composition story.
+- **Verified — stateful clients and push:** WebSockets and server-sent events (EventSource) are standard browser APIs for pushing state changes to clients; frameworks such as React and Elm manage client state as event streams — the client-side half of the end-to-end write path.
+- **Verified — stream processors as queryable stores:** some stream processing frameworks expose their internal state (used for aggregations and joins) for external queries, turning the processor itself into a small database; Storm's distributed RPC supported routing multi-shard queries through stream topology.
+- **Hypothetical teaching example:** the catalog pipeline, its cache budget, and the exchange-rate checkout are invented to make the mechanics concrete; the systems named in them are real.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Unbundling to look modern when one database would do">
+If PostgreSQL alone satisfies your access patterns, adding Kafka, Elasticsearch, and a stream processor to serve them is not architecture — it is five learning curves, five upgrade paths, and a fresh class of consistency bugs purchased for zero capability. Unbundling pays off only when requirements genuinely exceed any single product. Start integrated; unbundle at the point of real need, one derived view at a time.
+</Warning>
+
+<Warning title="Assuming the log makes everything transactional">
+An ordered log with idempotent consumers gives you eventual consistency between systems — not atomic cross-system commits. If a consumer crashes after writing half its output, replay will complete the work eventually, but there is a window during which the derived store is partially updated. Applications that require read-your-writes across systems, or that must reject constraint violations immediately, need explicit end-to-end mechanisms on top of the log; the log alone does not provide them.
+</Warning>
+
+- **Putting application logic in the database anyway.** Stored procedures and triggers are the integrated database's version of derivation functions, and they are a poor fit for modern development — no dependency management, no rolling upgrades, hard to monitor. The unbundled answer is not "better stored procedures" but derivation code deployed in the environment where application code already lives.
+- **Forgetting that caches are coupled to consumers of the cache.** A UI-shaped cache's derivation function silently depends on the frontend's field layout; "just add a cache" without replayable derivations turns every UI change into a manual cache-rebuild project.
+- **Treating the stream-table join as time-free.** The exchange-rate pattern stores the *latest* rate locally — but replaying or reprocessing historical events needs the *historical* rate. Streams that feed derivations must retain history, or reprocessing will silently reprice the past with today's data.
+- **Logging reads without budgeting for it.** Representing reads as events enables causality tracking and multi-shard request processing, but it turns every read into a durable write. Adopt it only where the analytical or functional payoff justifies the storage and I/O, or where reads are already logged for operational reasons.
+
+## Failure Scenarios
+
+1. **Stale cache after a consumer deploy goes wrong.** The cache-builder consumer deploys a new version with a bug, crashes, and restarts repeatedly. The log buffers; Elasticsearch and the warehouse continue updating; the Redis page cache serves progressively staler pages. *Detection:* per-consumer lag metrics and, crucially, age-of-last-applied-event alerts. *Recovery:* fix the consumer, let it catch up by replaying the log from its last committed offset; the buffer made the fault an availability nuisance rather than data loss. This containment is the payoff of asynchronous log-based integration.
+2. **Non-deterministic derivation breaks replay.** An indexer consumer calls a remote ranking API mid-derivation and stores the result. After a later index rebuild from the log, documents rank differently than before the rebuild — the derived state is no longer a function of the log, and "reprocess to recover" no longer works. *Detection:* post-rebuild diff of derived state against the previous view. *Recovery:* re-derive with the nondeterminism removed; make derivations pure functions of the log and log-embedded inputs.
+3. **Cross-system transaction assumed where none exists.** A developer writes code that updates the system of record and *then* enqueues an extra side-effect message to another topic directly, believing the two to be atomic. A crash between the two steps leaves the side effect permanently unrecorded. *Detection:* reconciliation job comparing side-effect topic contents against the CDC log. *Recovery:* derive *all* side effects from the CDC log — never emit cross-system effects outside the derivation pipeline.
+4. **Client-side stale state treated as truth.** A stateful client falls offline for a day; on reconnect it resumes from its stored offset, but during the offline window its UI decisions were made on day-old state that the server has since corrected. *Detection:* client-side staleness watermark (age of newest applied event) surfaced in the UI. *Recovery:* treat reconnection like a consumer restart — resubscribe from the last offset, and reconcile any locally captured user actions against the server's current state rather than applying them blindly.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="Setting up a new CDC consumer that maintains a derived store closely mirrors which operation inside a single database?"
+  options={[
+    "Running VACUUM to reclaim dead tuples",
+    "Running CREATE INDEX: snapshot the base data, build the derived structure, process the backlog, then maintain it from ongoing changes",
+    "Promoting a follower to leader during failover",
+    "Granting read privileges on a table to a new user",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> <code>CREATE INDEX</code> scans a consistent snapshot of the table, builds the index from it, then processes the backlog of writes that occurred since the snapshot (the table is not locked), and thereafter maintains the index on every write. A new CDC consumer does exactly this: snapshot the system of record, backfill the derived store, then tail the change log. The procedure also equals bootstrapping a new follower replica — snapshot plus catch-up — which is why index creation, replica setup, and consumer bootstrap are presented as the same underlying operation: reprocessing existing data to derive a new view.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain the difference between federated databases and unbundled databases, and why unbundling is considered the harder engineering problem."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A <strong>federated database</strong> unifies <em>reads</em>: one query interface (foreign data wrappers, federated engines like Trino) maps queries across many underlying storage engines, so users can join and aggregate across systems declaratively. It follows the relational tradition — high-level language, elegant semantics, complicated implementation.</p>
+    <p>An <strong>unbundled database</strong> unifies <em>writes</em>: CDC and event logs ensure every change reaches all derived systems, even under faults. It follows the Unix tradition of small tools composed through a uniform interface.</p>
+    <p>Federation is the easier problem because read-only mapping between data models is a bounded transformation: the worst case is a slow or slightly stale answer. Writes are harder because correctness is at stake — a missed or duplicated change permanently corrupts a derived dataset — and because faults, retries, and partial failures must be handled across systems that share no transaction protocol. That is why the ordered-log-plus-idempotent-consumers contract, not a query language, is the load-bearing mechanism of composition.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your checkout service currently makes a synchronous REST call to a pricing service on every order. The pricing service's outages directly cause checkout outages, and its p99 latency adds 120 ms to your checkout path. Using the dataflow approach, redesign this dependency, and list one new obligation the redesign creates."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Redesign:</strong> have the pricing service publish its prices (and price changes) to an event stream. The checkout service subscribes, materializes current prices into a local store, and serves orders with a local read. The synchronous remote call becomes a stream-table join between order events and the price table. Checkout no longer fails when the pricing service is down — the local copy keeps serving — and the 120 ms tail vanishes from the purchase path.</p>
+    <p><strong>New obligations:</strong> (1) time-dependence — to replay or audit historical orders you need the price <em>as of</em> each order's time, so the local store must retain price history, not just the latest value; (2) freshness monitoring — the dependency degraded from "fails loudly" to "goes stale silently," so you must monitor the age of the newest applied price event and decide how stale a price may be before checkout refuses to proceed. Neither obligation existed in the request/response version; dataflow converts availability failures into staleness, and staleness must be measured.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Databases, operating systems, and data pipelines all store data and let you process it; a database is usefully viewed as a bundle of subsystems - a write-ahead log, indexes, materialized views, and triggers - each of which has an unbundled equivalent: Kafka, Elasticsearch and friends, caches, and stream operators.",
+    "CREATE INDEX, bootstrapping a follower replica, and starting a CDC consumer are the same procedure: snapshot the source, backfill, then maintain the view from the change log. Derived views are reprocessed data.",
+    "Federated databases unify reads across systems (the relational tradition); unbundled databases unify writes (the Unix tradition). Keeping writes consistent across heterogeneous systems is the harder half, solved by an ordered log with idempotent, deterministic consumers rather than by distributed transactions.",
+    "Log-based integration gives loose coupling twice over: at the system level, the log buffers so a failed consumer is contained and can catch up; at the human level, teams own components independently, joined by a log interface that is strong enough for consistency yet generic enough for any data.",
+    "Design applications around dataflow: application code as derivation functions (stream operators), subscribing to state changes instead of making synchronous service calls (the exchange-rate pattern), and treating caches, indexes, and materialized views as mechanisms that shift work between the eager write path and the lazy read path.",
+    "The write path can extend all the way to end-user devices - stateful clients pushed changes over WebSockets or SSE behave like small consumers with offsets - and reads can themselves be events routed through stream processors, enabling multi-shard request processing and a record of what the user saw, at the cost of logging every read.",
+    "Unbundling trades atomic cross-system transactions, operational simplicity, and performance predictability for access-pattern breadth and independent evolution. If one product meets all your requirements, stay integrated - unbundling is composition for when no single system suffices, not a default architecture."
+  ]}
+/>

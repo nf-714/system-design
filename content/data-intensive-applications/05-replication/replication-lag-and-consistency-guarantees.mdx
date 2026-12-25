@@ -1,0 +1,204 @@
+---
+title: "Replication Lag and Consistency Guarantees: Read-Your-Writes, Monotonic Reads, and Consistent Prefix Reads"
+description: "Why asynchronous followers make a database eventually consistent, the three lag anomalies users actually notice — stale self-reads, time moving backward, and broken causality — and who pays for fixing them: the client or the database."
+module: "05-replication"
+order: 4
+difficulty: "intermediate"
+readingTime: 15
+prerequisites: ["single-leader-replication", "replication-log-implementations", "failover-and-node-outages", "describing-performance-and-percentiles"]
+tags: ["replication-lag", "eventual-consistency", "read-your-writes", "monotonic-reads", "consistency-guarantees"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Define eventual consistency precisely, explain why "eventually" is deliberately vague, and quantify how lag turns into user-visible staleness.
+- Recognize the three lag anomalies — violating read-your-writes, non-monotonic reads, and inconsistent prefix reads — and name the guarantee that prevents each.
+- Design concrete implementations of read-your-writes (leader reads, time windows, client-remembered timestamps) and monotonic reads (sticky routing).
+- Decide when the application should bear the cost of lag and when the database should, and explain why transactions are the general answer.
+
+## Introduction
+
+Tolerating node failures is only one reason to replicate. The other two — scalability and latency — push systems toward *many* followers, spread across regions, serving reads close to users. And as the [first lesson](/courses/data-intensive-applications/05-replication/single-leader-replication) established, read scaling with many replicas only works with asynchronous replication: waiting for all of them would let a single follower outage stop all writes.
+
+Asynchronous replication has a price, and this lesson is that bill. A client that reads from a follower may see data that the leader has already changed. This inconsistency is *temporary* — stop writing and the followers catch up — hence the name **eventual consistency**. But "temporary" is not the same as "harmless": in normal operation the lag is a fraction of a second, yet under load or network trouble it can grow to seconds or minutes, and at that scale the inconsistencies stop being theoretical and start generating support tickets. For the broader consistency-model landscape, see the companion treatment in the system design course on [strong and eventual consistency](/courses/system-design/05-distributed-systems/strong-and-eventual-consistency); here we focus on the three anomalies users actually hit, and the guarantees that defuse them.
+
+Note that eventual consistency is not a NoSQL curiosity: followers in an asynchronously replicated relational database have exactly the same characteristics. The term was coined by Douglas Terry and colleagues, popularized by Werner Vogels, and then adopted as a slogan by the NoSQL movement — but the behavior is a property of the replication mode, not the marketing category.
+
+## The Problem Before the Solution
+
+A social network runs its profile service on one leader and a dozen read followers. Reads vastly outnumber writes, so most profile views are served from followers. Then three bug reports arrive in one week:
+
+1. **"My bio changes do not save."** A user edits their bio, the app confirms success, they reload their profile — and see the old bio. (They wrote to the leader, then read from a follower that had not yet applied the change.)
+2. **"The comment disappeared."** A user sees a new comment appear in a thread, refreshes the page, and the comment is gone. (The refresh hit a *different*, more lagged follower — time appeared to move backward.)
+3. **"The answer came before the question."** In a chat product, a reply arrives before the message it answers. (Question and answer were written to different shards whose followers lagged by different amounts.)
+
+Each user saw something the database technically "allowed": no reads returned data that was never written. But each experience violates a *human* expectation — about your own edits, about time, and about cause and effect. These are the three replication-lag anomalies, and they have three named cures.
+
+## First-Principles Explanation
+
+### Read-your-writes (read-after-write consistency)
+
+The first anomaly: a user writes, then reads their own data, and sees stale results. The needed guarantee is **read-your-writes consistency** (also called read-after-write): if a user reloads, they always see any updates they submitted themselves. Note what it does *not* promise — other users' updates may still be invisible for a while. It only reassures a user that their own input was saved.
+
+How do you implement it in a leader/follower system? Several techniques, roughly in increasing sophistication:
+
+- **Route read-your-own-data to the leader.** If the app can tell which data a user might have modified, read that data from the leader and everything else from followers. A social network profile is editable only by its owner, so a simple rule works: always read your own profile from the leader; read other people's profiles from followers.
+- **Time-window leader reads.** If most data is editable, route all of a user's reads to the leader for a window (say, one minute) after their last write. You can also *monitor replication lag* and refuse follower reads on any replica more than a minute behind.
+- **Client-remembered timestamps.** The client remembers the timestamp of its most recent write; the system guarantees that any replica serving the user's reads has caught up to at least that timestamp — otherwise the read goes to another replica or waits for the replica to catch up. The timestamp should be a logical one (a log sequence number) rather than a wall clock, because comparing wall clocks across machines drags in clock-skew problems we meet in the [unreliable clocks lesson](/courses/data-intensive-applications/08-troubles-of-distributed-systems/unreliable-clocks).
+
+Two complications generalize these tricks. **Cross-device sessions:** the same user may edit on a phone and read on a laptop; the timestamp metadata must live centrally, not on one device. And **cross-region routing:** if replicas are spread across regions, a read that must reach the leader must first be routed to the region containing the leader — different devices on different networks may not even arrive in the same region by default.
+
+### Monotonic reads
+
+The second anomaly: a user reads from one follower, then from a *more* lagged follower, and observes time going backward — data that appeared once disappears on refresh. This is most likely when each request is routed to a random replica. **Monotonic reads** guarantee it cannot happen: if a user makes several reads in sequence, they will never read older data after having read newer data. It is a weaker promise than strong consistency — you may still see an old value — but stronger than bare eventual consistency.
+
+The standard implementation is **sticky replica routing**: each user always reads from the same replica, chosen for example by hashing the user ID. Different users can still spread across replicas. The cost is operational: if a user's assigned replica fails, its reads must be rerouted — and the first read from the new replica should ideally not be *behind* what the user last saw, which pure random rerouting cannot promise.
+
+### Consistent prefix reads
+
+The third anomaly is a violation of causality: writes happen in an order (question, then answer), but a reader sees the effects in a different order because *different parts of the database lagged by different amounts*. The guarantee that prevents it is **consistent prefix reads**: if a sequence of writes happens in a certain order, anyone reading those writes sees them appear in the same order. In a single-shard, single-leader database this comes free — the leader imposes one order, and followers apply it. The anomaly becomes possible the moment *ordering* is distributed: in a sharded database, different shards operate independently, so there is no global order of writes, and a reader can observe some shards in an older state and others in a newer one. We will meet sharding in the [next module](/courses/data-intensive-applications/06-sharding/sharding-techniques).
+
+Mitigations: keep causally related writes on the same shard (when the application's access pattern allows it), or use algorithms that explicitly track causal dependencies — the [versioning lesson](/courses/data-intensive-applications/05-replication/versioning-and-concurrent-writes) at the end of this module introduces that machinery.
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant L as Leader
+  participant F1 as Follower A (lag 0.1s)
+  participant F2 as Follower B (lag 4s)
+  U->>L: update profile (bio v2)
+  L-->>U: "saved"
+  Note over F1,F2: replication in flight, unevenly
+  U->>F1: read profile → bio v2 (good)
+  U->>F2: read profile → bio v1 (stale!)
+  Note over U: time appears to move backward
+  U->>L: read profile → bio v2 (read-your-writes fix)
+```
+
+### Who pays for consistency: the client or the server?
+
+Every fix above is a *guarantee level* the system must actively provide. The deeper design question is **where** the fix lives:
+
+- **Client-side / application code:** the application routes its own reads (leader-for-own-profile, session pinning, remembered timestamps). This is the default in most read-scaled web stacks, but it spreads subtle correctness logic through every service that touches the database — complex, easy to get wrong, and each new endpoint re-implements the rules.
+- **Server-side / database:** the database itself provides a stronger guarantee — the strongest form is linearizability, where every read sees the latest committed write and the whole cluster behaves like one machine. The simplest mental model for developers, at the price discussed in the [consistency module](/courses/data-intensive-applications/09-consistency-and-consensus/linearizability) (and it forbids reading from lagging followers, undoing read scaling).
+- **Transactions:** historically the middle path. Single-node transactions have long given application developers simple reasoning ("read what was committed"). Many distributed systems dropped transactions claiming they are too expensive and eventual consistency is inevitable at scale. That claim is overstated — the later modules on [transactions](/courses/data-intensive-applications/07-transactions-and-isolation/transactions-and-acid-meaning) and [consensus](/courses/data-intensive-applications/09-consistency-and-consensus/consensus-algorithms) develop the nuanced view.
+
+The honest sizing question for any eventually consistent system: *what does the application do if replication lag grows to several minutes or hours?* If the answer is "nothing breaks," you chose well. If the answer is a bad user experience, you owe your users one of the stronger guarantees above — and pretending asynchronous replication is synchronous is how lag bugs ship to production.
+
+## Practical Worked Examples
+
+<WorkedExample title="The disappearing profile edit">
+A user edits their bio at the browser. The sequence, on a cluster where reads are load-balanced randomly across five followers:
+1. `POST /profile` goes to the leader, which commits the change at log position 10,000 and acknowledges. The user sees "Saved."
+2. The app immediately reloads the profile. The load balancer picks Follower 3, which has applied up to position 9,997 — three writes behind.
+3. Follower 3 returns the *old* bio. The user concludes the edit failed and re-types it.
+The fix with the leader-for-own-data rule: the reload is a read of the user's own profile, so it routes to the leader and returns the new bio. Reads of other users' profiles still fan out to followers, so read scaling survives. The fix with client timestamps: the client remembers that its write landed at position 10,000; Follower 3 reports serving position 9,997, so the request is retried on another replica (or waits ~100 ms for Follower 3 to catch up) before returning.
+</WorkedExample>
+
+<Calculation title="Sizing the staleness a timestamp guard must absorb" summary="A one-minute follower-read window covers typical lag but not a degrading network.">
+Step 1 — Normal operation: p99 replication lag is 200 ms. A rule that blocks follower reads for one minute after each user write covers 99%+ of staleness with negligible extra leader load.
+Step 2 — Degraded day: a network problem pushes one follower to 3 minutes of lag. The one-minute rule still protects users *who just wrote*, but a user whose write is 90 seconds old can still hit the lagged follower and see stale data.
+Step 3 — The stronger guard: refuse reads from any follower whose measured lag exceeds a threshold (say 30 s), failing those reads over to the leader or another follower. Now the guarantee holds regardless of user behavior; the cost is that during degradation, more traffic lands on the leader, and its capacity must be sized for that spike.
+Conclusion: time-window rules are a heuristic that covers normal lag; lag-threshold routing converts the guarantee from "usually" into "always," at the price of headroom on the leader. Choose based on what a stale read costs your product.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Designing the consistency layer for the profile service from the opening problem:
+
+1. **Classify reads.** Own-profile reads (user might have just edited them): leader or up-to-date follower. Everyone else's profiles: any follower. Counts, feeds, recommendations: any follower — staleness is invisible there.
+2. **Implement read-your-writes** with the leader-for-own-data rule, plus a client-remembered logical timestamp (the write's log position, returned by the API) for clients that read across devices; the server checks a replica's applied position before serving.
+3. **Implement monotonic reads** by hashing the user ID to a fixed replica, so one user's sequence of reads never hops between replicas with different lag. On that replica's failure, reroute to the *next* replica in the hash ring and drain sessions gracefully.
+4. **Implement consistent prefix reads** by keeping causally linked data (a thread and its comments) on the same shard, so its ordering is the leader's ordering.
+5. **Instrument lag as an SLO.** Alert on lag percentiles exactly as you alert on latency percentiles, with the same tail-thinking as the [percentiles lesson](/courses/data-intensive-applications/01-foundations-of-data-systems/describing-performance-and-percentiles): p50 lag of 5 ms means nothing if p99 is 40 s.
+6. **Decide the bearer of the cost explicitly.** Where staleness would break a hard business rule (billing pages, permission changes), stop distributing the guarantee through app code: route those reads to the leader unconditionally, or use a database whose replicas are strongly consistent by construction.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Client-centric consistency guarantees: what each costs and what it does not buy."
+  headers={["Guarantee", "Prevents", "Implementation cost", "Still allows"]}
+  rows={[
+    ["Read-your-writes", "User missing their own recent edits (support ticket #1)", "Leader reads for self-data, session timestamps, cross-device metadata store, region routing", "Seeing other users' stale data; non-monotonic reads across replicas"],
+    ["Monotonic reads", "Time moving backward for one user (ticket #2)", "Sticky replica routing by user hash; rerouting logic on replica failure", "Reading old values; broken causality across shards"],
+    ["Consistent prefix reads", "Effects observed before their causes (ticket #3)", "Co-locating causal writes on one shard, or causal-dependency tracking", "Stale data overall; lag itself is untouched"],
+    ["Strong consistency (linearizable)", "All of the above", "Reads from leader or quorum; sacrifices follower read scaling and cross-region write availability", "Essentially nothing — the guarantee is total, the bill is architectural"]
+  ]}
+/>
+
+The unifying observation: these guarantees are *independent*. Read-your-writes does not give monotonic reads (your own view can still jitter backward on others' data), and monotonic reads does not give read-your-writes (your first read may be stale forever, consistently so). You compose them per feature, which is why a mature system serves billing reads and feed reads from the same database with different rules.
+
+## Real-World Engineering Context
+
+- **DNS** is the classic eventually consistent system everyone has used: updates propagate with a time-to-live, and resolvers may serve stale records for a while — usually harmless, occasionally maddening.
+- **Cassandra and DynamoDB** expose tunable consistency: per-request `QUORUM`/`LOCAL_QUORUM` or `strongly consistent` reads versus `ONE`/`eventually consistent` reads — the "who pays" decision as an API parameter, with latency and availability differing accordingly.
+- **PostgreSQL synchronous replication** with `synchronous_commit=on` gives read-your-writes behavior for standbys that acknowledge in sync — at the write-latency cost computed in the [first lesson](/courses/data-intensive-applications/05-replication/single-leader-replication).
+- **Session-sticky routing** in web application stacks (nginx session persistence, application-level session affinity) is monotonic reads implemented in the load balancer rather than the database.
+- **Cross-region read replicas** (AWS Aurora global database, Azure SQL geo-replicas, PlanetScale read regions) surface the cross-device, cross-region complications: replicas are typically seconds behind, so product engineering must decide which reads follow the region's leader.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Reading 'eventual consistency' as 'usually consistent'">
+The word "eventually" is deliberately vague: it is a liveness property — replicas *converge* if you stop writing — with no bound on how far a follower may fall behind in the meantime. Under load or network faults, "eventually" can be minutes. Design against the lag distribution's tail, not its average.
+</Warning>
+
+<Warning title="Pretending asynchronous replication is synchronous">
+The classic shipping bug: the application acknowledges a write, then immediately reads from a random follower, and works fine in the office — where lag is 20 ms. The same code at 3 a.m. under a replication backlog returns stale data. If the flow needs read-your-writes, implement it explicitly (leader read, timestamp guard) — never assume it.
+</Warning>
+
+<Warning title="Solving lag with sleep()">
+"Write, then wait 500 ms, then read the follower" bakes the *observed* lag into your correctness argument. It breaks the moment lag exceeds the sleep, wastes a round trip in the happy path, and does not compose with retries. Guarantee the property (timestamp/position check) instead of guessing the delay.
+</Warning>
+
+## Failure Scenarios
+
+- **Lag spike during a bulk backfill:** a batch import floods the leader; followers fall minutes behind; every read-your-writes heuristic with a fixed window fails simultaneously. Detection: lag percentile alerts; mitigation: throttle bulk writes, route self-reads to the leader during backfills, or pause backfills when lag crosses the threshold.
+- **Replica promoted during lag degradation:** the [failover lesson](/courses/data-intensive-applications/05-replication/failover-and-node-outages) meets this one — a lagging follower promoted to leader converts temporary staleness into permanent write loss.
+- **Sticky routing meets replica failure:** a user's pinned replica dies; the user's next read lands on a replica with different lag, and monotonicity is broken exactly during an incident. Mitigation: on reroute, prefer a replica at least as caught-up as the one the user last read from, using the recorded log position.
+- **Clock skew in timestamp-based guards:** if read-your-writes compares wall-clock timestamps across machines, a 500 ms clock skew makes the guard silently weaker or stronger than intended. Use logical timestamps (log positions) or correctly configured NTP — and see the [unreliable clocks lesson](/courses/data-intensive-applications/08-troubles-of-distributed-systems/unreliable-clocks) before trusting clocks at all.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A user reports: 'I posted a comment and saw it appear, but when I refreshed the page two seconds later it was gone.' The system uses one leader and several asynchronous followers, with a load balancer that routes each read to a random replica. Which guarantee is violated, and what is the standard fix?"
+  options={["Read-your-writes; route the user's own reads to the leader", "Monotonic reads; pin each user's reads to one replica", "Consistent prefix reads; keep causal writes on one shard", "Linearizability; enable synchronous replication to all followers"]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer &amp; Reasoning">
+    <p><strong>Option B.</strong> The key detail is the *second* observation being older than the first: the comment appeared (a fresh replica served it) and then disappeared (a more lagged replica served the refresh). Time moving backward within one user's read sequence is exactly the non-monotonic-reads anomaly, and the standard fix is sticky routing — each user reads from one replica (for example by user-ID hash) so their view can only move forward.</p>
+    <p>Why not read-your-writes? That guarantee protects the user seeing <em>their own just-written data</em>; here the user <em>did</em> see it on the first read. The regression on refresh is the monotonicity break. Full linearizability (option D) would fix it too — but at the cost of abandoning follower read scaling, which is the entire point of the architecture.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="An image-sharing app shows a user their own photo gallery from the nearest regional replica, and lets them delete photos. Users on two devices (laptop and phone) complain that deleted photos sometimes reappear — for up to a minute on the phone, even after the laptop's view is clean. Explain the anomaly using the guarantees from this lesson, and design a fix that keeps read scaling for other users' galleries."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Anomaly:</strong> the delete was acknowledged by the leader, but the phone is reading a regional replica that lags behind, so it still shows the pre-delete state. That is a read-your-writes violation, made harder by being <em>cross-device</em>: the write happened in one session (laptop) and the stale read happened in another (phone). Each device's local 'just wrote' state is useless — the phone never wrote anything, so it has no local timestamp to compare against.</p>
+    <p><strong>Fix:</strong> centralize the write-position metadata. When the leader acknowledges the delete, it returns the write's log position, which the service records centrally for that user (for example, a small 'last write position' record). Any read of the user's own gallery — from any device — carries the user ID; the serving replica must have applied at least that recorded position, or the read is retried on a sufficiently caught-up replica (or the leader). Other users' galleries keep reading from any replica, preserving read scaling where staleness is harmless.</p>
+    <p><strong>Residual cost:</strong> own-gallery reads now require a position check and occasional fallback to the leader; during regional lag spikes, more own-gallery reads land on the leader, so the leader needs headroom. That is the price of the guarantee — and far cheaper than strong consistency for <em>every</em> read.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+## Key Takeaways
+
+<KeyTakeaways
+  points={[
+    "Asynchronous followers make a database eventually consistent: replicas converge if writes stop, but nothing bounds how far a follower can fall behind — seconds in normal operation, minutes under load or network trouble.",
+    "Read-your-writes (read-after-write) guarantees users see their own submitted updates; implement it with leader reads for own-data, post-write time windows, or client-remembered logical timestamps — with extra work for cross-device sessions and cross-region routing.",
+    "Monotonic reads guarantee one user never sees time move backward; implement with sticky per-user replica routing, and handle replica failure by rerouting to a replica at least as caught up.",
+    "Consistent prefix reads preserve causality in the observed order of writes; they come free from a single leader's ordering and require co-locating causal writes or explicit dependency tracking once ordering is distributed across shards.",
+    "The three guarantees are independent and composable per feature: pick which reads need which promise, rather than paying for strong consistency everywhere.",
+    "Decide explicitly who bears the cost of lag — application routing code, database-level strong consistency, or transactions — and never assume asynchronous replication behaves like synchronous."
+  ]}
+/>

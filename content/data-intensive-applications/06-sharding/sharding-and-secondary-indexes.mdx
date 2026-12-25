@@ -1,0 +1,291 @@
+---
+title: "Sharding and Secondary Indexes: Local versus Global"
+description: "Why secondary indexes do not map neatly onto shards: local (document-partitioned) indexes keep writes simple but force scatter-gather reads with tail-latency amplification, while global (term-partitioned) indexes make reads cheap at the price of write amplification and coordination."
+module: "06-sharding"
+order: 4
+difficulty: "advanced"
+readingTime: 17
+prerequisites: ["sharding-techniques", "secondary-and-multicolumn-indexes", "request-routing"]
+tags: ["sharding", "secondary-indexes", "scatter-gather", "global-index", "term-partitioned", "write-amplification"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why secondary indexes—unlike primary-key lookups—do not map neatly onto shards, and why every sharded database with indexes must choose between two placements.
+- Describe **local (document-partitioned) secondary indexes**: single-shard writes, but scatter-gather reads, and quantify their tail-latency amplification and scaling ceiling.
+- Describe **global (term-partitioned) secondary indexes**: single-shard postings-list reads, but multi-shard writes, write amplification, and the atomicity problem that forces either distributed transactions or asynchronous staleness.
+- Reason about real systems' choices (MongoDB, Cassandra, Elasticsearch versus CockroachDB, TiDB, DynamoDB) and match index placement to read/write ratios.
+
+## Introduction
+
+Everything so far in this module has quietly assumed one thing: the client knows the **partition key**. [Sharding Techniques](/courses/data-intensive-applications/06-sharding/sharding-techniques) placed records by key, [Rebalancing Partitions](/courses/data-intensive-applications/06-sharding/rebalancing-partitions) moved them as ranges or shards, and [Request Routing](/courses/data-intensive-applications/06-sharding/request-routing) delivered a key to the right node. A lookup by primary key is a two-step computation: hash the key, find the shard, done.
+
+Secondary indexes break this assumption. A secondary index is an *inverted* mapping—from some attribute value back to record identifiers: all actions by user 123, all articles containing the word "hogwash", all cars whose color is red. The people querying by color have no idea which partition keys match, and neither does their client. As [Secondary and Multicolumn Indexes](/courses/data-intensive-applications/03-storage-and-retrieval/secondary-and-multicolumn-indexes) established, these indexes are the bread and butter of relational databases, common in document stores, and the entire point of search engines like Solr and Elasticsearch. Shard them badly, and either reads or writes pay a devastating price. This lesson is about the two coherent ways to make that choice—and the price tag each one carries.
+
+## The Problem Before the Solution
+
+You run a used-car marketplace with 10 million listings, sharded by listing ID across 100 shards (IDs 0–99,999 on shard 0, and so on). Product asks for a search box: "show me all red cars." There is no way to compute which shards hold red cars from the query—the shard function depends on the listing ID, and red cars are sprinkled everywhere.
+
+Your two obvious designs are opposites:
+
+1. **Each shard indexes its own records.** Shard 0 keeps a local list of "IDs of red cars that happen to live on shard 0," and shard 1 does the same for its residents. Writes stay local: adding a red car updates exactly one shard, whose local index picks it up automatically. But the search "all red cars" must be sent to *all 100 shards* and the results merged—because any shard might hold a matching car.
+2. **One global index of red-car IDs, sharded by color.** The index entry `color:red` lives on its own shard (say, index shard A, holding colors a–r), and it lists red-car IDs from *all* data shards. Now "all red cars" reads exactly one index shard. But adding a red car on data shard 0 must also update index shard A—two shards, one logical write.
+
+Neither design dominates. The first optimizes writes and punishes reads; the second optimizes reads and punishes writes. The rest of this lesson is a careful audit of exactly how much punishment, in which direction.
+
+## First-Principles Explanation
+
+### Local (document-partitioned) indexes
+
+Each shard maintains its own secondary indexes covering *only the records it stores*. The database handles this automatically: whenever a red car is written to data shard 0, shard 0 appends the car's ID to the postings list for `color:red` in its own index. The write touches one shard and one shard only—which is why this scheme is also called a **local index**, or, in information-retrieval terminology, a **document-partitioned index** (the index is partitioned the same way the documents are).
+
+The write path is everything you want: no cross-shard coordination, no distributed transactions, no ordering questions. If the write to the data and its local index must be atomic, it is a single-node transaction on that shard—cheap and well understood.
+
+The read path is where it hurts. A query that does not know the partition key in advance must go to **every shard** and combine the results, because matching records may be scattered anywhere. This pattern is called **scatter-gather**. Three distinct costs:
+
+1. **Query cost scales with the cluster, not the result.** Searching for red cars costs 100 shard queries whether the answer contains 10 listings or 100,000. Adding shards increases your *storage* capacity but not your *query* throughput for secondary-index queries—every shard processes every query anyway. Scatter-gather caps the read-scaling benefit of sharding.
+2. **Tail-latency amplification.** Even querying all shards in parallel, your response time is the *slowest* of 100 shard responses. If each shard has a 1% chance of a 200 ms hiccup (GC pause, disk flush, network blip), almost two-thirds of your queries will include at least one slow shard. We compute this below—the arithmetic is sobering.
+3. **No partial results.** If one shard is down or slow, the query either blocks on it or returns incomplete results with a disclaimer—"all red cars, except the ones we cannot currently see"—which for search UIs is often a lie by omission.
+
+Mitigations exist and are widely used: structure the partition key so the most common secondary-index queries carry it (all queries for a user's data include that user's ID), route scatter-gather queries to only *one replica* of each shard in parallel, and use aggressive per-shard timeouts with result disclaimers. But the fundamental shape—read cost proportional to shard count—cannot be engineered away inside a local-index scheme.
+
+### Global (term-partitioned) indexes
+
+The alternative builds one index covering data from *all* shards, partitioned by the indexed value—the **term**. (`color:red` is a term; in full-text search the terms are the words in the document.) The global index must itself be sharded—it cannot live on one node without becoming the bottleneck that sharding was supposed to eliminate—but it can be sharded *differently* from the primary data: colors a–r on index shard 0, s–z on index shard 1; car makes a–f on one shard, h–z on another. Terms can be assigned by range (supporting range scans over the indexed value, like prices) or by hash (spreading load more evenly).
+
+Now the read path is beautiful. "All red cars" computes the term's shard, reads *one* postings list, and has the complete ID set. Multi-condition queries (`color = red AND make = honda`) read the two terms' postings lists and intersect them—a shuffle of IDs between at most a couple of index shards, fast when the lists are short. Fetching the actual car records still means reading from whichever data shards hold those IDs, but the *search* itself is single-shard.
+
+The write path is where the debt accrues. A single document write now touches **multiple shards**: the data shard holding the record, plus every index shard holding any of the document's indexed terms. Three consequences:
+
+1. **Write amplification.** A document with 20 indexed attributes may fan out to 20 different index shards. One logical write becomes 21 physical writes, each adding network round trips and failure surface.
+2. **The atomicity problem.** What if the data write succeeds and the index write fails—or the other way around? The index and the data disagree, and search results silently lie (a car indexed as red that is actually blue, or a deleted car still appearing). The clean fix is a **distributed transaction** spanning the data shard and all affected index shards—the machinery of [Module 7](/courses/data-intensive-applications/07-transactions-and-isolation/transactions-and-acid-meaning), which is slower than single-node transactions and not supported by every sharded store.
+3. **The pragmatic fix: asynchrony.** Most systems that ship global indexes update them **asynchronously**: the write returns once the data shard is durable, and index shards catch up in the background. The consequence is *stale search results*—the write you just made may not be reflected in the index for a moment. This is replication lag transplanted onto indexes (see [Replication Lag and Consistency Guarantees](/courses/data-intensive-applications/05-replication/replication-lag-and-consistency-guarantees)): acceptable for a marketplace search box ("your listing will appear in search within a second"), unacceptable for an authorization check ("show me all users with the admin flag").
+
+### Choosing between them
+
+The decision reduces to a workload audit:
+
+- **Which keys do queries carry?** If most secondary-index queries can be redesigned to include a partition key (per-user, per-tenant), you may not need a global index at all—the query hits one shard.
+- **What is the read/write ratio on the indexed attribute?** High read volume with modest writes favors a global index (pay per write, save on every read). Heavy writes with occasional analytical reads favor local indexes (keep writes single-shard, accept scatter-gather on the rare query).
+- **How long are the postings lists?** Global indexes shine when postings lists are short (rare values, intersected quickly). When a term's postings list runs into the millions, shipping it across the network for intersection becomes its own bottleneck.
+- **Can your system do distributed transactions—and do you want them on this path?** If not, a global index means committing to asynchronous staleness on search results.
+
+<Callout type="info" title="The same trade-off behind full-text search at scale">
+Search engines live this dilemma directly. Elasticsearch and SolrCloud shard documents and keep local per-shard inverted indexes: every query fans out to all shards ("query then fetch"). This is the scatter-gather design, chosen because indexing throughput and simplicity dominate—and it is why a slow shard in an Elasticsearch cluster drags every query's tail latency.
+</Callout>
+
+## Practical Worked Examples
+
+<Calculation title="Scatter-Gather Cost for 'All Red Cars'" summary="A single search on 100 shards costs 100 shard queries regardless of result size">
+Setup: 100 shards, each with a local color index.
+Query: color = red, expected total matches: about 2,000 of 10,000,000 listings.
+
+Local-index execution:
+  Queries sent: 100 (one per shard, in parallel).
+  Average matching listings per shard: 2,000 / 100 = 20.
+  Query cost is 100 shard lookups whether the answer is 20 listings or 2 million.
+
+Global-index execution (term-partitioned):
+  Queries sent: 1 (the index shard owning the term 'color:red').
+  Postings list of ~2,000 IDs read from one place.
+  Fetching full records then touches only the data shards holding those IDs.
+
+Scaling ceiling, local index: doubling shards to 200 doubles the per-query
+fan-out (200 shard queries), so adding shards grows storage capacity but
+NOT search query throughput. The global index's search cost stays at 1
+shard query regardless of cluster size.
+</Calculation>
+
+<Calculation title="Tail-Latency Amplification of Scatter-Gather" summary="With a 1 percent slow-shard rate, querying 100 shards makes slowness the norm">
+Per-shard probability of a slow response (GC pause, flush, blip): 1%.
+Slow response latency: 200 ms; normal: 5 ms; shards queried in parallel: 100.
+
+Probability a given shard answers normally: 0.99.
+Probability all 100 shards answer normally: 0.99^100.
+  0.99^100 = e^(100 x ln 0.99) = e^(-1.005), about 0.366.
+Probability at least one shard is slow: 1 - 0.366 = 0.634, about 63%.
+
+So while a single-shard query hits the 200 ms tail only 1% of the time,
+the scatter-gather query exceeds 200 ms on about 63% of requests—
+the p99 of one shard becomes roughly the median of the fan-out query.
+The same math at 10 shards: 1 - 0.99^10 = 1 - 0.904, about 9.6%—
+fan-out turns rare tails into routine costs.
+</Calculation>
+
+<WorkedExample title="Write Amplification of a Global Index, Concretely">
+A marketplace listing carries 8 indexed attributes (color, make, model, year, price range, city, fuel type, body type). A new listing is written to data shard 0. With a global term-partitioned index, the 8 terms hash or range onto, say, 6 distinct index shards. The single logical write becomes: 1 data-shard write + 6 index-shard postings-list appends = 7 physical writes, and the write is only atomic if either (a) all 7 participate in a distributed transaction, or (b) the system accepts that the listing is searchable by some attributes seconds before others. Under 10,000 listing writes per second across the cluster, the index tiers absorb roughly 6 x 10,000 = 60,000 postings updates per second—write amplification is a capacity line item, not a footnote.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Designing search for the used-car marketplace, from requirements to index placement:
+
+1. **Inventory query patterns.** Eighty percent of searches filter by color, make, and price; none of them know the listing ID. A small fraction of queries are per-seller ("show this dealer's inventory")—these carry a natural partition key.
+2. **Shard the primary data by listing ID** (or by dealer for the per-dealer queries' benefit—but then listing-ID lookups scatter; choose by the dominant query).
+3. **Audit read/write ratio.** Listings are written once and updated rarely; searches vastly outnumber writes. The ratio favors a global index for the color/make search path.
+4. **Choose term-partitioned global indexes** for `color`, `make`, and `city`—hash-partitioned by term for even load. Accept asynchronous index updates: a listing becomes searchable within about a second.
+5. **Keep a local index for per-dealer queries**, because those queries carry the partition key and get single-shard execution for free.
+6. **Handle intersection queries.** `color = red AND make = honda` reads two postings lists and intersects client-side or in the routing tier; for the marketplace's list sizes, this stays fast.
+7. **Monitor the two failure surfaces.** Index lag (write visible in data, missing from search) and postings-list skew (a hot term like `color:white` concentrating load on one index shard)—both need metrics before launch.
+
+<ArchitectureDiagram
+  title="Local versus global secondary index for the same query"
+  caption="A local index answers 'all red cars' by querying every data shard and merging; a global term-partitioned index answers it from one index shard, at the cost of multi-shard writes."
+  chart={`
+flowchart TB
+  Q["Query: all red cars"] --> LG["Local index design"]
+  Q --> GB["Global index design"]
+  subgraph L["Local (document-partitioned)"]
+    LG --> S0["Data shard 0: local red IDs"]
+    LG --> S1["Data shard 1: local red IDs"]
+    LG --> S2["Data shard 2: local red IDs"]
+    LG --> S3["Data shard ...99: local red IDs"]
+    S0 & S1 & S2 & S3 --> MG["Merge results - 100 shard queries"]
+  end
+  subgraph G["Global (term-partitioned)"]
+    GB --> IX["Index shard owning term color:red: complete ID list from all data shards"]
+    IX --> FR["Fetch records from the few data shards holding those IDs"]
+    W["Write a red car to data shard 0"] -.->|"also updates"| IX
+  end
+`}
+/>
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="Index placement moves the cost between the write path and the read path; you choose which path you are optimizing."
+  headers={["Dimension", "Local (document-partitioned) index", "Global (term-partitioned) index"]}
+  rows={[
+    ["Write path", "Single shard; no coordination; atomic with the data write", "Multiple shards per write; write amplification; distributed transaction or asynchronous updates"],
+    ["Read path", "Scatter-gather to all shards; merge; tail-latency amplification", "Single index shard per term; efficient intersections for multi-term queries"],
+    ["Consistency", "Index always in sync with its shard's data", "Atomicity requires distributed transactions; async updates mean briefly stale search results"],
+    ["Scaling", "Storage scales; secondary-index query throughput does not (every shard sees every query)", "Search throughput scales; postings-list shipping and hot terms can bottleneck"],
+    ["Failure surface", "One slow or dead shard degrades or blocks every search", "Index shard for a term is a hotspot for that term; lag between data and index"],
+    ["Best fit", "Write-heavy workloads, queries that carry the partition key, systems without distributed transactions", "Read-heavy search workloads, short postings lists, systems that can tolerate or transact across shards"],
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Local indexes (verified):** MongoDB, Riak, Cassandra, Elasticsearch, SolrCloud, and VoltDB all maintain secondary indexes per shard. Elasticsearch and SolrCloud are the clearest demonstrations: their inverted indexes are local to each shard, every search fans out to all shards, and cluster tail latency is dominated by the slowest shard.
+- **Global indexes (verified):** CockroachDB, TiDB, and YugabyteDB implement global (term-partitioned-style) secondary indexes backed by distributed transactions across their sharded data. Amazon DynamoDB supports both local and global secondary indexes, and documents that its global indexes update asynchronously—reads from a global index "may not reflect" just-completed writes, usually catching up within a fraction of a second.
+- **The historical lineage (verified):** Oracle's data warehouse lets administrators choose between local and global index partitioning; Riak added search as a term-partitioned index feature on top of its document-partitioned key space—both schemes coexisting in one product.
+- **Hypothetical teaching note:** many key-value stores (HBase among them) simply refuse secondary indexes rather than pay either price, pushing the indexing problem to external systems—often a search cluster or a batch-maintained index—which is exactly how Elasticsearch ends up alongside so many OLTP stores in real deployments.
+
+## Code Example
+
+Sketching both read paths against a 100-shard marketplace:
+
+```ts
+interface Shard { searchLocal(term: string): Promise<string[]>; }
+interface GlobalIndexShard { postings(term: string): Promise<string[]>; }
+interface DataShard { get(id: string): Promise<Record>; }
+
+// LOCAL index: scatter to all shards, gather and merge.
+async function searchLocal(shards: Shard[], term: string): Promise<string[]> {
+  const results = await Promise.all(shards.map((s) => s.searchLocal(term)));
+  return results.flat(); // 100 shard queries, response = slowest shard
+}
+
+// GLOBAL index: one postings-list read, then fetch records by ID.
+async function searchGlobal(
+  index: GlobalIndexShard,       // the shard owning the term
+  dataShards: Map<number, DataShard>,
+  shardOfId: (id: string) => number,
+  term: string,
+): Promise<Record[]> {
+  const ids = await index.postings(term);       // 1 index shard query
+  const grouped = new Map<number, string[]>();
+  for (const id of ids) {
+    const s = shardOfId(id);
+    grouped.set(s, [...(grouped.get(s) ?? []), id]);
+  }
+  const batches = await Promise.all(
+    [...grouped].map(([s, idsOnShard]) => dataShards.get(s)!.get(idsOnShard.join(",")) as never),
+  );
+  return batches.flat(); // touches only data shards that actually hold matches
+}
+```
+
+Inputs are the term and the cluster topology; outputs are matching IDs or records. Limitations: `searchLocal` has no timeout policy (real systems set per-shard deadlines and decide between blocking and disclaimer-labeled partial results), and `searchGlobal` assumes the postings list fits comfortably in one response—systems split long postings lists into pages.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming a global index is always 'more scalable'">
+A global index trades a read fan-out for a write fan-out. On a write-heavy workload, six index-shard updates per record plus an asynchronous catch-up pipeline can cost more—and fail more visibly—than the scatter-gather it replaced. The choice is a workload audit, not an upgrade.
+</Warning>
+
+<Warning title="Rolling your own secondary index in application code">
+If your store is key-value only, maintaining an index from application code (write the record, then update the index mapping) means you own the atomicity problem. A crash between the two writes leaves the index lying about the data—exactly the multi-object consistency problem covered in [Module 7](/courses/data-intensive-applications/07-transactions-and-isolation/weak-isolation-and-read-committed). Prefer database-managed indexes or a durable outbox pattern.
+</Warning>
+
+- **Accepting stale search results where they are intolerable.** Asynchronous global-index updates are fine for marketplace search and unacceptable for permission checks. The staleness is a *correctness* decision, not merely a tuning knob.
+- **Ignoring postings-list skew in global indexes.** If one term is enormously hot (the white cars, the top brand), its index shard becomes a hot shard—the very problem [Sharding Techniques](/courses/data-intensive-applications/06-sharding/sharding-techniques) worked to eliminate—unless terms are hash-distributed and hot terms get special treatment.
+- **Forgetting that scatter-gather caps read scaling.** Teams add shards to fix latency and discover that secondary-index query time *worsens* (more shards to fan out to) even as storage scales. The ceiling is structural, not incidental.
+
+## Failure Scenarios
+
+1. **The lying index.** A marketplace deletes or updates a listing, but the asynchronous global-index update fails silently for one term. Search shows a car that was sold, at its old price. Detection: periodic reconciliation jobs sampling data shards against index shards; user reports. Recovery: rebuild the affected postings list from the data shards; add dead-letter queues to the index-update pipeline so failures surface instead of vanishing.
+2. **The slow-shard tail.** One of 100 Elasticsearch-style shards enters a GC-death spiral; every search across the cluster now takes seconds because scatter-gather waits for it. Detection: per-shard latency dashboards and fan-out query timing histograms. Recovery: per-shard timeouts with partial-result disclaimers, replica-aware routing (try another replica of the slow shard), and isolating the sick node—bringing the rebalancing caution of [Rebalancing Partitions](/courses/data-intensive-applications/06-sharding/rebalancing-partitions) to the search tier.
+3. **The distributed-transaction bottleneck.** A strongly consistent global index requires every write to commit across the data shard and all term shards. Under load, the slowest participant sets the latency, and lock contention on hot terms (every red-car write touching the same index shard) serializes writes. Detection: transaction participant latency metrics. Recovery: batch index updates, relax to asynchronous updates where the product tolerates staleness, or re-key hot terms (salting, from [Sharding Techniques](/courses/data-intensive-applications/06-sharding/sharding-techniques), applies to index terms too).
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A sharded product catalog uses local (document-partitioned) secondary indexes. The team doubles the number of shards from 50 to 100 to handle growth. What happens to the latency profile of the query 'all products in the shoes category'?"
+  options={[
+    "It improves, because each shard now has half as much data to search",
+    "Median latency may improve slightly, but the fan-out to 100 shards amplifies tail latency: the query's response time is the slowest of 100 shard responses, so rare per-shard hiccups become common query-level stalls",
+    "It is unchanged, because the query result set is the same size",
+    "It becomes single-shard, because the query now matches fewer products per shard",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>A local index means the category query must be broadcast to every shard and the answers merged; doubling shards doubles the fan-out. Each shard does search a smaller index (helping the median a little), but scatter-gather's response time is the <em>maximum</em> over all shard responses. With a 1% slow-shard rate, the probability at least one of 50 shards is slow is about 1 - 0.99^50 = 39%, and at 100 shards it is 1 - 0.99^100 = 63%—a per-shard p99 event becomes a routine query-level event. Answer D inverts the design: a query without the partition key never becomes single-shard by adding shards.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You are designing two features on a 50-shard store: (1) a user-facing search over product listings filtered by brand, price, and city—reads outnumber writes 100 to 1; (2) a security-critical lookup 'all users with the admin flag', executed on every privileged API call and required to never return stale results. Choose an index placement for each and justify it."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Product search — global (term-partitioned) index, updated asynchronously.</strong> The read/write ratio is 100:1, so paying multi-shard write amplification once per write to save a 50-shard fan-out on every read is a clear win. Postings lists for brand/city terms are short enough to intersect cheaply. Asynchronous index updates are acceptable here: a listing appearing in search a second after it was posted matches user expectations.</p>
+    <p><strong>Admin-flag lookup — local index or no secondary index at all.</strong> 'Never stale' rules out the global index's usual asynchronous catch-up, and a synchronous global index would put a distributed transaction on every admin-grant write plus a cross-shard dependency on every privileged call. Instead, partition users by user ID and serve the flag from the user's own record at authentication time (the check naturally carries the partition key), or use a small local index per shard with the flag also replicated into an authorization cache. Correctness beats elegance here: the query is rare enough that its cost model is irrelevant.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="advanced"
+  prompt="A sharded documents store writes 5,000 documents per second; each document has 10 indexed terms that hash onto an average of 7 distinct global-index shards. Compute the total postings updates per second, explain why this write path needs either a distributed transaction or asynchronous updates, and state the user-visible consequence of the asynchronous choice."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Volume:</strong> 5,000 documents/second x 7 index shards touched per document = 35,000 postings updates per second, plus the 5,000 data writes themselves—a 7x write amplification on the index tiers, which must be provisioned for 35,000 updates/second, not 5,000.</p>
+    <p><strong>Why coordination is unavoidable:</strong> each write now spans 1 data shard and 7 index shards. Without a distributed transaction, a failure partway through (data written, index update lost) leaves the index disagreeing with the data—search results that omit or hallucinate documents. A distributed transaction makes all 8 writes commit or abort together, at the cost of single-write latency and cross-shard lock coordination.</p>
+    <p><strong>Asynchronous consequence:</strong> if the system instead commits the data write and lets index shards catch up in the background, there is a window—typically a fraction of a second—during which a freshly written document is durable but not yet findable by its indexed terms. For search UIs that is acceptable; for any consumer that treats the index as ground truth, it is a correctness violation and the distributed transaction (or a synchronous index path) is mandatory.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Secondary indexes invert the lookup direction—from attribute value to record ID—so queries by index cannot compute the shard from the key; every sharded database with secondary indexes must choose between local and global placement.",
+    "Local (document-partitioned) indexes keep writes single-shard and atomic with the data, but queries without a partition key scatter-gather to every shard: read cost scales with shard count, and tail-latency amplification turns a 1% per-shard slow rate into ~63% slow queries at 100 shards.",
+    "Scatter-gather caps read scaling: adding shards grows storage capacity but not secondary-index query throughput, because every shard processes every query.",
+    "Global (term-partitioned) indexes shard the index by the indexed value, so a term's postings list is read from one shard—but a single write fans out to every index shard holding any of its terms (write amplification).",
+    "The global-index write path forces a choice: distributed transactions across data and index shards (correct but slow and contention-prone), or asynchronous updates (fast but briefly stale searches)—DynamoDB's global indexes are the canonical documented example of the asynchronous choice.",
+    "Real systems line up on both sides: MongoDB, Cassandra, Elasticsearch, SolrCloud, and VoltDB use local indexes; CockroachDB, TiDB, and YugabyteDB ship global indexes with distributed transactions; DynamoDB offers both; HBase-family key-value stores avoid secondary indexes entirely and delegate them to external search clusters.",
+  ]}
+/>

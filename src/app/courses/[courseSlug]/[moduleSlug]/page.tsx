@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowRight, ChevronRight, Clock } from "lucide-react";
+import { ArrowRight } from "lucide-react";
+import { LessonList } from "@/components/course/lesson-list";
+import { ModuleIcon } from "@/components/course/module-meta";
 import {
   getAllCourses,
   getModuleBySlug,
@@ -8,8 +10,6 @@ import {
   getNavModules,
 } from "@/lib/curriculum";
 import { renderMdxContent } from "@/lib/mdx";
-import { LessonCompletionIndicator } from "@/components/course/module-progress-badge";
-import { capitalize } from "@/lib/utils";
 
 export function generateStaticParams() {
   return getAllCourses().flatMap((course) =>
@@ -53,112 +53,52 @@ export default async function ModulePage({
   const firstLesson = mod.lessonsMeta[0] ?? null;
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-8 sm:px-8 sm:py-10">
-      <nav
-        aria-label="Breadcrumb"
-        className="mb-6 flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400"
-      >
-        <Link
-          href="/"
-          className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
-        >
-          Curriculum
-        </Link>
-        <ChevronRight className="h-3.5 w-3.5" />
-        <Link
-          href={`/courses/${courseSlug}`}
-          className="hover:text-zinc-900 focus-visible:outline-2 focus-visible:outline-blue-600 dark:hover:text-zinc-100"
-        >
-          {course.title}
-        </Link>
-        <ChevronRight className="h-3.5 w-3.5" />
-        <span className="font-medium text-zinc-900 dark:text-zinc-100">
-          Module {String(mod.order).padStart(2, "0")}: {mod.title}
-        </span>
-      </nav>
-
-      <header className="space-y-4 border-b border-zinc-200 pb-8 dark:border-zinc-800">
-        <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-blue-600 dark:text-blue-400">
-          <span>MODULE {String(mod.order).padStart(2, "0")}</span>
-          <span className="text-zinc-300 dark:text-zinc-700">·</span>
-          <span className="text-zinc-500 dark:text-zinc-400">
-            {mod.lessonsMeta.length} lessons · ~{mod.estimatedHours}h
+    <div className="mx-auto max-w-4xl px-5 pb-20 pt-10 sm:px-8 sm:pt-14">
+      <header className="enter">
+        <div className="flex items-center gap-5">
+          <span className="flex size-12 shrink-0 items-center justify-center rounded-full bg-raised text-accent ring-1 ring-line">
+            <ModuleIcon slug={mod.slug} className="size-5" />
           </span>
+          <span aria-hidden="true" className="h-9 w-px shrink-0 bg-line" />
+          <h1 className="font-display text-2xl text-balance text-fg sm:text-[32px] sm:leading-tight">
+            {mod.title}
+          </h1>
         </div>
-        <h1 className="text-3xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
-          {mod.title}
-        </h1>
-        <p className="text-base leading-relaxed text-zinc-600 dark:text-zinc-400">
+        <p className="mt-6 max-w-2xl text-base leading-relaxed text-pretty text-soft">
           {mod.description}
         </p>
-        {firstLesson ? (
-          <div className="pt-1">
-            <Link
-              href={firstLesson.href}
-              className="inline-flex items-center gap-2 rounded-lg bg-zinc-950 px-4 py-2 text-sm font-medium text-white transition hover:bg-zinc-800 focus-visible:outline-2 focus-visible:outline-blue-600 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
-            >
-              <span>Start Module: {firstLesson.title}</span>
-              <ArrowRight className="h-4 w-4" />
+        <div className="mt-6 flex flex-wrap items-center gap-x-5 gap-y-3">
+          {firstLesson ? (
+            <Link href={firstLesson.href} className="btn-primary">
+              Start module
+              <ArrowRight className="size-4" />
             </Link>
-          </div>
-        ) : null}
+          ) : null}
+          <span className="text-sm text-muted">
+            Module {mod.order}, {mod.lessonsMeta.length} lessons, about{" "}
+            {mod.estimatedHours} hours
+          </span>
+        </div>
       </header>
 
+      <section aria-label="Lessons in this module" className="enter enter-delay-1 mt-12">
+        <LessonList
+          lessons={mod.lessonsMeta.map((lesson) => ({
+            id: `${courseSlug}/${mod.slug}/${lesson.slug}`,
+            href: lesson.href,
+            title: lesson.title,
+            description: lesson.description,
+            difficulty: lesson.difficulty,
+            readingTime: lesson.readingTime,
+          }))}
+        />
+      </section>
+
       {renderedOverview ? (
-        <div className="lesson-prose mt-8 border-b border-zinc-200 pb-8 dark:border-zinc-800">
+        <div className="lesson-prose mt-12 max-w-[760px]">
           {renderedOverview}
         </div>
       ) : null}
-
-      <section aria-labelledby="module-lessons-heading" className="mt-8">
-        <h2
-          id="module-lessons-heading"
-          className="mb-4 text-lg font-semibold tracking-tight text-zinc-950 dark:text-zinc-50"
-        >
-          Lessons in this module
-        </h2>
-
-        <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl border border-zinc-200 bg-white dark:divide-zinc-800 dark:border-zinc-800 dark:bg-zinc-950">
-          {mod.lessonsMeta.map((lesson, idx) => (
-            <Link
-              key={lesson.slug}
-              href={lesson.href}
-              className="flex items-start justify-between gap-4 p-4 transition hover:bg-zinc-50 focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-blue-600 dark:hover:bg-zinc-900/50"
-            >
-              <div className="flex min-w-0 items-start gap-3">
-                <div className="mt-1">
-                  <LessonCompletionIndicator
-                    lessonId={`${courseSlug}/${mod.slug}/${lesson.slug}`}
-                  />
-                </div>
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs text-zinc-400">
-                      {String(idx + 1).padStart(2, "0")}
-                    </span>
-                    <span className="text-sm font-semibold text-zinc-950 dark:text-zinc-50">
-                      {lesson.title}
-                    </span>
-                  </div>
-                  <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                    {lesson.description}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex shrink-0 items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
-                <span className="hidden rounded border border-zinc-200 px-2 py-0.5 sm:inline dark:border-zinc-800">
-                  {capitalize(lesson.difficulty)}
-                </span>
-                <span className="inline-flex items-center gap-1 font-mono">
-                  <Clock className="h-3 w-3" />
-                  {lesson.readingTime}m
-                </span>
-              </div>
-            </Link>
-          ))}
-        </div>
-      </section>
     </div>
   );
 }

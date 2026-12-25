@@ -1,0 +1,290 @@
+---
+title: "MapReduce Internals: The Shuffle, Skew, and Fault Tolerance"
+description: "Go inside the MapReduce shuffle - partition files, spill-and-merge sorting, and reducer fetching - then learn why hot keys and the celebrity record break it, how skewed joins and two-stage aggregation spread the load, and how task-level retry, speculative execution, and job-level recovery differ."
+module: "10-batch-processing"
+order: 2
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["batch-processing-foundations", "sharding-techniques", "network-faults-and-partial-failures"]
+tags: ["mapreduce", "shuffle", "skew", "hot-keys", "speculative-execution", "fault-tolerance", "throughput", "yarn"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Describe the shuffle machinery in detail: per-reducer partition files, in-memory sorted buffers spilled to disk, and the reducers' merge of sorted runs fetched from every mapper.
+- Explain why skewed workloads — a celebrity's user ID accumulating millions of records — can make one reducer dominate a job's runtime, and apply the standard mitigations: hot-key spreading with replicated inputs, metadata-driven map-side joins for hot keys, and two-stage aggregation for grouping.
+- Distinguish task-level recovery (retry one task, keep the job) from job-level recovery (abort and rerun everything), and explain when each is the right trade.
+- Explain speculative execution: why frameworks run duplicate copies of straggler tasks, why that is only safe for deterministic code, and how it relates to preemption on shared clusters.
+- Characterize batch processing as a throughput-optimized discipline in which latency is a non-goal, and connect that to the design decisions that follow from it.
+
+## Introduction
+
+The [previous lesson](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations) treated the shuffle as a black box: mappers emit key-value pairs, and somehow all pairs with the same key arrive at one reducer, sorted. This lesson opens that box, because what is inside determines most of MapReduce's real-world behavior — its performance, its failure modes, and the workarounds its ecosystem grew.
+
+Two ideas run through everything here. First, the shuffle is really a **distributed sorting algorithm**, and sorting is how a system with no indexes and no random access brings related records together: it is the join, the group-by, and the secondary sort, all at once. Second, MapReduce was designed for an environment in which **tasks die constantly** — not because the hardware is terrible, but because killing tasks is how a shared cluster reclaims resources. Its eager disk writes and task-level retries are not incidental implementation details; they are the direct consequence of that environment, and understanding them tells you exactly when the design fits your workload and when a dataflow engine fits better.
+
+## The Problem Before the Solution
+
+You run a nightly job over a social network's activity log: 1 billion records, joined and grouped by user ID with 1,000 reduce tasks. Average load: one million records per reducer. The job usually finishes in 25 minutes. One night it takes 9 hours, and the next night it takes 25 minutes again — same code, same input size. The cause: a single celebrity user went viral, and one reducer received 42 million records for that one key. Nothing crashed, no error was logged; 999 reducers finished in minutes and sat idle while the job — which is complete only when *all* tasks complete — waited on one straggler.
+
+Meanwhile, a different problem bites a colleague: a 10-hour, 4,000-task job failed at hour nine because one machine kernel-panicked. The scheduler restarted the *entire job* from scratch, and the team lost a night of compute. These two incidents — one about *imbalance*, one about *failure granularity* — are the two central engineering problems of this lesson.
+
+## First-Principles Explanation
+
+### Inside the Shuffle: Partition, Spill, Fetch, Merge
+
+Recall from [lesson 1](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations) that a MapReduce job's parallelism is sharding in disguise: map tasks are defined by input blocks, reduce tasks by a configurable count chosen by the job author. The shuffle is the bridge between the two shardings, and it runs in four stages:
+
+1. **Partition.** As the mapper emits each key-value pair, the framework computes `hash(key) mod R` (where `R` is the number of reduce tasks) and appends the pair to an in-memory buffer *for that reducer*. Every mapper maintains one such partition per reducer — with 1,000 reducers, each mapper is writing 1,000 logical partitions of its output. This is hash sharding, exactly as in the [sharding techniques lesson](/courses/data-intensive-applications/06-sharding/sharding-techniques): the key acts as the record's destination address, and equal keys hash to the same address no matter which mapper produced them.
+2. **Spill and sort.** The in-memory buffer fills up; when it does, its contents are sorted by key and written to the mapper's *local disk* as a sorted segment file — the same sort-spill cycle an LSM-tree storage engine uses ([log-structured storage](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines)). As segments accumulate, they are merged into larger sorted runs. When the mapper finishes, its many segments are merged into one sorted file per reducer on local disk. Note what the framework gained by sorting early: all of it is sequential I/O on small local files, the pattern disks handle best.
+3. **Fetch.** When a mapper completes, the scheduler notifies the reducers. Each reduce task connects to every mapper over HTTP and downloads the one partition file that belongs to it. With 1,000 mappers, each reducer fetches up to 1,000 files — the network cost of the shuffle is a full copy of the mapper output, spread across the cluster.
+4. **Merge.** The reducer now holds many sorted runs sharing one key range. It merges them into a single sorted stream — mergesort across machines — so that pairs with the same key are adjacent even though they originated on different machines. Only then is the reducer callback called, once per key, with an iterator over that key's values.
+
+Two refinements matter in practice. A **combiner** is an optional reducer-like function run on the mapper side over its sorted segments, pre-aggregating values before they ever cross the network — for a sum or a count, the mapper can emit partial results instead of millions of individual ones, cutting shuffle volume dramatically. And a **secondary sort** lets the job specify a sort order within each key, so (for example) the profile record arrives before all of a user's events, in timestamp order — which is what made the sort-merge join of lesson 1 so simple to write.
+
+<Callout type="info" title="Shuffle means sort, not randomize">
+The name is genuinely misleading: shuffling a deck of cards randomizes it, but the MapReduce shuffle *de-randomizes* the data — it is a distributed sort with a deterministic partitioning in front. There is no randomness anywhere, and the same input always produces the same reducer input. That determinism is what makes every fault tolerance mechanism in this lesson safe.
+</Callout>
+
+### Skew and Hot Keys: The Celebrity Problem
+
+The shuffle's promise — all records with the same key reach the same reducer — becomes a liability when the key distribution is not uniform. In a social network, a typical user generates a few hundred activity records; a celebrity generates millions. A single disproportionately loaded record is variously called a **hot key** or a *linchpin object*, and the resulting load imbalance is **skew** — the same phenomenon as the skewed workloads and hot spots we met in [sharding](/courses/data-intensive-applications/06-sharding/sharding-techniques) and in the system design course's [partitioning and hot keys](/courses/system-design/03-databases/partitioning-and-sharding) treatment. Hash partitioning guarantees a uniform spread of *keys*, not of *records*: one key with 42 million records lands, whole, on one reducer.
+
+The damage is amplified by the job model: a MapReduce job completes only when all its tasks complete, so downstream jobs in a workflow wait for the slowest reducer — one hot key can stretch a 25-minute job into hours, with 999 reducers idle.
+
+Several mitigations exist, each trading something:
+
+- **Spreading the hot key across reducers with replicated inputs.** Pig's skewed join first runs a sampling job to identify which keys are hot. In the join itself, records carrying a hot key are sent to one of several reducers chosen at random rather than by the key hash — so the hot key's work is split — while the *other* side of the join, the records that must meet it, are replicated to all of the reducers handling that key. You pay replication of one input to buy parallelism on the other. Crunch's sharded join is similar, but requires hot keys to be listed explicitly rather than sampled.
+- **Map-side joins for hot keys.** Hive's skewed join optimization takes the opposite route: hot keys are declared in table metadata and stored in separate files, and the join for those keys runs as a map-side (broadcast-style) join with no shuffle at all — [lesson 1](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations) covers why that is fast when one side is small.
+- **Two-stage aggregation for grouping.** When the problem is a group-by over a hot key rather than a join, split the aggregation into two jobs. The first-stage reducers group over a *randomly salted* key — each reducer aggregates a subset of the hot key's records into a compact partial result. A second job then combines the partials into the final value. The trick mirrors the salting techniques used against hot spots in partitioned databases: temporarily make the key space bigger and more uniform, then consolidate.
+
+### Fault Tolerance: Retrying Tasks, Not Jobs
+
+The second half of MapReduce's design is its answer to failure, and it rests on the contract from lesson 1: **inputs are immutable, outputs are regenerated, and everything is deterministic**. Given that, recovering from a dead task is simply: delete the failed task's partial output, and run it again — same code, same input, same result — on another machine. MapReduce keeps the execution of tasks independent precisely so that recovery can happen at the granularity of a *single task*.
+
+Why not just restart the whole job? Because for a job with thousands of tasks running for hours, the expected number of task failures *along the way* is high — restarting everything because one task died at hour nine of ten wastes the entire night. Conversely, an MPP analytic database, which runs queries for seconds or minutes, does abort and rerun the whole query when a node dies — the simplicity is worth it because the retry is cheap. Task-level versus job-level recovery is not a religious question; it follows from job duration:
+
+- **Short queries (seconds to minutes):** job-level recovery. Abort, resubmit. Overhead per failure is small, and you avoid paying task-tracking overhead in the common (failure-free) case.
+- **Long batch jobs (minutes to days, many tasks):** task-level recovery. The probability that *some* task fails during the job approaches one as the job grows; retrying just that task keeps the other 99.9% of the work.
+
+MapReduce's reputation for writing to disk eagerly is the same trade viewed from the I/O side: intermediate results land on local disk (and final output on HDFS) so that a retrying task can re-read exactly what it needs, even though this slows down the failure-free path. An MPP database instead keeps as much as possible in memory and pays for it with coarser recovery.
+
+### Why Tasks Die Often: Preemption, and Speculative Execution
+
+It is tempting to assume task-level recovery exists because commodity hardware fails often. The deeper reason is stranger: on a shared cluster, tasks are killed *on purpose*. Google's datacenters mix online production services and offline batch jobs on the same machines, with priorities and enforced resource allocations; when a higher-priority task needs resources, lower-priority tasks are **preempted** — terminated — to make room. Batch jobs run at low priority, cheaply, on whatever capacity is left over. At Google, a MapReduce task that runs for an hour has roughly a 5% risk of being preempted — an order of magnitude higher than the risk of hardware failure. Cloud spot instances (AWS spot, Azure spot, GCP preemptible VMs) are the commercial version of the same deal: cheap capacity that can vanish at any moment.
+
+If tasks can be killed arbitrarily, then even *successful* completion becomes probabilistic, and a job's runtime becomes dominated by its **stragglers** — tasks held back by a slow disk, a misconfigured machine, or contention from a neighbor. MapReduce's answer is **speculative execution**: when the job is nearly done, the scheduler notices tasks that are running unusually slowly compared to their peers and launches *duplicate copies* of them on other machines. The first copy — original or duplicate — to finish wins; the others are killed. You pay redundant compute (on machines that would otherwise idle while waiting for the straggler) to buy back tail latency of the job as a whole.
+
+<Warning title="Speculative execution demands deterministic reducers">
+Running the same task twice is only harmless if running it twice produces the same output. A deterministic reducer does; a reducer that stamps records with the current time, iterates a hash table in language-dependent order, or calls a random number generator without a fixed seed does not. If both copies of a nondeterministic task succeed, the job may publish output from one copy while downstream bookkeeping saw the other — or, in engines that recompute lost data, produce contradictions that are nearly impossible to reconcile. Fix nondeterminism (seeded pseudorandomness, stable iteration order, no wall-clock reads) before enabling speculative execution or any recomputation-based recovery.
+</Warning>
+
+### Throughput, Not Latency
+
+Stepping back, every design decision in this lesson — sort everything, spill to disk, replicate intermediate data, retry idempotent tasks, speculate against stragglers — optimizes a single objective: **total data processed per unit time per dollar**, on hardware shared with other workloads. The latency of any individual record is irrelevant; no user is waiting on record number four billion. That is what makes batch batch: it is the discipline of accepting a delay measured in hours (the nightly schedule) in exchange for throughput and cost efficiency that no interactive system can match, and for the freedom to re-run anything at will. When the delay budget shrinks from hours to seconds, the whole design stops fitting — that is the boundary where [stream processing](/courses/data-intensive-applications/11-stream-processing/stream-processing-fundamentals) (Module 11) begins.
+
+## Practical Worked Examples
+
+<Calculation title="The Celebrity Reducer, With and Without Spreading" summary="One hot key stretches a 25-minute job into hours; spreading it over 64 reducers restores the average">
+Nightly job: 1,000,000,000 activity records, grouped by user ID.
+1,000 reduce tasks, so the average reducer processes:
+  1,000,000,000 / 1,000 = 1,000,000 records
+Suppose average reducers finish in 12 minutes at that load.
+
+One celebrity user's account accumulates 42,000,000 records -
+all must reach ONE reducer, because they share one key:
+  42,000,000 / 1,000,000 = 42x the average load
+  42 x 12 min = 504 min = 8.4 hours for that reducer
+Job runtime is bounded by the slowest task:
+  ~8.4 hours instead of ~25 minutes, with 999 reducers idle.
+
+Mitigation - spread the hot key over 64 reducers (random assignment
+of its records, replicating the other join input to all 64):
+  42,000,000 / 64 = 656,250 records per reducer
+  656,250 / 1,000,000 = 0.656x the average load
+  0.656 x 12 min = ~7.9 minutes
+The job returns to its ~25-minute envelope. The cost: every record
+on the other side of the join for the hot key is copied 64 times.
+</Calculation>
+
+<Calculation title="Why Task-Level Recovery Must Exist: The Arithmetic of Many Tasks" summary="With preemption this frequent, a large job is more likely than not to lose a task">
+Google reported that a MapReduce task running for one hour has about a
+5% risk of being preempted for a higher-priority process. Approximate
+the per-task risk for a task that runs 10 minutes:
+  5% x (10 / 60) = 0.83% risk per task
+
+A job with 100 tasks, each running 10 minutes. Probability that a
+given task is NOT preempted: 1 - 0.0083 = 0.9917
+Probability that NONE of the 100 tasks is preempted:
+  0.9917^100 = e^(100 x ln(0.9917)) = e^(-0.835) = 0.434
+Probability that AT LEAST ONE task is preempted:
+  1 - 0.434 = 0.566, i.e. about 57%
+
+So more often than not, this modest job loses a task. If the only
+recovery were job-level restart, a majority of runs would restart
+from scratch. Task-level retry converts each such event from
+'lose the whole job' to 'redo 10 minutes of work'.
+</Calculation>
+
+<WorkedExample title="A Committer Cuts Shuffle Volume with a Combiner">
+A word-count-shaped job emits one `(word, 1)` pair per word occurrence from each map task. One map task processes 128 MB of text — say 20 million words, of which 8 million are common words like "the" and "of". Without a combiner, its entire 20 million pairs are spilled, copied over the network to reducers, and merged.
+
+With the reducer's summing function registered as a combiner, the mapper pre-aggregates its sorted segments: the 8 million occurrences of common words collapse to a few hundred `(word, count)` pairs locally, and only the distinct-word partial counts cross the network. Combiners are safe exactly when the aggregation is associative and commutative — sum and count qualify; average does not (average-of-averages is wrong, though sum-of-sums over count-of-counts reconstructs it). The lesson generalizes: the shuffle is the most expensive stage of most jobs, and reducing shuffle volume on the map side is the highest-leverage optimization available.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+The sequence below traces one shuffle end to end, including the failure handling around it.
+
+<ArchitectureDiagram
+  title="One Map Task's Journey Through the Shuffle"
+  caption="From in-memory buffer to spilled sorted segments to per-reducer partition files, fetched by reducers and merged into a single sorted stream."
+>
+```mermaid
+sequenceDiagram
+  participant Mapper as Map task (node A)
+  participant Buf as In-memory sorted buffer
+  participant Disk as Local disk on node A
+  participant R as Reduce task (node B)
+  Mapper->>Buf: emit key-value pairs
+  Buf->>Disk: buffer full: sort, spill segment file
+  Buf->>Buf: combiner pre-aggregates segments
+  Disk->>Disk: merge segments into one sorted file per reducer
+  Note over Mapper: task completes, scheduler notified
+  R->>Disk: fetch my partition file over HTTP
+  Note over R: repeat for every completed mapper
+  R->>R: merge sorted runs, same keys now adjacent
+  R->>R: reducer called once per key
+  Note over R: output written to distributed filesystem
+```
+</ArchitectureDiagram>
+
+1. **Buffer and spill.** The mapper's output accumulates in a memory buffer sorted by key; each spill writes a sorted segment to local disk, and a combiner can compact it. When a machine dies here, only this task is affected: the scheduler re-runs it elsewhere from the same input block.
+2. **Merge to partition files.** At task completion, segments are merged into one sorted file per reducer — the mapper has quietly performed most of the distributed sort already, on small local files with sequential I/O.
+3. **Fetch and merge.** Each reducer pulls its partition from every mapper and merge-sorts them. If a mapper's node dies *before* the reducer fetched its file, the reducer's copy fails; the framework simply re-runs the failed map task (its output is derivable from immutable input), and the reducer fetches again.
+4. **Reduce and publish.** The reducer streams one key at a time and writes output to the distributed filesystem. If it fails halfway, its partial output is discarded and the task re-runs — expensive but rare, and safe because the output is a whole-file replacement.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Recovery and execution strategies, and when each pays off."
+  headers={["Dimension", "Job-level recovery (MPP style)", "Task-level retry (MapReduce)", "Recompute from lineage (dataflow engines)"]}
+  rows={[
+    ["Unit of recovery", "Whole query or job", "One map or reduce task", "One lost partition, recomputed from ancestors"],
+    ["Retry cost on failure", "Entire job redone", "One task redone", "Recomputed chain of operators"],
+    ["Intermediate data placement", "In memory", "Local disk (map) and HDFS (between jobs)", "Memory or local disk, mostly"],
+    ["Failure-free speed", "Fastest (no bookkeeping)", "Slower (eager disk writes)", "Fast, memory-resident"],
+    ["Fits jobs of length", "Seconds to minutes", "Hours, thousands of tasks, preemptible capacity", "Long jobs, with determinism discipline"],
+    ["Determinism requirement", "Low", "Low (retry re-reads same input)", "Strict for clean recovery"]
+  ]}
+/>
+
+The last column previews the [next lesson](/courses/data-intensive-applications/10-batch-processing/dataflow-engines-and-high-level-apis): Spark and Flink keep intermediate state in memory and reconstruct lost data by re-executing the recorded lineage of operators — which is faster in the failure-free case but pushes determinism requirements onto your code. MapReduce sits at the other pole: slow and disk-bound, but nearly immune to arbitrary task death.
+
+## Real-World Engineering Context
+
+- **Verified — preemption at Google:** Google's published measurements put the risk of a one-hour MapReduce task being preempted at about 5% — an order of magnitude above hardware-failure rates — because batch tasks run as low-priority, reclaimable workloads on shared machines. This statistic is the strongest evidence that MapReduce's task-level, disk-eager design was driven by operational environment rather than raw hardware unreliability.
+- **Verified — speculative execution in Hadoop:** Hadoop MapReduce runs speculative copies of slow straggler tasks by default and takes the first completed copy — a direct response to the straggler problem on heterogeneous clusters. It is safe only because the framework assumes deterministic task output.
+- **Verified — skew handling in the ecosystem:** Pig's skewed join samples the data to find hot keys and spreads them over multiple reducers (replicating the other input); Hive's skewed join optimization takes declared hot keys from metadata and handles them with map-side joins; Crunch's sharded join takes an explicit hot-key list.
+- **Verified — spot capacity today:** AWS spot instances, Azure spot VMs, and GCP preemptible VMs give batch workloads the same economics Google's mixed datacenter exploited — deeply discounted compute that can disappear at any time — making task-level fault tolerance a cost strategy, not just a reliability one.
+- **Hypothetical teaching example:** the viral-celebrity nightly job and the hour-nine kernel panic are invented scenarios built to make the arithmetic concrete; substitute your organization's own skewed keys and long-running jobs.
+
+## Code Example
+
+A compact implementation of hot-key salting, the basis of two-stage aggregation:
+
+```ts
+// Stage 1: spread one hot key over N salted keys so that
+// N reducers can each aggregate a subset of its records.
+function saltKey(key: string, buckets: number): string {
+  const bucket = hash32(key) % buckets; // any stable hash
+  return `${key}#${bucket}`;
+}
+
+// Stage 2: strip the salt and combine the partial results.
+function stripSalt(saltedKey: string): string {
+  return saltedKey.split("#")[0];
+}
+```
+
+Inputs: a hot key and a bucket count. Outputs: salted keys for stage one's grouping, and the desalting step for stage two's final aggregation. Limitations: stage 1's output is no longer a complete aggregate — only the pair of jobs together is correct — and the bucket count is a tuning parameter: too few and skew persists, too many and ordinary keys start paying the two-job cost. Determinism is essential here too: `hash32` must be stable across task retries or the two stages will disagree about where records went.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Assuming a uniform hash means a uniform load">
+Hash partitioning spreads *keys* evenly; it does nothing about *records per key*. The celebrity record proves it: one key, one reducer, forty-two million records. If your key distribution is heavy-tailed — and in social data it nearly always is — measure per-key record counts (a cheap sampling job) before sizing your reduce tasks, and plan a skew strategy for the top keys.
+</Warning>
+
+<Warning title="Treating the shuffle as free because it is implicit">
+The shuffle copies and sorts the entire mapper output over the network and through local disks. A job that could use a map-side join, a combiner, or earlier filtering instead pays the full shuffle tax for nothing. Before writing a reduce-side join, always ask: does one input fit in memory (broadcast), or can inputs be pre-partitioned on the same key (partitioned map-side join)?
+</Warning>
+
+- **Enabling speculative execution with nondeterministic code.** Wall-clock timestamps, unseeded randomness, and hash-iteration order all make duplicate task copies diverge. The framework cannot tell you which copy's output was "right."
+- **Confusing speculative execution with preemption.** Speculation duplicates a task to beat a straggler; preemption kills tasks to reclaim capacity. One adds redundant work to finish sooner; the other removes work already in flight and relies on retry.
+- **Overreacting to a failed task.** A single task retry is a normal event on a healthy batch cluster — preemption alone makes it likely in any large job (the 57% calculation above). Alerting on every task retry will bury your on-call rotation; alert on repeated retries of the *same* task or on job-level failures instead.
+
+## Failure Scenarios
+
+1. **The reducer that cannot fit its group.** A hot key's values exceed the reducer's usable memory *and* cannot be streamed (for example, the reduce logic builds a cross-product). Detection: the task dies repeatedly at the same key; job counters show one reduce task with vastly more records than its peers. Recovery: two-stage aggregation or hot-key spreading as above; longer term, redesign the reduce logic to be streaming rather than materializing.
+2. **The epidemic straggler.** A cluster's newest nodes have slower disks; every job hangs at 99% waiting on their tasks, and speculative copies land on the same slow nodes. Detection: task-progress dashboards cluster by machine rather than by data. Recovery: enable speculative execution with a machine-health-aware placement policy, and remove the misbehaving nodes (the classic cause is a swapped-in machine with a misconfigured disk).
+3. **The nondeterministic task retry.** A task retried after preemption produces different output (timestamp logic), and a downstream job consumed the first attempt's output files before the job recommitted. Detection is often delayed and confusing: inconsistent aggregates downstream. Recovery: make the operator deterministic and rerun the affected jobs from immutable inputs — which is possible only because batch outputs are regenerable, the property every mechanism in this lesson depends on.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A MapReduce job with 1,000 reduce tasks has been running for hours, and monitoring shows 999 reducers finished long ago while one is still processing. Input volume is the same as last night, when the job took 25 minutes. What is the most likely cause?"
+  options={[
+    "The NameNode is down, so the last reducer cannot read its input",
+    "Skew: one key (for example, a viral celebrity user) hashed to that reducer with a hugely disproportionate number of records",
+    "The shuffle uses randomness, so occasionally one reducer receives a random extra share of all keys",
+    "Speculative execution duplicated that reducer's work, slowing it down",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Hash partitioning sends every record for a key to exactly one reducer; a heavy-tailed key distribution puts a viral user's millions of records on one task while the rest finish at average load — the definition of skew. The NameNode being down (A) would stall the whole job, not one reducer. The shuffle has no randomness (C) — it is a deterministic distributed sort, which is exactly why this failure mode produces a *consistent* straggler rather than a random one. Speculative execution (D) *relieves* stragglers by racing duplicate copies; it does not create them.</p>
+    <p>Mitigations: spread the hot key across several reducers with replicated join inputs, handle declared hot keys with a map-side join, or split the aggregation into two stages over salted keys.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your team runs 6-hour jobs on a cluster where a 6-hour task has about a 30% chance of being preempted at least once. A colleague proposes switching the scheduler to job-level recovery only (abort and restart the whole job on any task failure) to save the overhead of tracking task state. Evaluate the proposal with arithmetic."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Expectation argument: suppose the job has 600 tasks, each running a little over a minute on average. Per-task preemption risk scales with runtime; taking the job-level figure as given, at least one task failing is a near-certainty for jobs of this size (as the 57%-per-100-task calculation in this lesson shows, even a 0.83% per-task risk yields a majority chance of at least one failure). With job-level recovery alone, nearly every run of a 6-hour job would restart from zero at some point — the expected wall-clock time balloons, since a failure in hour five discards five hours of work.</p>
+    <p>Task-level retry converts each failure into one task's worth of rework (minutes), at the cost of bookkeeping overhead that is negligible next to a 6-hour runtime. The proposal inverts the correct duration-based rule: job-level recovery suits seconds-long queries; multi-hour jobs with many tasks must recover at task granularity. The colleague is optimizing the wrong side of the trade.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why is speculative execution safe in a correctly written MapReduce job, and what specific coding mistakes break that safety?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Speculation runs the same task twice and keeps whichever finishes first. That is harmless only if both copies produce identical output. The guarantee comes from the batch contract: the task reads an immutable input, applies a deterministic function, and writes a whole-file output that replaces any previous version — so whichever copy wins, the published result is the same bytes.</p>
+    <p>The coding mistakes that break determinism: reading the wall clock (timestamps in output), unseeded random numbers, relying on hash-table iteration order that varies by language version or insertion history, and consulting external systems whose state may change between the two attempts. The fixes are mechanical — fixed seeds, stable sort order over collections before iteration, derived timestamps from input data — and once applied, duplicate copies become interchangeable, which is also exactly the discipline that the recomputation-based recovery of dataflow engines (next lesson) will demand.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "The shuffle is a distributed sort with hash partitioning in front: mappers spill sorted segments to local disk and produce one sorted partition file per reducer; reducers fetch their partitions from every mapper and merge them into one sorted stream.",
+    "Combiners pre-aggregate on the map side to cut shuffle volume, and secondary sorts order values within each key — together they make joins and group-bys dramatically cheaper.",
+    "Hash partitioning spreads keys, not records: a single hot key (the celebrity record) lands whole on one reducer, and since a job completes only when all tasks complete, one skewed key can stretch a 25-minute job to hours.",
+    "Skew mitigations: sample and spread hot keys across reducers while replicating the other join input; handle declared hot keys with map-side joins; use two-stage aggregation over salted keys for grouping.",
+    "Task-level retry (MapReduce) suits long jobs where preemption is frequent — task-level recovery is a response to an environment that kills tasks on purpose, not just to flaky hardware; job-level recovery suits short queries where a full retry is cheap.",
+    "Speculative execution races duplicate copies of straggler tasks and takes the first result — it is safe only with deterministic task output, and batch processing as a whole optimizes throughput per dollar, not per-record latency."
+  ]}
+/>

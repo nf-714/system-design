@@ -1,0 +1,394 @@
+---
+title: "Distributed Tracing"
+description: "Follow one request across a microservice fleet with the trace/span model, W3C traceparent propagation, head vs. tail sampling, and OpenTelemetry concepts, then use traces to find tail-latency culprits on the critical path."
+module: "07-security-reliability"
+order: 11
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["logging", "metrics", "monitoring"]
+tags: ["distributed-tracing", "opentelemetry", "traceparent", "tail-sampling", "observability", "tail-latency"]
+kind: "concept"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain the **trace/span model** and reconstruct a single user request's journey across services from a waterfall of spans.
+- Propagate trace context with the **W3C `traceparent` header** across HTTP, gRPC, and message-queue boundaries without breaking causality.
+- Choose between **head-based** and **tail-based sampling** and compute the ingestion cost of each for a real traffic profile.
+- Locate **tail-latency culprits** by separating critical-path spans from parallel and idle time inside a slow trace.
+
+## Introduction
+
+The metrics lesson (`/courses/system-design/07-security-reliability/metrics`) showed that fleet-wide histograms can tell you your `p99` checkout latency is 1.8 seconds. The logging lesson (`/courses/system-design/07-security-reliability/logging`) showed that a canonical wide event can tell you what happened to one request in one service. Neither can answer the question that actually ends incidents: *for a request that took 1.8 seconds across six services, where did the time go?*
+
+**Distributed tracing** answers it. A *trace* records a request's full journey as a tree of timed operations (*spans*), each attributed to a service, so that the 1.8 seconds decompose into a waterfall: 5 ms of gateway routing, 812 ms waiting on the payment service, and inside that, 790 ms of a single retry loop against a flaky bank API. Tracing is the third pillar of observability, and unlike logs and metrics, its unit of analysis is neither the event nor the time series—it is the *causal path*.
+
+## The Problem Before the Solution
+
+An e-commerce platform handles checkout through six services: `gateway -> auth -> cart -> inventory -> payment -> email`. One morning, the latency dashboard shows checkout `p99` climbing from 400 ms to 1.9 s. Error rates are flat; every service's own metrics look "a bit slow but fine." Three engineers debug in parallel for 90 minutes:
+
+- The **cart** team sees its own handler time averaging 60 ms and concludes the slowness is downstream.
+- The **payment** team sees its `p50` at 120 ms and its `p99` at 1.6 s, but its logs are interleaved across thousands of requests; isolating *the slow ones* means grepping timestamps across three log stores and hoping clocks are aligned.
+- The **gateway** team sees connections waiting on upstream and proposes increasing connection-pool sizes—treating the symptom.
+
+The root cause, discovered by accident, is a retry loop in `payment`: when the bank API returns `502`, a misconfigured client retries four times with no backoff cap, and one in a hundred checkouts eats `4 × 400 ms` of serialized retries. Every service told the truth about its own slice. No service could see the *composition* of a single end-to-end request. That composition—causality plus timing—is exactly what a trace records.
+
+## First-Principles Explanation
+
+### 1. Traces and Spans
+
+- A **trace** represents one end-to-end user request (or job) as it crosses process boundaries. It is identified by a globally unique **trace ID**.
+- A **span** is one named, timed operation within that request: an HTTP handler, a database query, a cache lookup, a queue publish. Each span has its own **span ID**, start and end timestamps, a parent span reference, and attributes (`http.route`, `db.system`, `peer.service`, `retry.count`).
+- Parent references build a **tree** (each span has one parent; the root is the gateway span). The tree structure is what makes a trace *readable*: it shows causality, not just chronology.
+
+The **waterfall view** renders the tree as horizontal bars positioned at start time and stretched to duration. Reading it answers "where did the time go" in seconds.
+
+### 2. Context Propagation: The W3C Traceparent Header
+
+For spans in different processes to join the same tree, the caller must tell the callee which trace it belongs to. The industry-standard encoding is the **W3C Trace Context** `traceparent` header:
+
+```text
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             |  ----------------------------  ----------------  |
+             version      trace-id (32 hex)    span-id (16 hex)  flags
+```
+
+The mechanics:
+
+1. At the edge (gateway), the service checks whether an incoming request already carries a valid `traceparent`. If yes (and trusted), it **joins** that trace; if no, it **mints** a new trace ID and becomes the root.
+2. The service creates its own span with a fresh span ID, remembering the incoming span as its parent.
+3. Every outbound call—HTTP, gRPC, even Kafka message headers—**injects** a new `traceparent` carrying the same trace ID, the current span's ID as the parent, and a `sampled` flag telling downstream whether to record.
+4. The callee **extracts** the header and repeats the process. Async workers extract from message headers when they consume, so background work stays attached to the originating request.
+
+Two rules keep traces trustworthy. First, **propagate context everywhere or nowhere in between**: a single un-instrumented hop severs the tree—downstream spans get new trace IDs and the request appears to end mid-flight. Second, **sanitize external input**: never blindly trust a `traceparent` from the public internet; validate the format (8-bit version, 32 hex trace ID, 16 hex span ID) or mint your own, since trace IDs feed sampling and quota decisions.
+
+### 3. Sampling: You Cannot Record Everything
+
+At 5,000 requests/second across 4 services with ~8 spans per request, a fleet generates roughly 160,000 spans/second. Recording all of them is possible but rarely worth the cost, so tracers **sample**:
+
+- **Head-based sampling** decides at request start, usually by hashing the trace ID into a percentage. It is cheap and predictable (`10%` of everything), but blind: it records 10% of boring healthy requests and *drops 90% of the rare pathological requests you actually need*, unless you add exception paths (always-record errors).
+- **Tail-based sampling** decides at request end, when the full picture is visible: keep 100% of traces that were slow (`duration > 1 s`), errored, or crossed a suspicious attribute threshold, plus a small random slice of healthy traffic. This guarantees the interesting tail survives—but it requires buffering every trace in memory until completion, so it belongs in a collector pipeline, not the application.
+
+The logging lesson made the same trade for log retention (`100%` of errors, `10%` of healthy reads). Tracing differs in one key way: **the unit of sampling is the whole trace, decided once**, not per-event, so a sampled trace is always complete and a dropped trace is entirely absent.
+
+### 4. OpenTelemetry Concepts
+
+**OpenTelemetry (OTel)** is the vendor-neutral standard that ended the era of per-tracer instrumentation libraries:
+
+- **API and SDK:** applications code against the OTel API (`tracer.startSpan`); the SDK wires exporters and samplers. Swapping backends (Jaeger, Tempo, Zipkin, a vendor) becomes configuration, not code changes.
+- **Automatic instrumentation:** web frameworks, HTTP clients, and database drivers ship OTel plugins that create and propagate spans with zero business-code changes.
+- **OTLP:** the OpenTelemetry Line Protocol, the standard wire format for shipping spans (gRPC or HTTP) to a collector.
+- **Collector:** a deployable pipeline component receiving OTLP, applying **processors** (tail sampling, redaction, batching) and **exporting** to one or more backends. Centralizing tail sampling in the collector keeps application code simple and lets you change policy fleet-wide.
+- **Correlation with the other pillars:** OTel spans carry the same `trace_id` your structured logs embed (as shown in the logging lesson) and support **exemplars**—individual trace IDs attached to histogram buckets in metrics—so a red `p99` bucket on the dashboard links straight to example slow traces.
+
+## Practical Worked Examples
+
+<Calculation title="Span Ingestion Cost: Unsampling vs. Tail Sampling" summary="160,000 spans/sec raw (4.3 TB/day) vs. tail-sampled 4% keep-rate (172 GB/day retained)">
+Fleet profile: 5,000 req/s average, 4 services per request, ~8 spans per request
+(some services emit multiple DB/cache child spans).
+
+Unsampled span production:
+  Spans/sec = 5,000 req/s x 8 spans = 40,000 spans/sec
+  Average compressed span size (OTLP batched, protobuf + zstd): 300 bytes
+  Ingestion rate = 40,000 x 300 B = 12 MB/sec = ~1.04 TB/day raw
+  With a 7-day hot retention in a traces backend at ~1.3x index overhead:
+    1.04 TB/day x 7 x 1.3 = ~9.5 TB of hot storage — for a mid-size fleet!
+
+Tail sampling policy (applied in the collector):
+  - Keep 100% of traces with duration &gt; 800 ms   -> covers the slow tail
+  - Keep 100% of traces with any error span         -> covers failures
+  - Keep 100% of traces touching a feature flag on  -> covers new releases
+  - Keep 1% of everything else (healthy & fast)
+  Suppose the profile is: 95% healthy/fast, 3% slow, 2% errors, plus flag traffic.
+  Keep-rate = 0.95 x 0.01 + 0.03 x 1.00 + 0.02 x 1.00 + small flag slice
+            = 0.0095 + 0.05 + ~0.02 = ~7.9% of traces, weighted slightly
+              toward spans-heavy slow traces, call it ~10% of span bytes.
+  Retained volume = 1.04 TB/day x 0.10 = ~104 GB/day
+  7-day hot retention: 104 x 7 x 1.3 = ~946 GB — a 10x reduction,
+  while retaining essentially every trace an engineer would ever open.
+</Calculation>
+
+Now the payoff example—finding the tail-latency culprit inside one slow trace:
+
+<Calculation title="Critical-Path Analysis of a p99 Checkout Trace" summary="1,912 ms total, but only 1,184 ms lies on the critical path; retries alone account for 880 ms">
+A sampled p99 trace (waterfall, durations in ms, children indented):
+
+  gateway.checkout (total 1,912)
+    auth.verify (12)                          [child of gateway]
+    cart.load (38, parallel with auth)        [child of gateway]
+    inventory.reserve (41)                     [child of gateway]
+    payment.charge (1,806)                    [child of gateway]
+      paymentclient.attempt-1 (404, error 502)
+      paymentclient.attempt-2 (401, error 502)
+      paymentclient.attempt-3 (405, error 502)
+      paymentclient.attempt-4 (396, success)  [serialized retries: 1,606... but capped]
+    email.enqueue (9)                         [async, off the critical path]
+
+Critical-path math (approximate):
+  The critical path = gateway(2) + max(auth, cart)(12) + inventory(41)
+                       + payment(1,806) + email is async, excluded
+  = 2 + 12 + 41 + 1,806 = 1,861 of the 1,912 ms total.
+  Of payment's 1,806 ms, the four serialized retry attempts consumed
+    404 + 401 + 405 + 396 = 1,606 ms of attempt time, of which the first
+    three attempts (1,210 ms) were pure waste — retries against a
+    persistently failing upstream.
+
+Conclusion from the trace: the p99 regression is not "the database," "the
+network," or "the gateway." It is 3 wasted serialized retries (plus a
+misconfigured lack of backoff) in paymentclient — a one-line config fix
+(returning p99 to ~400 ms) verifiable within minutes.
+</Calculation>
+
+Notice what the metrics dashboard could not show: three services each looked individually fine because their *medians* were fine, and per-service `p99`s pointed everywhere at once. The trace pinned the culprit because it preserved **composition**: which spans were serialized, which were parallel, and which were wasted.
+
+## Step-by-Step Walkthrough
+
+Add tracing to a microservice fleet in six steps:
+
+1. **Instrument at the edge first.** Install OTel auto-instrumentation on the gateway so every inbound request either joins an incoming `traceparent` or roots a new trace. This alone produces shallow end-to-end traces.
+2. **Enable auto-instrumented propagation everywhere.** Turn on the HTTP/gRPC client and server plugins in every service so `traceparent` (and baggage) flows across all synchronous hops. Verify with a canary request that a single trace ID spans all services.
+3. **Instrument the third-party seams.** Add explicit spans around database drivers, cache clients, and external APIs—these are where tail latency hides. Name spans after the *operation and target* (`paymentclient.charge`, `postgres SELECT orders`), not `doWork`.
+4. **Propagate across async boundaries.** Inject `traceparent` into message headers when producing to queues and extract on consume (as covered for correlation IDs in the logging lesson), so workers' spans attach to the originating trace.
+5. **Deploy a collector with tail-based sampling.** Applications export 100% of spans over OTLP to a collector tier; the collector buffers complete traces, keeps errors/slow/flagged traces plus a small healthy slice, and exports to your backend. Size the collector buffer for peak trace throughput—the unsampled stream is what makes tail decisions reliable.
+6. **Close the loop with the other pillars.** Embed `trace_id` in every structured log line, attach exemplar trace IDs to latency histogram buckets, and link incident dashboards to pre-filtered trace searches (slow AND route = checkout), so on-call goes from red metric to culprit span in minutes rather than 90.
+
+## Architecture Diagram
+
+<ArchitectureDiagram
+  title="Trace Context Propagation and Tail-Sampling Collector Pipeline"
+  caption="A single trace ID flows across synchronous and asynchronous hops via the W3C traceparent header; applications export all spans to a collector that makes tail-sampling decisions before storage."
+>
+```mermaid
+sequenceDiagram
+  participant GW as Gateway (root span)
+  participant Auth as Auth Service
+  participant Pay as Payment Service
+  participant Q as Email Queue
+  participant Worker as Email Worker
+  GW->>Auth: "GET /v1/verify + traceparent (trace=T, parent=span1)"
+  Note over Auth: "extract header, start child span span2"
+  Auth-->>GW: "200 OK"
+  GW->>Pay: "POST /charge + traceparent (trace=T, parent=span1)"
+  Pay->>Pay: "child spans: attempt-1, retry, attempt-2"
+  Pay-->>GW: "201 Created"
+  GW-)Q: "publish order.created + traceparent in message headers"
+  Q-)Worker: "consume + extract traceparent"
+  Note over Worker: "async span attaches to same trace T"
+```
+</ArchitectureDiagram>
+
+<ArchitectureDiagram
+  title="OpenTelemetry Collector Tail-Sampling Pipeline"
+  caption="Applications ship 100% of spans via OTLP; the collector buffers whole traces, applies keep/drop rules on the completed trace, and exports the retained slice."
+>
+```mermaid
+flowchart LR
+  Apps["Services with OTel SDK (export ALL spans via OTLP)"] --> Col["OTel Collector Tier (batch + tail-sampling processor)"]
+  Col -->|keep: duration over 800ms| Slow["Slow-trace keep rule"]
+  Col -->|keep: any error span| Err["Error keep rule"]
+  Col -->|keep: flagged or sampled 1%| Rand["Random + flag keep rule"]
+  Col -->|drop: healthy fast remainder| Drop["Dropped (not stored)"]
+  Slow --> Backend["Traces Backend (Jaeger / Tempo / vendor)"]
+  Err --> Backend
+  Rand --> Backend
+```
+</ArchitectureDiagram>
+
+### Component Responsibilities and Behavior
+
+- **OTel SDK (in-app):** creates spans, propagates `traceparent`, batches, and exports over OTLP. It applies only cheap head-based decisions (like dropping debug spans); it does not need to know the fleet's retention policy.
+- **Collector:** the policy brain—receives unsampled spans, buffers until traces complete, applies tail-sampling rules, scrubs sensitive attributes, and fans out to multiple backends. Because sampling decisions are centralized, changing policy is a config redeploy of the collector tier, not a fleet-wide code change.
+- **Traces backend:** stores retained spans, serves waterfall searches by trace ID, service, duration, and error attributes.
+
+### Failure Behavior
+
+- **Collector outage:** SDKs buffer locally (bounded memory or temp files) and drop oldest-first rather than blocking request threads—the same non-blocking discipline the logging lesson applies to log shipping.
+- **Trace completion stalls:** tail sampling requires a timeout; traces that never see their root (lost spans from an uninstrumented hop) are decisioned after a delay window rather than buffering forever.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Sampling Strategy Trade-Offs"
+  caption="Head sampling is cheap and predictable; tail sampling preserves the pathological traces that matter, at the cost of a buffering collector tier."
+>
+
+| Dimension | Head-Based Sampling | Tail-Based Sampling | Unsampling (Record All) |
+| :--- | :--- | :--- | :--- |
+| **Decision point** | Request start (hash of trace ID) | Trace completion (in collector) | None |
+| **Keeps slow/error traces?** | No—90% dropped at 10% sampling unless special-cased | Yes—100% of interesting traces | Yes |
+| **Cost predictability** | Exactly `sampling-rate × volume` | Bounded by keep rules; needs buffer sizing | Highest and unbounded-ish |
+| **Infrastructure required** | None beyond app SDK | Collector tier buffering all spans before deciding | Large backend and storage |
+| **Policy changes** | Fleet-wide code/config rollout | One collector config change | N/A |
+| **Best fit** | Very high-volume internal hops, cost-sensitive fleets | User-facing request tracing (the common choice) | Low-volume or regulated systems |
+
+</TradeOffTable>
+
+## Real-World Engineering Context
+
+- **Verified — W3C Trace Context:** the `traceparent`/`tracestate` headers are a W3C Recommendation adopted by OpenTelemetry, Envoy, and major cloud vendors, which is what allows a browser, an istio sidecar, and a Go service from different vendors to contribute spans to one trace.
+- **Verified — Google's Dapper:** Google's 2010 Dapper paper introduced the modern trace/span model with context propagation via annotations and low-overhead sampling, and reported that engineers valued trace data most for latency debugging and long-tail analysis—the exact use case this lesson's worked example reproduces.
+- **Verified — OpenTelemetry:** the CNCF project unified OpenTracing and OpenCensus into a single API/SDK/collector standard with tail-sampling processors available out of the box; it is now the de facto instrumentation layer across languages.
+- **Teaching simplification:** our tail-sampling rules used duration and error thresholds. Production collector configs typically combine several rules with ordering and per-rule rates (for example, `50%` of slow traces, `100%` of Sev-impacting routes), and very large fleets run *head* sampling on high-volume internal traffic with *tail* sampling reserved for edge-facing request paths.
+
+## Code / Pseudocode Example
+
+```ts
+interface Span {
+  traceId: string;
+  spanId: string;
+  parentId: string | null;
+  name: string;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  attributes: Record<string, string | number | boolean>;
+  status: "ok" | "error";
+}
+
+const TRACEPARENT_RE =
+  /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+
+function extractTraceparent(
+  header: string | undefined,
+): { traceId: string; parentSpanId: string; sampled: boolean } | null {
+  if (!header) return null;
+  const match = TRACEPARENT_RE.exec(header.trim().toLowerCase());
+  if (!match) return null; // invalid or untrusted: caller mints a new trace
+  const allZero = match[1] === "0".repeat(32) || match[2] === "0".repeat(16);
+  if (allZero) return null;
+  return {
+    traceId: match[1],
+    parentSpanId: match[2],
+    sampled: (parseInt(match[3], 16) & 0x01) === 1,
+  };
+}
+
+class Tracer {
+  private readonly exportBuffer: Span[] = [];
+
+  startFromIncoming(
+    name: string,
+    incomingHeader: string | undefined,
+  ): { span: Span; outgoingHeader: (childSpanId: string) => string } {
+    const incoming = extractTraceparent(incomingHeader);
+    const traceId = incoming?.traceId ?? randomHex(16);
+    const span: Span = {
+      traceId,
+      spanId: randomHex(8),
+      parentId: incoming?.parentSpanId ?? null,
+      name,
+      startedAtMs: Date.now(),
+      endedAtMs: null,
+      attributes: {},
+      status: "ok",
+    };
+
+    // Every outbound call injects a traceparent naming THIS span as parent,
+    // so downstream spans join the same tree instead of starting new traces.
+    const outgoingHeader = (childSpanId: string) =>
+      `00-${traceId}-${childSpanId}-${incoming?.sampled ? "01" : "00"}`;
+
+    return { span, outgoingHeader };
+  }
+
+  end(span: Span, status: "ok" | "error" = "ok"): void {
+    span.endedAtMs = Date.now();
+    span.status = status;
+    // Applications export everything; the collector decides what to keep
+    // (tail sampling), so this buffer is a local batching concern only.
+    this.exportBuffer.push(span);
+  }
+}
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs & outputs:** `startFromIncoming` validates and extracts an incoming `traceparent` (rejecting malformed or all-zero IDs) or roots a fresh trace; it returns a function that stamps outbound headers so every child call propagates the same trace ID with this span as parent. `end` closes the span and queues it for batched OTLP export.
+- **Design rationale:** centralizing propagation in one helper prevents the classic "one forgotten client call breaks the trace tree" bug, and validating headers at trust boundaries protects sampling and quota systems from attacker-chosen trace IDs.
+- **Limitations:** the real OTel SDK handles async context (spans crossing async/await boundaries via context managers), baggage propagation, resource attributes, and backpressured export. A single in-memory buffer also loses spans on crash—production SDKs spill to disk or tolerate loss by design, exactly like the non-blocking log pipelines from the logging lesson.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="One un-instrumented hop silently splits the trace">
+Tracing is only as strong as its weakest link. If service A calls service B through an un-instrumented client, B mints a new trace ID and the waterfall ends at A. The request "looks fast" everywhere while users wait—the worst possible observability lie. Audit propagation with a synthetic canary request after every new integration.
+</Warning>
+
+- **Sampling errors but dropping healthy traces' context:** head sampling with a blanket 10% rate means 90% of the rare 1-in-500 pathological requests are gone forever. Either keep errors at 100% via a head-sampler exception, or move the decision to a tail-sampling collector.
+- **Span bloat:** attaching full request/response payloads as span attributes turns tracing into an expensive, PII-leaking logging system. Keep spans to names, timings, and bounded attributes; payloads belong in (redacted) logs.
+- **Comparing service-local medians to end-to-end p99:** the sum of per-service medians has no relationship to user-experienced `p99`—only the trace's critical path composition explains the tail (the same aggregation trap the metrics lesson demonstrated with per-pod quantiles).
+
+## Failure Scenarios
+
+1. **Clock skew corrupting waterfalls:** spans on hosts with drifting clocks render before their parents, making "retries that took 1.2 s" look like "negative wait time." **Mitigation:** use NTP/chrony discipline, and prefer backends that re-align child spans under their parents by recorded parent relationships rather than raw timestamps.
+2. **Collector overload during an incident:** error rates spike 50×, exactly the traces tail sampling keeps at 100%, and the collector's buffer exhausts. **Mitigation:** rate-limit per-rule keep (for example, keep at most N slow traces/sec), size buffers for incident multipliers, and alert on collector drop counters—the observability pipeline needs its own monitoring (dead-man's-switch thinking from the monitoring lesson).
+3. **Propagation through a queue without headers:** a producer publishes to Kafka without injecting `traceparent` into message headers; the worker's async spans detach from the trace, and the "checkout slow" investigation dead-ends at an enqueue span. **Mitigation:** wrap producer/consumer with OTel instrumentation plugins that treat message brokers as first-class propagation carriers.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Your fleet runs head-based sampling at 10%. A rare, pathological bug affects 1 in 500 requests with 2-second serialized retry loops. After an incident, how many affected traces can an engineer expect to find in the tracing backend, and what change guarantees they are retained?"
+  options={[
+    "About 10% of the 1-in-500 affected traces are retained; switch to tail-based sampling that keeps 100% of slow or error traces",
+    "All affected traces are retained because head sampling prioritizes errors automatically",
+    "None, because head sampling drops entire services at random; add per-service sampling overrides",
+    "About 50% are retained on average; raise the sampling rate to 50%",
+  ]}
+  correctIndex={0}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: A.</strong></p>
+    <p>Head-based sampling decides at request start by hashing the trace ID—it has no knowledge of the request's eventual outcome, so the rare pathological requests are retained only at the blanket rate (~10%). The rare 0.2% pathological population is exactly what tail-based sampling exists for: once the full trace is buffered in the collector, a rule such as "keep 100% of traces with duration over 800 ms or any error span" guarantees every interesting trace survives, while healthy traffic can be kept at 1% to control cost.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Decode the W3C header 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' field by field, and explain what the receiving service must do with each part when creating its own span."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>The header has four fields: <code>00</code> is the version; <code>4bf92f3577b34da6a3ce929d0e0e4736</code> is the 32-hex-character <strong>trace ID</strong> shared by every span in the request; <code>00f067aa0ba902b7</code> is the 16-hex-character <strong>span ID of the caller's current span</strong>; <code>01</code> is the flags byte whose lowest bit marks the request as <strong>sampled</strong>.</p>
+    <p>The receiver must (1) keep the same trace ID unchanged so its span joins the existing tree, (2) record the incoming span ID as its <strong>parent</strong> so the tree preserves causality, (3) mint its own fresh span ID for the span it creates, and (4) honor the sampled flag (or its collector's tail policy) when deciding whether to record. On every outbound call it repeats the process: same trace ID, its own span ID as the new parent.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Checkout p99 is 1.9 s. A trace shows: gateway root (1,912 ms), auth.verify (12 ms), cart.load (38 ms, started in parallel with auth), inventory.reserve (41 ms, sequential after cart), payment.charge (1,806 ms) containing four serialized attempts of about 400 ms each (three errors then one success), and email.enqueue (9 ms) published asynchronously after the response. Identify the tail-latency culprit and quantify the maximum p99 improvement from fixing it."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Culprit:</strong> the retry storm inside <code>payment.charge</code>. Three failed serialized attempts (~1,210 ms) are pure waste against a persistently failing upstream, and even the successful fourth attempt adds ~400 ms the user waits on before the response completes.</p>
+    <p><strong>Quantification:</strong> fixing the retry policy (cap at 2 attempts with exponential backoff, or fail fast to a fallback path) removes roughly three of the four serialized attempts' contribution. Replacing 1,606 ms of attempt time with a single ~400 ms attempt reduces the payment span from 1,806 ms to roughly 400-500 ms including one bounded retry, taking the end-to-end trace from ~1,912 ms to ~500-600 ms—an approximately <strong>3-4x p99 improvement</strong> from one configuration fix. The email span is asynchronous and off the critical path, so it contributes nothing to user-perceived latency.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A fleet serves 8,000 req/s across 5 services, averaging 10 spans per request. Compressed spans average 300 bytes. Compute the unsampled daily span volume in GB, then the retained daily volume under a tail-sampling policy that keeps 100% of the 4% of traces that are slow or erroneous plus 2% of all remaining traces, assuming interesting traces carry an average of 14 spans and ordinary traces 9 spans."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Unsampled production: <code>8,000 req/s × 10 spans = 80,000 spans/sec</code>, i.e. <code>80,000 × 86,400 = 6.912 billion spans/day</code>, at 300 bytes = <code>2,073.6 GB/day ≈ 2.07 TB/day</code> raw.</p>
+    <p>Trace mix per day: <code>8,000 × 86,400 = 691.2M traces</code>; 4% interesting = <code>27.65M traces</code>, 96% ordinary = <code>663.55M traces</code>.</p>
+    <p>Kept spans: interesting traces <code>27.65M × 14 = 387.1M spans</code> (100% kept); ordinary kept = <code>663.55M × 2% × 9 = 119.4M spans</code>. Total kept = <code>506.5M spans/day</code> at 300 bytes = <code>151.9 GB/day</code> retained—about <strong>7.3% of the raw volume</strong> while preserving every trace an on-call engineer would ever open.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "A trace is a causal tree of timed spans for one request; the waterfall view decomposes end-to-end latency into per-service, per-operation contributions—something no per-service metric or log can do.",
+    "Propagate the W3C traceparent header (version, trace ID, parent span ID, flags) on every hop, including message queues; one un-instrumented client silently splits the tree in two.",
+    "Tail-based sampling in a collector keeps 100% of slow, errored, and flagged traces plus a small healthy slice—guaranteeing the pathological tail survives at ~5-10% of the storage cost of recording everything.",
+    "OpenTelemetry separates API, SDK, OTLP export, and the collector pipeline, making backend choice and sampling policy configuration rather than code.",
+    "Find tail-latency culprits with critical-path analysis: parallel children collapse to their max, async children leave the path entirely, and serialized retry waste is exposed as exactly what it is—user-visible dead time."
+  ]}
+/>

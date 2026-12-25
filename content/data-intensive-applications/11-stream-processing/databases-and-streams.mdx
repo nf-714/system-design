@@ -1,0 +1,321 @@
+---
+title: "Databases and Streams"
+description: "The event log as the source of truth: change data capture from the database write log, event sourcing versus CDC, snapshot-plus-log bootstrap, log compaction, derived state as stream processing, and why replication is just streaming between replicas."
+module: "11-stream-processing"
+order: 2
+difficulty: "advanced"
+readingTime: 18
+prerequisites: ["event-streams-and-messaging-systems", "replication-log-implementations", "event-sourcing-and-cqrs-models", "materialized-views-and-data-cubes"]
+tags: ["change-data-capture", "cdc", "event-sourcing", "changelog", "log-compaction", "derived-data", "outbox-pattern"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why dual writes — an application writing to a database and a search index or cache at the same time — silently desynchronize systems, through both a race condition and a partial-failure problem.
+- Define change data capture (CDC), compare trigger-based and log-based implementations, and describe how tools like Debezium turn a database's replication log into a public event stream.
+- Bootstrap a derived system from a consistent snapshot plus a follow-up log stream positioned at a known offset, and describe log compaction as the alternative to repeated snapshots.
+- Distinguish CDC from event sourcing: state changes versus application-level intent, and the consequences for replay and compaction.
+- Argue that indexes, caches, materialized views, and even database replicas are all derived state maintained by consuming streams — and that replication is streaming between replicas.
+
+## Introduction
+
+The previous lesson gave us a durable, replayable event log as infrastructure. This lesson makes a conceptual leap that is easy to miss and hard to unsee: **the same event-stream machinery can describe what happens inside a database**. Every write to a database is an event — something that happened at a point in time, recorded in a log. A [replication log](/courses/data-intensive-applications/05-replication/replication-log-implementations) is a stream of write events; followers are consumers; the leader is a producer. Once you see that, a whole family of integration problems collapses into one pattern: make the database's changelog a first-class stream, and let search indexes, caches, warehouses, and other derived systems subscribe to it like any other [log consumer](/courses/data-intensive-applications/11-stream-processing/event-streams-and-messaging-systems).
+
+This is the idea the book calls turning the database inside-out. The database stops being a sealed box whose only interface is SQL, and becomes an event source that other systems can follow — with the caveat that the changelog, not the mutable tables, is the real [system of record](/courses/data-intensive-applications/01-foundations-of-data-systems/operational-vs-analytical-systems), and the tables are merely a cache of the log's latest state.
+
+## The Problem Before the Solution
+
+A typical application does not keep its data in one system. The OLTP database serves user requests, a cache accelerates hot reads, a full-text search index handles queries the database cannot, and a data warehouse holds analytics. The same record — a product, a user profile — exists in several representations, each optimized for its own access pattern. They must stay in sync.
+
+Two common approaches both fail:
+
+- **Periodic full dumps** (ETL batches) keep systems eventually consistent on the scale of hours or a day — too slow for features that need change reflected in seconds, and wasteful, since almost all of the re-processed data is unchanged.
+- **Dual writes** have the application write to every system itself: update the database, then update the search index, then invalidate the cache. This is where correctness goes to die, for two distinct reasons.
+
+**Reason one is a race condition.** Two clients concurrently update item X — client 1 wants value A, client 2 wants value B. Each writes to the database first, then the search index. By unlucky interleaving, the database sees A then B (ending at B), while the index sees B then A (ending at A). Neither system errored; both are permanently inconsistent with each other, and without concurrency detection such as [version vectors](/courses/data-intensive-applications/05-replication/versioning-and-concurrent-writes) nobody even notices — one value silently wins. The root cause is that there is no single leader ordering the writes across both systems. This is precisely the multi-leader conflict problem from [multi-leader replication](/courses/data-intensive-applications/05-replication/multi-leader-replication).
+
+**Reason two is partial failure.** The database write succeeds and the index write fails (or the process crashes in between). Making the two writes succeed or fail together is the atomic commit problem, and solving it across heterogeneous systems means distributed transactions — expensive and operationally painful, as we saw with [two-phase commit](/courses/data-intensive-applications/09-consistency-and-consensus/distributed-transactions-and-two-phase-commit).
+
+Both problems have the same cure: establish *one* system as the leader that decides the order of writes, and make everything else a follower of that order. The database already decides the order for its own replicas — the question is whether other systems can subscribe to that order too.
+
+## First-Principles Explanation
+
+### Change data capture: making the changelog public
+
+**Change data capture (CDC)** is the process of observing all changes written to a database and extracting them in a form that other systems can replicate to. The change events land in a [log-based message broker](/courses/data-intensive-applications/11-stream-processing/event-streams-and-messaging-systems), which preserves per-key ordering, and each derived system — search index, cache, warehouse — consumes the stream and applies changes in the same order the source did. If the order matches, the derived data matches. The race condition disappears because the *database* serialized the two concurrent writes into one order, and every consumer sees that same order.
+
+In effect, CDC makes the source database the leader and every derived system a follower.
+
+**Trigger-based CDC.** The obvious in-database implementation is a trigger on every table that appends a change record to a changelog table. Triggers work without touching the database's internals, but they are fragile: they run on the transaction's critical path (adding latency to every write), they fire only on data changes the application makes through normal statements, and they are notoriously easy to get subtly wrong.
+
+**Log-based CDC.** The robust implementation reads the database's own write log — the MySQL binlog, PostgreSQL's logical replication stream, the MongoDB oplog. The log already exists, is already ordered, already captures every committed change regardless of how the application made it, and is already the mechanism replicas use. Log-based CDC tools such as **Debezium** (with connectors for MySQL, PostgreSQL, Oracle, SQL Server, Cassandra, and many others), Kafka Connect connectors, Maxwell for MySQL, and GoldenGate for Oracle attach to the log and translate its entries into a standard event schema on a broker. The challenges shift to handling schema changes and correctly modeling updates, which is what these tools invest their engineering in.
+
+<Callout type="info" title="The Outbox Pattern">
+CDC uses the database's internal schema, which in a microservices world is supposed to be private — removing a column becomes a breaking change to every downstream consumer. The **outbox pattern** resolves this: the application writes a domain event to a dedicated outbox table *in the same transaction* as its data change, and a CDC connector tails only the outbox. This looks like a dual write, but both writes happen in one database transaction, so they are atomic. The cost is maintaining the mapping from internal schema to outbox schema, and some extra write volume on the database.
+</Callout>
+
+Like message brokers, CDC is asynchronous: the source database commits without waiting for consumers. That keeps slow consumers from hurting the source, but every property of [replication lag](/courses/data-intensive-applications/05-replication/replication-lag-and-consistency-guarantees) — staleness, read-your-own-writes violations — now applies between the source and its derived systems.
+
+### Bootstrap: snapshot plus log stream
+
+If you had every change ever made to a database, you could reconstruct it by replaying the log from offset 0. In practice nobody keeps the full history (too much disk) or wants to replay years of writes to build an index. So bootstrapping a new derived system is a two-step dance, exactly the procedure used for [setting up new followers](/courses/data-intensive-applications/05-replication/single-leader-replication):
+
+1. Take a **consistent snapshot** of the source database (at one point in time, in a single transaction or equivalent).
+2. Record **which log position the snapshot corresponds to**, then start consuming the change stream *from that offset*, applying changes after the snapshot. Everything before the offset is already in the snapshot; everything after it is captured by the stream.
+
+Get the offset wrong — snapshot at time T but replay from an offset later than T's — and you silently miss every change in between. Debezium, for example, automates this with incremental snapshot algorithms (based on Netflix's DBLog watermarking) so you can even add tables without stopping the stream.
+
+### Log compaction: an alternative to snapshots
+
+There is a smarter way to reclaim log space than deleting segments older than N days. **Log compaction** — the same mechanism used inside [log-structured storage engines](/courses/data-intensive-applications/03-storage-and-retrieval/log-structured-storage-engines) — periodically rewrites the log so that for each key only the *most recent* value survives. Old values for overwritten keys are garbage-collected; keys never overwritten stay forever; a delete (a tombstone) removes the key at the next compaction.
+
+For a CDC stream where every change carries a primary key and every update replaces the previous value, a compacted changelog is a complete copy of the database's current contents. That changes the bootstrap story: a new consumer can start at offset 0 of the compacted topic and scan sequentially to the head, obtaining a full copy *without a snapshot and without bothering the source database*. Kafka's log compaction works exactly this way, which is why a compacted topic is best understood as a durable table that happens to be stored as a log.
+
+### CDC versus event sourcing
+
+[Event sourcing](/courses/data-intensive-applications/02-data-models/event-sourcing-and-cqrs-models) also records every change as an ordered, append-only log — but at a different level of abstraction, and the difference matters:
+
+- **CDC captures state changes.** The application mutates the database freely (update, delete). Each event is a low-level fact — "row 42's `email` column changed to this value" — a full new version of the record. The application may not even know CDC is happening. Because the latest event for a key fully determines the key's current value, **log compaction works**: old values for a key can be discarded.
+- **Event sourcing captures intent.** The application's design *is* the event log: it appends immutable, application-level events — "customer reserved seat 14A" — and discourages updates and deletes. Later events usually do not supersede earlier ones (a cancellation is a new event, not an erasure), so reconstructing state requires the **full history**. Log compaction in the CDC sense is impossible; applications instead keep periodic state snapshots purely as a performance shortcut, with the raw log retained as the source of truth.
+
+The 1st-edition formulation is worth remembering: event sourcing distinguishes a **command** (a request that might still fail validation — "reserve seat 14A") from an **event** (the immutable fact that follows once validation succeeded). Consumers may not reject events: by the time they see one, it is already an indelible part of the log, possibly seen by others.
+
+Which is better depends on your situation. CDC bolts onto an existing mutable database with near-zero application change. Event sourcing demands the application be designed around it but yields audit trails, easier evolution, and the ability to build new features as new projections of old events.
+
+### State, streams, and immutability
+
+Why does any of this work? Because mutable state and an immutable event log are two views of the same data. The current available-seats list is the result of all reservations processed; the account balance is the sum of all credits and debits; the current row is the result of its changelog. In the book's analogy: **state is what you get by integrating an event stream over time, and the changelog is what you get by differentiating state by time**. If you durably store the changelog, the state becomes reproducible — which is why the log deserves to be considered the system of record and the mutable tables merely an optimization for fast retrieval. This is centuries old: accountants never erase a ledger entry; they append a compensating transaction, and every report is derived from the ledger.
+
+Immutability is also what makes logs safe to experiment with. A consumer of an immutable stream can crash, rewind, and re-run without damaging the input — the property that makes [batch processing](/courses/data-intensive-applications/10-batch-processing/batch-processing-foundations) robust, imported into streaming. Its honest limits: datasets with heavy update churn generate enormous changelogs (compaction performance becomes critical), and legal deletion demands (privacy regulation) are fundamentally at odds with append-only history — truly deleting data from an immutable log requires special mechanisms, from history rewriting to crypto-shredding.
+
+### Derived state is stream processing
+
+Now assemble the pieces. A search index, a cache, and a [materialized view](/courses/data-intensive-applications/03-storage-and-retrieval/materialized-views-and-data-cubes) are all *state derived from a stream of changes*: the consumer maintains the view by applying each change as it arrives. Several read-optimized views can be derived from the same write-optimized log — which is the essence of CQRS, and the reason debates about normalization fade once the write form and the read form are allowed to differ, with the log-to-view translation keeping them consistent. This view-maintenance job is exactly what incremental view maintenance engines (Materialize, RisingWave, and similar) productize; we return to it as a join problem in [stream joins](/courses/data-intensive-applications/11-stream-processing/stream-joins).
+
+And replication? A follower consuming the leader's log *is* this pattern — the state machine replication principle from [consensus](/courses/data-intensive-applications/09-consistency-and-consensus/ordering-guarantees-and-causality) says that if every replica applies the same events in the same order, the replicas converge to identical state. Replication is streaming between replicas; CDC is streaming to replicas of a different shape. Even a single-threaded log consumer needs no locks if log and state are partitioned by the same key, because the log's order *is* the serialization.
+
+## Practical Worked Examples
+
+### The dual-write race, step by step
+
+<WorkedExample title="Two Clients, Two Systems, Two Different Winners">
+Client 1 wants item X = A; client 2 wants X = B. Both systems
+receive both writes, but the interleaving differs:
+
+Database (writes serialize in this order):
+  t1: client 1 writes X = A
+  t2: client 2 writes X = B
+  final database value: B
+
+Search index (requests arrive in the other order):
+  t1: client 2 writes X = B
+  t2: client 1 writes X = A
+  final index value: A
+
+No error is raised anywhere. The database believes X = B,
+the search index believes X = A, and nothing will ever
+reconcile them until someone re-imports the whole table.
+
+With CDC there is one writer and one order: the database
+commits A then B, so the change stream carries "X = A"
+followed by "X = B". The index consumes both in that order
+and ends at B, matching the database - regardless of how
+the original client requests interleaved.
+</WorkedExample>
+
+### Sizing the snapshot-plus-log bootstrap
+
+<Calculation title="Bootstrap Time for a Search Index via CDC" summary="Snapshot dominates small migrations; the log stream is usually minutes at most">
+Suppose a product database has 40 million rows, and the
+snapshot phase reads at 20,000 rows per second from a
+replica:
+
+  40,000,000 / 20,000 = 2,000 seconds = about 33 minutes
+
+Snapshot taken; its log position is offset 1,842,003,551.
+During the 33-minute snapshot, suppose the source sustained
+an average 120 writes per second:
+
+  120 writes/s x 2,000 s = 240,000 changes to catch up
+
+If the indexer applies changes at 2,000 per second:
+  240,000 / 2,000 = 120 seconds = 2 minutes of catch-up
+
+Total bootstrap: about 35 minutes, after which the index
+is consistent with the source at the head of the stream.
+The lesson: the snapshot phase dominates, and its speed
+bounds how fresh a *newly attached* consumer can be - the
+compacted-log alternative trades this for a slower but
+source-free rebuild by scanning from offset 0.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+The architecture below shows one source of truth feeding many derived systems through a compacted changelog topic.
+
+<ArchitectureDiagram
+  title="Change Data Capture Feeding Derived Systems"
+  caption="The database's replication log is captured onto a log-based broker; each derived system consumes the same ordered stream at its own pace."
+>
+```mermaid
+flowchart LR
+  App["Application writes"] --> DB[("Source database (system of record)")]
+  DB --> RL["Replication / write log"]
+  RL --> CDC["CDC connector (e.g. Debezium)"]
+  CDC --> TOPIC["Changelog topic (log-compacted, partitioned by primary key)"]
+  TOPIC --> IDX["Search index consumer"]
+  TOPIC --> CACHE["Cache invalidation consumer"]
+  TOPIC --> DW["Data warehouse consumer"]
+  TOPIC --> MV["Materialized view / stream processor"]
+```
+</ArchitectureDiagram>
+
+1. **Single writer, single order.** The application writes only to the database. All concurrency is resolved at commit time, producing one authoritative order of changes in the write log.
+2. **Capture without coupling.** The CDC connector tails the log and republishes changes with the primary key as the partition key — per-key ordering survives all the way downstream.
+3. **Independent consumers.** Each derived system holds its own offset. A slow warehouse does not slow the cache; a rebuilt search index rewinds its offset without touching anyone else.
+4. **Bootstrap or compact.** A new consumer either takes a snapshot at a known offset and streams the tail, or scans a compacted topic from the beginning to reconstruct the full current state.
+5. **Mind the lag.** The pipeline is asynchronous; measure consumer lag per derived system and reason about read-your-own-writes exactly as you did for replication lag.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Three ways to keep a database and its derived systems in sync."
+  headers={["Dimension", "Periodic ETL batch", "Dual writes", "CDC via log stream"]}
+  rows={[
+    ["Freshness", "Hours; bounded by schedule", "Immediate but unreliable", "Seconds; bounded by consumer lag"],
+    ["Ordering correctness", "Snapshot order, no interleaving risk", "Broken by concurrent writes (race)", "Database commit order, preserved per key"],
+    ["Fault behavior", "Safe; rerun the batch", "Partial failure desynchronizes silently", "At-least-once redelivery; duplicates possible"],
+    ["Source impact", "Full-table scans on schedule", "Extra write per target per request", "Log tailing; snapshot only on bootstrap"],
+    ["Replay and rebuild", "Rerun from source tables", "Impossible; history not captured", "Replay from offset, or scan compacted log"],
+    ["Application change required", "None", "Every write path must fan out", "None to minimal; outbox adds one insert"]
+  ]}
+/>
+
+<TradeOffTable
+  caption="Trigger-based versus log-based change data capture."
+  headers={["Dimension", "Trigger-based CDC", "Log-based CDC (Debezium-style)"]}
+  rows={[
+    ["Capture completeness", "Only what goes through normal statements", "Everything committed, from the write-ahead log"],
+    ["Write-path latency", "Added work inside each transaction", "None on the database; capture is out of band"],
+    ["Coupling", "Changelog schema lives inside the database", "Connector external; DB untouched"],
+    ["Failure modes", "Fragile trigger code; easy to miss a table", "Log format changes on DB upgrades; schema evolution handling"],
+    ["Initial snapshot", "Manual", "Integrated, often incremental"]
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Verified — Debezium:** the open-source Debezium project provides log-based CDC connectors for MySQL (binlog), PostgreSQL (logical decoding), SQL Server, Oracle, Cassandra, and more, publishing change events with a standard schema onto Kafka; its incremental snapshots build on Netflix's DBLog watermark algorithm.
+- **Verified — internal predecessors:** LinkedIn's Databus, Facebook's Wormhole, and Yahoo's Sherpa implemented log-tailing change streams at large scale years before CDC tooling became mainstream.
+- **Verified — databases exposing streams:** PostgreSQL logical replication and MySQL binlog replication are documented interfaces now used by many CDC tools; VoltDB has supported continuous export streams from transactions; analytical stores such as Druid ingest directly from Kafka changelogs.
+- **Verified — first-class change APIs:** newer databases (RethinkDB's changefeeds, Firebase and CouchDB change feeds) expose subscriptions to query results as a public API rather than requiring reverse-engineered CDC.
+- **Hypothetical teaching example:** the product database with 40 million rows and the seat-reservation domain events are invented to make the mechanics concrete; the numbers are chosen for arithmetic clarity, not from a specific deployment.
+
+## Code Example
+
+A compacted-changelog consumer that maintains a search index, showing why compaction makes the bootstrap a plain scan. Inputs are change events from a log; outputs are index writes. Limitations: in-memory only, no tombstone compaction, single partition.
+
+```ts
+type Change = { key: string; payload: Record<string, unknown>; deleted?: boolean };
+
+class IndexProjector {
+  private state = new Map<string, Record<string, unknown>>();
+
+  // Applying the changelog in offset order reproduces the database's
+  // current contents — the same argument as state machine replication.
+  apply(events: Change[]): void {
+    for (const e of events) {
+      if (e.deleted) this.state.delete(e.key);        // tombstone
+      else this.state.set(e.key, e.payload);          // latest value wins
+    }
+  }
+
+  // A compacted log guarantees the latest value per key survives, so a
+  // fresh consumer can call rebuild(eventsFromOffsetZero) and obtain a
+  // full copy of the table with no snapshot of the source database.
+  rebuild(compactedLog: Change[]): void {
+    this.state = new Map();
+    this.apply(compactedLog);
+  }
+
+  search(field: string, needle: string): Record<string, unknown>[] {
+    return [...this.state.values()].filter((row) => String(row[field]).includes(needle));
+  }
+}
+```
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Trusting Dual Writes Because They Seem to Work">
+Dual writes fail *silently*: the race condition needs two clients, two systems, and unlucky timing to corrupt state without a single error message, and the partial-failure case looks like a transient blip. If you cannot have exactly-once atomic commit across the systems, do not split the write across them — write once (to the database, or to an outbox in the same transaction) and let a stream propagate the change.
+</Warning>
+
+<Warning title="Snapshotting Without Recording the Log Position">
+A snapshot with no corresponding changelog offset is a snapshot you cannot resume from. Start the stream too early and you apply already-included changes (usually harmless); start too late and you permanently miss the changes in the gap. Either capture the offset atomically with the snapshot, or use an incremental snapshot algorithm.
+</Warning>
+
+- **Confusing event sourcing with CDC.** They share the log shape but not the semantics: CDC events are overwritten-by-compaction state changes; event-sourced events are intent-bearing facts that must all be retained. Applying CDC-style compaction to an event-sourced log destroys the ability to rebuild state.
+- **Treating the CDC stream as a query interface.** A changelog tells you what changed, in order, per key. It does not answer arbitrary questions, and it does not go back before your retention. Anything needing set-level answers still needs the derived view.
+- **Ignoring schema evolution.** The changelog carries the source's schema, which turns an internal implementation detail into a de facto public contract. Without an outbox or a data contract, a harmless column rename becomes a downstream outage.
+- **Forgetting that consumers are async.** The source commits immediately; derived views lag. Features that read a derived view right after writing the source (read-your-own-writes) need the same mitigations as replication lag.
+
+## Failure Scenarios
+
+1. **The connector falls behind.** The CDC connector's target topic fills faster than it can publish during a bulk update (a migration rewriting every row), and consumer lag climbs toward the retention horizon. *Detection:* connector lag metrics versus topic retention. *Recovery:* throttle bulk updates, extend retention temporarily, or snapshot the affected tables instead of streaming the churn.
+2. **The unread poison change.** A change event with a new schema version crashes one consumer; the log keeps advancing, so the consumer's offset stalls and its view drifts. *Detection:* per-consumer lag dashboards plus a dead letter queue for deserialization failures. *Recovery:* fix the consumer, replay from the stuck offset — the durable log makes this a rewind, not a reconstruction.
+3. **The compaction casualty.** A team enables log compaction on a topic whose events are event-sourced *intent* (not last-value-wins state); compaction discards "superseded" events and the rebuilt projection no longer matches. *Detection:* projection rebuild verification against the source. *Prevention:* compaction is correct only when the latest event per key fully determines the key's state.
+4. **Outbox drift.** An application path updates the main tables but forgets to insert the outbox row (both in one transaction, so it is atomic when done — but the insert itself must be written). *Detection:* reconciliation counts between source rows and outbox events. *Recovery:* backfill the outbox for the affected window and let the stream propagate.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A team builds a search index by having the application write to the database and then, in the same request, publish an update message to the search service. Why can the index still end up inconsistent with the database, even when every request succeeds?"
+  options={["Because messages are always dropped by brokers under load", "Because two clients can interleave their writes differently across the two systems, so each system ends with a different final value", "Because search indexes cannot represent database nulls", "Because the database applies writes in random order"]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> This is the dual-write race: client 1 sets X = A and client 2 sets X = B concurrently. The database may serialize A-then-B (final value B) while the search service receives B-then-A (final value A). No request fails, no error appears — the systems are just permanently divergent. Even single-request success cannot save you, because the corruption comes from <em>interleaving</em> across clients, not from failure. The durable fix is to let one system (the database) decide the order and stream the committed changes outward — change data capture.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="You are adding a new materialized-view service to a system that already streams a log-compacted CDC changelog of the source table into Kafka, with unlimited retention on the compacted topic. The source table has 800 million rows and you must not burden the source database with a snapshot. Describe how to bring the new service up, and what property of the compacted log makes this possible."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Start the new consumer at offset 0 of the compacted changelog and scan sequentially to the head, applying events in order. Because compaction retains the most recent value for every key (and tombstones for deleted keys), the scan reconstructs the current contents of the source table — the view builder never queries the source database at all. Once it reaches the head, it continues as a normal tailing consumer and stays current.</p>
+    <p>The enabling property is that the compacted log is a complete, self-contained copy of the table's current state: state is the integral of the changelog, and compaction prunes exactly the history that does not change the integral's final value. The trade-offs to acknowledge: the scan reads a lot of data (sized to the table, not to recent changes), keys never overwritten are all still present, and the source must keep the compacted topic unbounded in time rather than deleting old segments by age.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="advanced"
+  prompt="Explain the statement 'replication is streaming between replicas,' and use it to explain why CDC, an index, and a replica follower are conceptually the same thing."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A leader database appends every committed change to its replication log; followers consume that log sequentially and apply it to their local copy. That is a producer writing to a durable, ordered log and consumers maintaining derived state from it — the definition of a stream pipeline. The log sequence number the follower records is precisely a consumer offset.</p>
+    <p>From this vantage: a replica follower is a consumer whose derived state happens to be an identical copy of the source; a search index is a consumer whose derived state is a different representation of the same data; a cache is a consumer of the same stream applying invalidations. CDC just extends the pattern past the database's boundary to heterogeneous followers. All three rely on the same correctness argument — the state machine replication principle: apply the same events in the same order and the derived state is a deterministic function of the log.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Dual writes keep systems in sync only by luck: concurrent clients can interleave differently across two systems and end with different final values, and partial failures leave them desynchronized with no error — both are cured by making one system the single writer and streaming its committed changes outward.",
+    "Change data capture turns a database's write log into a public event stream: trigger-based CDC is simple but slow and fragile; log-based CDC (Debezium, Kafka Connect) captures every committed change in commit order with no write-path cost.",
+    "Bootstrap a new consumer with a consistent snapshot plus the change stream from the snapshot's log offset — or skip the snapshot entirely by scanning a log-compacted topic that retains the latest value for every key.",
+    "CDC captures low-level state changes (latest event per key determines current value, so compaction works); event sourcing captures application intent (full history is required, compaction does not apply) — same log shape, opposite replay semantics.",
+    "State is the integral of an event stream; the changelog is its derivative. Store the changelog durably and every mutable table, index, cache, and materialized view becomes reproducible derived state.",
+    "Replication is streaming between replicas: the leader's log is the stream, the follower is a consumer, and the same state machine argument that keeps replicas identical also keeps search indexes and caches faithful."
+  ]}
+/>

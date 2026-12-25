@@ -1,0 +1,341 @@
+---
+title: "API and Database Design in Interviews"
+description: "Drive the minutes 9-15 drill: turn extracted entities into REST contracts with idempotency and pagination, then into a normalized schema whose indexes follow directly from your named queries."
+module: "10-interview-preparation"
+order: 4
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["identifying-core-entities", "rest-apis", "data-modeling", "database-indexes"]
+tags: ["interview-prep", "api-design", "rest", "database-schema", "idempotency", "n-plus-1"]
+kind: "interview"
+origin: "newly-authored"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Convert extracted domain entities into well-named **REST resources and endpoints** in under two minutes, including a written request/response contract.
+- Translate those resources into a **normalized relational schema**, choosing primary keys, foreign keys, and money/time representations that survive production edge cases.
+- Derive **database indexes from your named queries** rather than from table shapes, and explain each index in one sentence.
+- Recognize and defuse the three classic Phase 3 pitfalls: **over-fetching**, **missing idempotency**, and **N+1 query patterns**.
+- Narrate API and schema decisions out loud so an interviewer hears explicit trade-off reasoning, not silent drawing.
+
+## Introduction
+
+In the interview framework from [System Design Interview Framework](/courses/system-design/10-interview-preparation/system-design-interview-framework), minutes 9–15 are where your design stops being a list of nouns and becomes a **contract**: what clients send, what servers return, and how state is durably arranged on disk. Interviews are frequently won or lost here because the API and the schema are the two artifacts an interviewer can poke at with precise follow-up questions ("What happens if the client retries this call twice?" or "Walk me through the query that serves this endpoint").
+
+The good news: this phase is the most drillable part of the entire interview. Requirements are fuzzy, bottlenecks require judgment, but the progression from entities to resources to schema is close to mechanical once you have internalized a handful of mapping rules. This lesson turns that progression into a repeatable routine, using a food delivery platform (a DoorDash-style service) as the running example, so that in a real interview you can execute Phase 3 in six minutes with time left to point out your own design's weak spots before the interviewer does.
+
+## The Problem Before the Solution
+
+A mid-sized food delivery startup ships a v1 API designed in a hurry. The mobile team needs order history fast, so the backend adds a single endpoint, `GET /api/getOrderData`, that returns the order, every line item, the full restaurant record, the courier profile, and a live driver location in one 40 KB JSON blob. It works for months.
+
+Then three incidents land in the same quarter:
+
+1. **Duplicate dinners.** A customer's phone drops from 4G to LTE mid-checkout. The mobile client's HTTP library silently retries the `POST` that places the order. The kitchen receives two orders, the customer is charged twice, and support issues refunds all week. The API had no idempotency mechanism at all.
+2. **The slow screen.** The order history screen issues one query per order to fetch line items — 20 orders means 21 round trips to the database. At small scale nobody noticed; at 50,000 concurrent users the database connection pool exhausts and the endpoint's `p99` climbs past four seconds.
+3. **The 40 KB tax.** Because the single mega-endpoint returns everything, every order history refresh moves 40 KB × 20 orders = 800 KB of JSON, of which the UI renders maybe 6%. Bandwidth bills spike and the app feels sluggish on older phones.
+
+All three incidents are **design-time API and schema failures** — not scaling failures, not infrastructure failures. Each would have been caught in six minutes of Phase 3 work: an idempotency key, a batched line-item query, and a response shaped for the consumer. That is exactly what this lesson drills.
+
+## First-Principles Explanation
+
+### Rule Set 1: From Entities to REST Resources
+
+You extracted entities in [Identifying Core Entities](/courses/system-design/10-interview-preparation/identifying-core-entities) — say `Customer`, `Restaurant`, `MenuItem`, `Order`, `OrderItem`, and `DeliveryJob`. Four mapping rules turn them into resources:
+
+1. **Every persistent entity becomes a plural-noun resource.** `Order` becomes `/orders`, `MenuItem` becomes `/menu-items`. Never verbs: `/getOrders` and `/createOrder` immediately reveal a designer who has not separated data from operations.
+2. **Create = `POST` on the collection; read = `GET` with an identifier.** Placing an order is `POST /v1/orders`. Fetching it is `GET /v1/orders/{orderId}`. Inside code blocks and quoted strings these braces are safe; anywhere else, say "the orders collection with the order id in the path."
+3. **Nest only for strict ownership, and at most one level.** `/restaurants/{id}/menu` is reasonable because a menu belongs to exactly one restaurant. `/customers/{id}/orders/{id}/items/{id}` is not — deep nesting couples clients to your data layout and makes caching harder.
+4. **Non-CRUD business transitions get their own sub-resource.** Canceling an order is not a generic field edit; it triggers refunds, kitchen notifications, and courier reassignment. Model it as `POST /v1/orders/{id}/cancellation` rather than `PATCH /v1/orders/{id}` with a status field, so the transition can be audited, authorized, and rate-limited on its own.
+
+### Rule Set 2: Designing the Request/Response Contract
+
+Write the contract for two or three endpoints only — the ones on the critical path — and include four things every time:
+
+- **An idempotency mechanism on every mutating endpoint.** Accept an `Idempotency-Key` header (a UUID the client generates per logical operation). Retries of the same key must return the original result, not create a second order.
+- **A pagination scheme on every list endpoint.** Prefer **cursor pagination** (`?limit=20&cursor=eyJvcmRlcl9pZCI6...`) over offset pagination: offset scans get linearly slower as pages go deeper, while cursors stay O(log n) — a point worth making aloud since it connects API design to B+Tree mechanics from [Database Indexes](/courses/system-design/03-databases/database-indexes).
+- **Explicit status fields, not booleans.** `status: "PLACED" | "ACCEPTED" | "PICKED_UP" | "DELIVERED" | "CANCELLED"` carries the state machine you defined during entity modeling; `is_done: true` hides it.
+- **Money as integer cents, times as UTC.** `total_cents: 3490` and ISO-8601 UTC timestamps avoid floating point drift and timezone ambiguity — small details that signal production experience.
+
+### Rule Set 3: From Resources to a Normalized Schema
+
+The schema is the entity list with types, keys, and constraints attached:
+
+- **1:N relationships** put the foreign key on the many side (`orders.customer_id` references `customers`).
+- **M:N relationships** get a junction table (`order_items` with a composite primary key of `(order_id, item_id)`), never an embedded array — unbounded lists inside a row are the classic modeling trap covered in [Identifying Core Entities](/courses/system-design/10-interview-preparation/identifying-core-entities).
+- **Freeze prices at purchase time.** `order_items.unit_price_cents` copies the price from `menu_items` at order time; menus change daily, and an invoice must show what the customer actually paid.
+- **Derive indexes from queries, not tables.** For each endpoint you wrote, name the query it runs, then index for that query's filter and sort columns. `GET /v1/customers/{id}/orders` runs "newest 20 orders for this customer," which demands an index on `(customer_id, placed_at DESC)`. An index you cannot attach to a named query is dead weight that only slows writes.
+
+### The Three Classic Pitfalls
+
+**Over-fetching** means returning fields or embedded objects the consumer does not need. The mega-endpoint in the intro story is the extreme case, but over-fetching also appears as embedding courier GPS inside `GET /orders/{id}` when the tracking screen polls a separate lightweight endpoint anyway. Fixes: shape responses to the consuming screen, keep volatile sub-resources (live location) behind their own endpoints, and paginate everything.
+
+**Missing idempotency** means a retried `POST` creates a second real-world effect. On flaky mobile networks, silent retries are a statistical certainty, not an edge case. The fix has two halves that reinforce each other: the API contract accepts an idempotency key, and the database enforces `UNIQUE (customer_id, idempotency_key)` so that even a buggy client cannot corrupt state. This is the same principle as the distributed-systems lesson on [Idempotency](/courses/system-design/05-distributed-systems/idempotency), applied at the HTTP boundary.
+
+**N+1 query patterns** mean running one query for a parent list, then one more query per row for children (20 orders, then 20 line-item queries). Each round trip costs 1–3 ms of network and scheduling latency, and each holds a connection. Fixes: a single join, a batched `IN (...)` query, or a denormalized summary field (`orders.item_count`) when the child rows are not actually needed. Interviewers probe for N+1 constantly because it is the most common production performance bug that survives code review.
+
+### Narrating Phase 3 Out Loud
+
+Silence kills interviews. Use these sentence templates as you draw:
+
+- *"I'll model this as a separate `order_items` table rather than an embedded list, because a power user's order history grows without bound and embedded arrays violate first normal form at scale."*
+- *"I'm adding an idempotency key on `POST /orders` because mobile clients silently retry on network switches, and duplicated orders are our worst support ticket class."*
+- *"The index I want is `(customer_id, placed_at descending)` — it exists precisely to serve the order-history endpoint, which always filters by customer and sorts by recency."*
+
+Each sentence names a decision, the driver, and the accepted cost. That is the five-part trade-off cadence from [Communicating Trade-Offs](/courses/system-design/10-interview-preparation/communicating-trade-offs), compressed to one breath.
+
+## Practical Worked Examples
+
+Work through the full progression for the food delivery platform in interview-realistic time. Scope assumed from Phase 1: 5M customers, 50,000 restaurants, 1M orders/day, mobile-first clients on unreliable networks.
+
+<WorkedExample title="Entities to Endpoints in 90 Seconds">
+Named entities: `Customer`, `Restaurant`, `MenuItem`, `Order`, `OrderItem` (junction), `DeliveryJob`.
+
+Critical-path endpoints, written on the board verbatim:
+
+1. `POST /v1/orders` — place an order (header: `Idempotency-Key`).
+2. `GET /v1/orders/{orderId}` — order detail for the status screen.
+3. `GET /v1/customers/{id}/orders?limit=20&cursor=...` — order history, cursor-paginated.
+4. `POST /v1/orders/{orderId}/cancellation` — explicit state transition.
+5. `GET /v1/restaurants/{id}/menu` — browse menu (heavily cached, read/replica friendly).
+6. `GET /v1/delivery-jobs/{id}/location` — volatile live GPS, polled separately.
+</WorkedExample>
+
+Now quantify the three pitfalls so you can cite real numbers when you name them:
+
+<Calculation title="The Cost of Over-Fetching and N+1 on the Order History Screen" summary="Shaping the response cuts payload 85%; batching cuts 21 round trips to 2">
+1. Over-fetching math (mega-endpoint vs shaped response):
+   - Mega-endpoint per order: 40 KB (order + items + restaurant + courier + history)
+   - Shaped list-item per order: about 300 bytes (id, restaurant name, status, total, placed_at)
+   - History screen payload: 20 orders x 40 KB = 800 KB vs 20 x 300 B = 6 KB
+   - Reduction: (800 - 6) / 800 = 99.25% smaller; even comparing only the rendered 6%, we move 94% wasted bytes on every refresh.
+
+2. N+1 math (1 database round trip is roughly 1-2 ms + connection hold):
+   - Naive: 1 orders query + 20 item queries = 21 round trips x 1.5 ms = 31.5 ms of pure waiting, serialized.
+   - Batched: 1 orders query + 1 batched IN query on order ids = 2 round trips x 1.5 ms = 3 ms.
+   - Connection pool impact: at 5,000 history requests/s, naive holds 21 connections' worth of work; with a 200-connection pool, the batched version leaves 15x headroom.
+
+3. Duplicate-order math without idempotency (assuming 1M orders/day, 2% of mobile POSTs retry once):
+   - Duplicates per day: 1,000,000 x 0.02 = 20,000 duplicate orders/day
+   - At an average ticket of 3490 cents, refund friction plus kitchen waste makes this a multi-million-dollar annual bug.
+   - One UNIQUE constraint turns the bug into a returned-existing-order response.
+</Calculation>
+
+Finally, sketch the schema on the board. The DDL in the code section below is the full artifact; in the interview, write table names, key columns, and the two or three indexes that matter, and say the rest: *"Every other column is standard — timestamps, soft references; I'll skip writing those to save time."*
+
+## Step-by-Step Walkthrough
+
+The six-minute Phase 3 routine, timed:
+
+1. **Minute 1 — Entities on the board.** Copy the 3–6 entities from your Phase 3 entity work (or derive them now if you skipped ahead). Mark each with its churn class: reference data, transactional state, or ephemeral telemetry.
+2. **Minutes 2–3 — Endpoints and contracts.** Write 4–6 endpoints with one request/response example for the most complex one (`POST /orders`). State the idempotency rule and pagination scheme out loud as you write them.
+3. **Minutes 4–5 — Schema and keys.** Draw the tables and relationships. State the two or three invariants the database itself must enforce: uniqueness on `(customer_id, idempotency_key)`, foreign keys on ownership, price frozen in `order_items`.
+4. **Minute 6 — Indexes from named queries and a pitfalls audit.** For each read endpoint, name the query and add the index. Then audit yourself: "Do I have idempotency on every mutation? Cursor pagination on every list? Any place I loop queries?" Answering your own audit before the interviewer asks is a strong senior signal.
+
+The entity-relationship picture you should have on the board at the end of minute 5:
+
+<ArchitectureDiagram
+  title="Food Delivery Schema: Entities and Relationships"
+  caption="Six entities with two junction-style relationships; the schema is normalized with prices frozen in order_items and live GPS kept out of durable tables entirely."
+>
+```mermaid
+erDiagram
+  CUSTOMERS ||--o{ ORDERS : places
+  RESTAURANTS ||--o{ MENU_ITEMS : offers
+  RESTAURANTS ||--o{ ORDERS : receives
+  ORDERS ||--|{ ORDER_ITEMS : contains
+  MENU_ITEMS ||--o{ ORDER_ITEMS : "priced into"
+  ORDERS ||--o| DELIVERY_JOBS : "assigned to"
+```
+</ArchitectureDiagram>
+
+### Component and Query Responsibilities
+
+- **`customers` / `restaurants` / `menu_items`** are reference-data entities: low write churn, high read cacheability — natural candidates for the cache-aside pattern from [Cache-Aside](/courses/system-design/04-caching/cache-aside) and for read replicas.
+- **`orders` / `order_items`** are transactional state: every write passes an idempotency check, and the composite unique key plus a status state machine are the two invariants that keep retries and crashes from corrupting money.
+- **`delivery_jobs`** is transactional but its live GPS child data never touches this schema — it lives in an in-memory store with a TTL, exactly the ephemeral-telemetry split taught in [Identifying Core Entities](/courses/system-design/10-interview-preparation/identifying-core-entities).
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  title="Phase 3 Design Forks and Their Consequences"
+  caption="Each API or schema fork trades a property you can name in one sentence; commit out loud and state the mitigation."
+>
+
+| Fork | Option A | Option B | Deciding Question | Accepted Cost of the Usual Winner |
+| :--- | :--- | :--- | :--- | :--- |
+| Response shape | One mega-endpoint returning everything | Purpose-shaped endpoints per screen | Does the consumer render more than about 30% of the payload? | More endpoints to version and document |
+| Pagination | Offset (`?page=5`) | Cursor (`?cursor=...`) | Do users or background jobs reach deep pages? | Cursors are opaque and harder to jump arbitrarily |
+| Idempotency | Unique constraint per (owner, key) | Client-side deduplication only | Can a retried write cost money? | A failed-after-commit response needs a "completed with error" representation |
+| Items modeling | Embedded list on `orders` | Junction table `order_items` | Is the child list bounded forever? | A join or batched fetch instead of a single row read |
+| Price storage | Reference `menu_items.price` live | Frozen `unit_price_cents` in `order_items` | Must invoices reproduce historical prices? | Slight storage duplication |
+
+</TradeOffTable>
+
+The last two rows deserve a note: denormalizing the frozen price into `order_items` is a deliberate, bounded denormalization — the kind [Denormalization](/courses/system-design/03-databases/denormalization) endorses when the copy has a clear owner and a clear reason. Saying "I denormalize here because invoices are append-only history, and I keep live prices in the menu table" is exactly the trade-off narration interviewers score.
+
+## Real-World Engineering Context
+
+- **Stripe's idempotency keys (verified):** Stripe's public REST API documents `Idempotency-Key` headers on all POST endpoints: the first execution's result is saved for 24 hours and retries with the same key replay the original response, including the original error. Their stated motivation is precisely the retry-on-network-flakiness scenario above. Citing this in an interview grounds the pattern in a production API your interviewer likely uses.
+- **GitHub's cursor pagination (verified):** GitHub's REST API migrated its pagination model toward opaque cursors in part because deep offset pages were both slow and unstable as repositories changed under the pager — a live demonstration of the offset-vs-cursor fork.
+- **GraphQL's origin (verified history):** Facebook built GraphQL for mobile clients specifically to kill over-fetching — REST endpoints returned fixed shapes that low-bandwidth phones did not need. In an interview, mentioning GraphQL as the systematic fix for over-fetching, while noting its caching and N+1-resolution complexity, shows you understand *why* the alternative exists rather than that it exists.
+- **A note on proportion:** the six-table schema above is an interview-sized artifact. Real food delivery systems carry hundreds of tables — the skill being tested is whether the 5 tables you choose are the right 5, not whether you can enumerate a data dictionary.
+
+## Code / Pseudocode Example
+
+The DDL you should be able to write (or say) at the end of minute 5, plus the one query that makes idempotency real:
+
+```sql
+CREATE TABLE customers (
+  customer_id  UUID PRIMARY KEY,
+  email        TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE restaurants (
+  restaurant_id UUID PRIMARY KEY,
+  name          TEXT NOT NULL,
+  is_open       BOOLEAN NOT NULL DEFAULT true,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE menu_items (
+  item_id       UUID PRIMARY KEY,
+  restaurant_id UUID NOT NULL REFERENCES restaurants(restaurant_id),
+  name          TEXT NOT NULL,
+  price_cents   INTEGER NOT NULL CHECK (price_cents >= 0),
+  is_available  BOOLEAN NOT NULL DEFAULT true
+);
+
+CREATE TABLE orders (
+  order_id          UUID PRIMARY KEY,
+  customer_id       UUID NOT NULL REFERENCES customers(customer_id),
+  restaurant_id     UUID NOT NULL REFERENCES restaurants(restaurant_id),
+  idempotency_key   UUID NOT NULL,
+  status            TEXT NOT NULL
+                    CHECK (status IN ('PLACED','ACCEPTED','PICKED_UP',
+                                      'DELIVERED','CANCELLED')),
+  total_cents       INTEGER NOT NULL CHECK (total_cents >= 0),
+  placed_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (customer_id, idempotency_key)
+);
+
+-- Serves "newest 20 orders for this customer" in one index seek.
+CREATE INDEX idx_orders_customer_recent
+  ON orders (customer_id, placed_at DESC);
+
+CREATE TABLE order_items (
+  order_id        UUID NOT NULL REFERENCES orders(order_id),
+  item_id         UUID NOT NULL REFERENCES menu_items(item_id),
+  quantity        SMALLINT NOT NULL CHECK (quantity > 0),
+  unit_price_cents INTEGER NOT NULL,  -- frozen at purchase time
+  PRIMARY KEY (order_id, item_id)
+);
+
+-- The idempotent insert: a retry loses the race and becomes a lookup.
+INSERT INTO orders (order_id, customer_id, restaurant_id,
+                    idempotency_key, total_cents)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (customer_id, idempotency_key)
+DO UPDATE SET order_id = orders.order_id
+RETURNING order_id, status;
+```
+
+### How This Code Works and Its Limitations
+
+- **Inputs and outputs:** the client supplies `(customer_id, idempotency_key)`; a first call inserts and returns the new `order_id`; a retried call hits the unique constraint, and `ON CONFLICT ... RETURNING` hands back the *original* order's id so both calls converge on one order. Line items are inserted in the same transaction as the order row.
+- **Design rationale:** the `ON CONFLICT` target is the composite unique key — which means the database alone enforces exactly-once logical creation, even if the application layer has a bug. The check constraints make illegal state unrepresentable rather than merely discouraged.
+- **Limitations:** this single-row-transaction pattern assumes order creation is one database; at very high write volume you would shard by `customer_id` (as in [Partitioning and Sharding](/courses/system-design/03-databases/partitioning-and-sharding)), and the `ON CONFLICT DO UPDATE` trick needs the key to be shard-local — one more reason `customer_id` is a good shard key candidate.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Designing Endpoints Before Naming Queries">
+An endpoint you cannot attach a concrete query to is a guess. Work endpoint-by-endpoint: contract first, then the exact query, then the index. Reverse the order and you will draw indexes that sound plausible but serve no request.
+</Warning>
+
+- **Verbs in URLs and RPC-style endpoints:** `POST /createOrder` and `GET /getOrderData` conflate operation and data, block caching, and telegraph inexperience. Resources plus explicit transition sub-resources separate the two cleanly.
+- **Trusting client-side idempotency alone:** "The mobile app will deduplicate retries" fails the moment a different client version, a web client, or a retry at the HTTP library layer appears. The database unique constraint is the backstop that makes the guarantee independent of client behavior.
+- **Offset pagination on unbounded feeds:** `?page=10000` forces the database to walk and discard 200,000 rows to return 20. Say this sentence aloud when you choose cursors — it converts a buzzword into a demonstrated cost model.
+- **Indexing every column "for safety":** each secondary index taxes every write and inflates the working set. An index exists to serve a named query; anything else is write amplification you must justify or delete.
+
+## Failure Scenarios
+
+1. **Retry storm duplicates (missing idempotency):** a mobile carrier NAT resets connections for 30 seconds; thousands of in-flight checkout POSTs retry. Without idempotency keys, the order table fills with paired duplicates and the kitchen double-cooks. *Detection:* duplicate-detection job on `(customer_id, restaurant_id, placed_at within 60s)`. *Recovery:* deduplicate with refunds; then ship the unique constraint and backfill keys with a recorded migration.
+2. **Connection-pool exhaustion from N+1:** a new "order details with everything" screen issues a query per order item. Pool wait time climbs, the API times out, and the health check — which uses no database — still reports green. *Detection:* pool wait time and query-per-request metrics, both from [Monitoring](/courses/system-design/07-security-reliability/monitoring). *Recovery:* batch the child fetch and cap items-per-request.
+3. **The silent full-table scan:** the order history endpoint works in staging with 500 rows; in production the `(customer_id, placed_at)` index is missing and every history load scans millions of rows, crushing buffer-cache hit rates for all other queries. *Detection:* slow-query log plus a load test that seeds realistic row counts before launch. *Recovery:* add the index online, then make "index per named query" a review checklist item — which is exactly the audit step in the walkthrough above.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="A candidate designing a ticket booking API proposes `PATCH /v1/bookings/{id}` with a body containing `{'status': 'CANCELLED'}` as the only way to cancel a booking. What is the strongest objection?"
+  options={[
+    "PATCH cannot be idempotent, so the cancel action could fire twice",
+    "Cancellation is a business transition with side effects such as refunds and seat release, so it deserves its own auditable sub-resource like POST /v1/bookings/{id}/cancellation, plus a state-machine guard",
+    "JSON bodies are not allowed on PATCH requests by the HTTP specification",
+    "The endpoint should use PUT because PATCH is deprecated",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>Cancellation is not a generic field edit — it triggers refunds, seat release, and notifications. A dedicated transition endpoint can carry its own authorization, rate limits, audit trail, and idempotency semantics, and the state machine guard prevents impossible transitions (cancelling an already-completed booking).</p>
+    <p>Option A is wrong because PATCH <em>can</em> be idempotent; the deeper issue is conflating data edits with business transitions. Options C and D are factually wrong about HTTP.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Explain why 'derive indexes from named queries' is a better rule than 'index every column that appears in a WHERE clause'."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>Every secondary index costs a write: each <code>INSERT</code> or <code>UPDATE</code> must maintain every index, inflating write latency, WAL volume, and buffer-pool pressure. Indexing every filtered column optimizes reads blindly while taxing the write path for indexes that may serve negligible traffic.</p>
+    <p>Naming the query forces you to combine columns the way the query actually uses them: <code>(customer_id, placed_at DESC)</code> serves "newest 20 orders for this customer" in one seek, whereas two separate single-column indexes still leave the database merging sorted lists and paying a sort for the top-20. The named-query rule ties every index to measurable request traffic, so each index can justify its write cost.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your order-history endpoint at 5,000 requests per second currently returns 20 orders with 21 database round trips per request. The team proposes buying a database with 5x the connections instead. Evaluate the proposal and give a better one, with numbers."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>The proposal treats the symptom.</strong> At 21 round trips per request and 5,000 requests/s, the database fieldwork is 105,000 sequential round trips/s at roughly 1.5 ms each — about 157 seconds of serialized latency per second of wall time. Scaling connections 5x costs roughly 5x and only widens the bottleneck; the per-request latency (and hence user-visible response time) barely improves, because the 21 round trips are serialized per request.</p>
+    <p><strong>The better fix:</strong> batch the child fetch into one <code>IN (...)</code> query — 2 round trips per request, about 3 ms instead of 31.5 ms of waiting, roughly a 10x latency improvement, and about 10x less connection-hold time, all on the existing hardware. Then cache the reference data (restaurant names) with cache-aside so the common path touches the database even less. Buying hardware is appropriate only after the query pattern is fixed.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={4}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="Write the two-table schema and the two indexes for a 'save for later' bookmarking feature: users bookmark restaurants and the app shows 'my saved restaurants, most recently saved first'. State the idempotency mechanism for the save action."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>A junction table is the right shape, because users and restaurants are M:N:</p>
+    <pre><code>CREATE TABLE bookmarks (&#123;
+  user_id       UUID NOT NULL REFERENCES users(user_id),
+  restaurant_id UUID NOT NULL REFERENCES restaurants(restaurant_id),
+  saved_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, restaurant_id)
+&#125;);
+CREATE INDEX idx_bookmarks_user_recent ON bookmarks (user_id, saved_at DESC);</code></pre>
+    <p>The composite primary key makes the save action idempotent at the storage layer: the endpoint is <code>PUT /v1/users/&#123;id&#125;/bookmarks/&#123;restaurant_id&#125;</code> (or a POST with <code>ON CONFLICT DO NOTHING</code>) — pressing "save" twice converges to one row instead of duplicating. The index serves the named query "most recently saved first" exactly; no other index is needed, since the PK already accelerates existence checks.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Phase 3 is a mechanical progression: entities to plural-noun resources, resources to contracts with idempotency and cursor pagination, contracts to a normalized schema, and named queries to indexes.
+- Enforce exactly-once logical creation in the database itself — a unique constraint on (owner, idempotency key) — so the guarantee survives buggy or retrying clients.
+- Over-fetching, missing idempotency, and N+1 are the three classic Phase 3 failures; quantify them (bytes moved, duplicates per day, round trips per request) when you name them aloud.
+- Freeze historical facts (prices) in the transactional record and keep volatile telemetry (live GPS) out of the durable schema entirely.
+- Narrate every fork in one sentence: decision, driver, accepted cost, mitigation — the same cadence as the full trade-off protocol in [Communicating Trade-Offs](/courses/system-design/10-interview-preparation/communicating-trade-offs).
+</KeyTakeaways>

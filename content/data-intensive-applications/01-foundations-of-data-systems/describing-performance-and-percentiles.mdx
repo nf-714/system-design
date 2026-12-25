@@ -1,0 +1,303 @@
+---
+title: "Describing Performance with Percentiles"
+description: "Why latency and response time are different things, why the mean hides what users actually experience, how to compute p50/p95/p99 from raw response times, why tail latency amplifies across fan-out calls, and how the home-timeline problem at a social network forces these ideas together."
+module: "01-foundations-of-data-systems"
+order: 3
+difficulty: "intermediate"
+readingTime: 16
+prerequisites: ["data-intensive-applications-and-trade-offs", "operational-vs-analytical-systems"]
+tags: ["latency", "response-time", "percentiles", "p99", "tail-latency", "fan-out", "slo"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Distinguish **response time**, **service time**, **queueing delay**, and **latency**, and explain why response time must be measured from the client side.
+- Explain why the arithmetic mean misrepresents a service's typical behavior and compute **p50, p95, and p99** correctly from a raw list of response times.
+- Quantify **tail latency amplification**: given a backend's slow-call probability and a fan-out factor, calculate the probability that an end-user request is slow.
+- Apply these tools to a realistic case study — the **home timeline** of a social network — where load parameters, fan-out, and percentile targets decide the architecture.
+
+## Introduction
+
+'How fast is the service?' feels like a question with a numeric answer, and it is — but not the one most dashboards show. Response time is not a single number; it is a *distribution* that shifts with every context switch, TCP retransmission, garbage-collection pause, and queueing backlog. A service with a mean response time of 200 ms may still leave 1 request in 100 waiting more than a second — and if your frontend makes 100 backend calls per page, almost *every* page is slow.
+
+This lesson builds the vocabulary and the arithmetic to talk about performance honestly. If you have already worked through the system design course's companion lesson on latency versus throughput (`/courses/system-design/01-fundamentals/latency-vs-throughput`), you know that these two metrics answer different questions: throughput is about resources and cost, latency about user experience. Here we go deeper into the latency side: how to measure it, why the mean lies, what p50/p95/p99 actually promise, and how a single slow backend call poisons a fan-out. The same numbers feed capacity planning, which the companion course covers in `/courses/system-design/01-fundamentals/capacity-estimation` — this lesson is the language those estimates are written in.
+
+## The Problem Before the Solution
+
+You own the checkout API. The dashboard shows mean response time: 180 ms, green, flat. At 9 p.m. the support queue lights up: 'checkout hangs for 20 seconds then errors.' The dashboard still shows 190 ms.
+
+What happened is invisible to a mean: 98.5% of requests complete in about 150 ms, but during a background job every evening, a batch of requests queues behind a disk flush and takes 12–20 seconds. Those outliers are 1.5% of traffic — enough to move the mean by only a few milliseconds, and enough to produce hundreds of thousands of failed purchases per month. Two questions the mean cannot answer: *how many users* hit the slow path, and *which users* — and as Amazon has observed, the customers with the slowest requests are often those with the most data and history, in other words the most valuable ones.
+
+The problem before the solution is a measurement problem: 'average response time' is not a description of the service. What users experience is a *percentile* of a distribution, and what an architecture must survive is the *composition* of many such distributions — because a modern page fans out into dozens of backend calls, and waits for the slowest of them. The rest of the lesson makes both statements quantitative.
+
+## First-Principles Explanation
+
+### Throughput and Response Time
+
+Two families of metrics describe a service's performance:
+
+- **Throughput** — the number of requests (or bytes) processed per second. For a fixed hardware allocation there is a maximum; throughput determines how many servers you need, hence cost.
+- **Response time** — the elapsed time from the moment a client sends a request until it receives the answer. Users care about this.
+
+The two interact through **queueing**. At low utilization a request is served immediately; as throughput approaches the hardware's maximum, arriving requests find the CPU busy with earlier ones and wait. Queueing delay grows sharply — not linearly — as you approach capacity, which is why a system that 'ran fine at 80% load' falls apart at 95%: response time explodes long before throughput physically maxes out. This is also why operating targets and SLOs are set well below theoretical capacity.
+
+### Latency versus Response Time
+
+The two words are used interchangeably in casual speech, but they name different things:
+
+- **Response time** is what the *client* sees: the total elapsed time, including every delay incurred anywhere in the system.
+- **Service time** is the duration the service is *actively processing* the request.
+- **Queueing delay** is time spent waiting: for a CPU, for a lock, for an outbound network interface to free up. It can occur at several points.
+- **Latency** is a catch-all for time during which the request is *not being actively processed* — it is 'latent'. Network latency is the time request and response packets spend in flight.
+
+The distinction matters because queueing delay is invisible from inside the service and dominant in the tail. A server can process every request in 5 ms of service time and still show clients 900 ms response times if each request waits behind slow predecessors — an effect called **head-of-line blocking**, since a server processes only a few things in parallel (roughly its CPU core count) and a small number of slow requests holds up everyone behind them. Two consequences follow: measure response times from the *client side* (server-side timing excludes the queue), and when load-testing, keep sending requests without waiting for previous responses — a client that waits serially keeps test queues unrealistically short and flatters the system.
+
+### Why the Mean Lies, and What Percentiles Promise
+
+Even the same request, repeated, produces different response times every trial: a context switch, a lost packet and TCP retransmission, a GC pause, a disk page fault, even mechanical vibration in the rack add random delays (variation in network delay is called **jitter**). So response time must be described as a distribution, and the arithmetic mean is a poor summary of it: a single 10-second outlier among a million fast requests drags the mean while telling you nothing about how many users suffered, or which ones.
+
+Sort the response times from fastest to slowest and read off **percentiles**:
+
+- The **median (p50)** is the halfway point: half of requests are faster, half slower. It is the best single answer to 'how long do users typically wait?'
+- **p95, p99, p999** mark the thresholds below which 95%, 99%, 99.9% of requests complete. These upper reaches are the **tail latency**.
+
+If p95 is 1.5 s, then 5 requests in 100 take 1.5 s or longer. Percentiles convert a vague 'it's slow sometimes' into a contract, which is why **service level objectives (SLOs)** are written with them: 'median response time under 200 ms and p99 under 1 s, with at least 99.9% of valid requests answered without error.' A **service level agreement (SLA)** is the contractual version, specifying what happens (refunds, penalties) when the SLO is breached.
+
+### Tail Latency Amplification
+
+High percentiles matter twice over. First, directly: the slowest requests often belong to your heaviest users. Second — and this is the part that surprises engineers — tails *amplify* when a request fans out.
+
+A single end-user request typically triggers several backend calls (fetch the ad, the recommendations, the user profile, the experiment flags...), issued in parallel. The request completes only when the *slowest* call completes. If each backend call is slow with probability p, all k calls are fast with probability `(1 - p)^k`, so the end-user request is slow with probability:
+
+`P(slow request) = 1 - (1 - p)^k`
+
+For small p this is roughly `k × p`. A 1% slow-call rate sounds excellent until it meets a 20-call fan-out: `1 - 0.99^20 ≈ 18%`. Your backend's p99 is your frontend's p82. We will compute this precisely in the worked examples — including the sobering inversion: to keep a 100-call page inside its own p99 target, each backend call must satisfy its p99.99 target.
+
+### Case Study Setup: The Home Timeline
+
+To ground all of this, we will use a running example adapted from a social network in the style of X/Twitter (a simplified model, but based on publicly reported scale): 500 million posts per day — about 5,800 posts per second on average, spiking to as much as 150,000 per second during major events. The average user follows 200 accounts, and suppose 10 million users are online simultaneously. The two operations to support:
+
+1. **Post** — a user publishes a message.
+2. **Home timeline** — a user views recent posts from everyone they follow.
+
+Posts should reach followers' timelines within about five seconds. The naive implementation runs a SQL join — `posts` joined to `follows` filtered by the current user, sorted by time — on every timeline view. We will see why that collapses, and why the fix is a trade of read-time work for write-time work, which is exactly the kind of decision percentiles let you price.
+
+## Practical Worked Examples
+
+### Computing percentiles from raw data
+
+<Calculation title="Percentile Math on 20 Real Response Times" summary="Sort, index, read off p50, p95, p99 — and compare with the mean">
+Raw response times for 20 requests (milliseconds), in arrival order:
+133, 138, 150, 155, 160, 148, 133, 200, 175, 145, 152, 149, 210, 144, 147, 151, 139, 158, 146, 400
+
+Step 1 — sort ascending:
+133, 133, 138, 139, 144, 145, 146, 147, 148, 149, 150, 151, 152, 155, 158, 160, 175, 200, 210, 400
+
+Step 2 — mean (arithmetic):
+sum = 3,342 ms over 20 requests
+mean = 3342 / 20 = 167.1 ms
+
+Step 3 — median (p50): halfway point of the sorted list; with an even count, average the 10th and 11th values:
+(149 + 150) / 2 = 149.5 ms
+
+Step 4 — p95: the smallest value at position ceil(0.95 x 20) = 19:
+the 19th sorted value = 210 ms
+So 95% of requests finish within 210 ms; 1 in 20 is slower.
+
+Step 5 — p99: position ceil(0.99 x 20) = 20:
+the 20th sorted value = 400 ms
+So the worst request of this sample took 400 ms — 2.7x the mean.
+
+Reading: the mean (167 ms) sits well above the median (149.5 ms) because one
+400 ms outlier pulls it up. If you reported the mean, you would claim the
+service is 12% slower than typical; if you reported only the median, you would
+hide that 1 request in 20 exceeds 210 ms. Both numbers together tell the truth.
+</Calculation>
+
+Two practical notes. First, with only 20 samples p99 is literally just the worst request; real dashboards compute percentiles over rolling windows of thousands of requests, using approximate algorithms (HdrHistogram, t-digest, DDSketch) because sorting every window is too expensive. Second — a famous trap — **never average percentiles**: taking the mean of ten machines' p99s is mathematically meaningless, because the result is not the p99 of anything. To aggregate across machines or time, add the *histograms*, then read percentiles off the merged histogram.
+
+### Tail latency amplification, calculated
+
+<Calculation title="Fan-Out Tail Amplification: Backend p99 Becomes Frontend p82" summary="Probability that at least one of k parallel backend calls is slow">
+Setup: a page issues k backend calls in parallel. Each call is slow
+(longer than the SLO) with probability p = 1% — i.e., backend p99 meets the SLO.
+All k calls are fast with probability (1 - p)^k, so:
+
+P(at least one slow call) = 1 - (1 - p)^k
+
+Case 1: k = 20 calls per page
+  (0.99)^20 = e^(20 x ln 0.99) = e^(20 x -0.010050) = e^-0.20101 = 0.8179
+  P(slow page) = 1 - 0.8179 = 0.1821, i.e. about 18.2%
+  The backend's p99 has become the page's p82: 1 page in 5.5 is slow.
+
+Case 2: k = 100 calls per page
+  (0.99)^100 = e^(100 x -0.010050) = e^-1.00503 = 0.3660
+  P(slow page) = 1 - 0.3660 = 0.6340, i.e. about 63.4%
+  Nearly two of every three pages hit at least one slow call.
+
+Case 3 — the inversion: suppose the PAGE must meet p99, i.e. P(slow page) &lt;= 1%.
+  With k = 100 calls we need (1 - p)^100 &gt;= 0.99
+  1 - p &gt;= 0.99^(1/100) = e^(ln 0.99 / 100) = e^-0.0001005 = 0.9998995
+  p &lt;= 0.01005%, roughly 1 in 10,000 calls
+  So each backend call must satisfy the SLO at its p99.99 — two orders of
+  magnitude stricter than p99. This is why large sites chase p999 and beyond.
+</Calculation>
+
+### Case study arithmetic: polling versus fan-out
+
+<Calculation title="Home Timeline: Why Polling a Join Collapses and Fan-Out Wins" summary="Load math for the naive and materialized designs">
+Given: 500M posts/day = 500,000,000 / 86,400 = 5,787, call it 5,800 posts/s average;
+average user follows 200 accounts; 10M users online simultaneously.
+
+Design A — poll a join every 5 seconds:
+  Timeline queries per second = 10M online users / 5 s = 2,000,000 queries/s
+  Each query merges recent posts of 200 followed accounts:
+  2,000,000 x 200 = 400,000,000 post lookups per second
+  Users following tens of thousands of accounts make the worst case far worse.
+  This volume of random lookups and sorting is untenable.
+
+Design B — fan-out on write (precompute each user's timeline):
+  When a user posts, insert the post into the home-timeline cache of each follower.
+  Average fan-out factor = 200 followers:
+  5,800 posts/s x 200 = 1,160,000 timeline writes per second (about 1.16M/s)
+  Timeline READS become a cheap cache hit — one lookup per view.
+
+Comparing: Design A costs 400M lookups/s on the read path.
+Design B costs about 1.16M writes/s on the write path — a roughly 345x reduction
+in per-operation load, paid by doing more work per post.
+
+The catch is variance: a celebrity with 100M followers makes ONE post equal
+100,000,000 timeline writes. The average (200) hides the extreme cases, which is
+exactly why load descriptions need distributions, not just means.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+How an engineer reasons from the timeline requirement to the architecture, using percentile thinking at every step:
+
+1. **State the load parameters, not just the totals.** Posts per second (5,800 avg, 150k spike), followers per user (200 *average*, 100M maximum), online users (10M), and the read:write ratio — timeline views vastly outnumber posts. The distribution of followers-per-user matters more than its mean.
+2. **Reject the polling design on arithmetic.** As computed above, 2M joins per second against 200-account fan-in is hopeless; even the median request would be expensive, and the p99 (a user following 20,000 accounts) would be catastrophic.
+3. **Materialize the timeline.** Precompute each user's home timeline into a cache — a **materialized view**: reads become O(1) cache hits; new posts are fanned out to followers' timelines at write time, like delivering mail to mailboxes. Note what happened: we moved work from the read path to the write path, because the workload is read-dominated.
+4. **Handle the tail of the follower distribution.** Two extremes break the average: (a) users who follow *many* prolific accounts get a high write rate into a timeline they will never fully read — for them, dropping some timeline writes and showing a sample is acceptable; (b) *celebrities* with millions of followers make fan-out-on-write explosive — and dropping their posts is not acceptable. The established fix is a hybrid: fan out ordinary posts at write time, but keep celebrity posts out of the per-follower mailboxes and merge them into the timeline at read time.
+5. **Set the SLOs and measure from the right place.** 'Timeline loads in under 200 ms at p50 and under 1 s at p99' — measured client-side, on the merged histogram, with freshness of the materialized view monitored separately (the five-second delivery target).
+
+<ArchitectureDiagram
+  title="Fan-Out on Write: Materialized Home Timelines with a Celebrity Exception"
+  caption="Ordinary posts are pushed into each follower's precomputed timeline cache; celebrity posts are merged at read time, keeping a single 100M-follower post from triggering 100M cache writes."
+  chart={`
+flowchart LR
+  U["Posting user"] --> API["Post API"]
+  API --> DB[("Posts database (system of record)")]
+  API --> FO[["Fan-out service"]]
+  FO --> T1[("Follower A timeline")]
+  FO --> T2[("Follower B timeline")]
+  FO --> T3[("Follower C timeline")]
+  CEL["Celebrity post"] --> CDB[("Celebrity posts (stored separately)")]
+  R["Reader requests home timeline"] --> MG["Timeline merge (read path)"]
+  T1 --> MG
+  CDB --> MG
+  MG --> R
+`}
+/>
+
+Responsibilities: the posts database remains the system of record (see the systems-of-record discussion in the previous lesson); each timeline cache is derived data, rebuildable from the posts and follows tables. The fan-out service trades write-path work for read-path speed — a trade available only because timelines are *derived*, and one whose cost is concentrated in the tail of the follower distribution, hence the celebrity exception at the merge step.
+
+## Engineering Trade-Offs
+
+<TradeOffTable
+  caption="Read-path versus write-path designs for the home timeline, and the measurement choices that go with them."
+  headers={["Choice", "Pros", "Cons"]}
+  rows={[
+    ["Pull: query/join at read time", "Always fresh; simple; no fan-out machinery; reads cost 200+ lookups each", "Untenable at 2M reads/s; p99 dominated by heavy followers; caches hot on every read"],
+    ["Push: fan-out on write (materialized)", "Reads are O(1) cache hits; excellent p50 and p99 for typical users", "1.16M writes/s; celebrity posts explode the write path; stale-ish caches need a freshness contract"],
+    ["Hybrid: push normal, merge celebrity at read", "Best of both at typical scale; celebrity posts cost O(1) write", "Two code paths; read path still does small merges; most engineering complexity of the three"],
+    ["Report mean response time", "One number; stable trend lines", "Hides outliers entirely; predicts neither typical nor worst experience"],
+    ["Report p50 + p95 + p99 (merged histograms)", "Answers 'how bad, how often'; directly usable as SLO", "Needs client-side collection, histogram tooling, and discipline against averaging percentiles"]
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Twitter/X's timeline evolution is publicly documented**: engineers described (at QCon 2012) the move from read-time joins to fan-out on write, with the published numbers of the era — a few thousand posts per second, 300k timeline reads per second, an average of ~75 followers per post (345k timeline writes per second), and celebrities with tens of millions of followers. The hybrid celebrity-exception design is also publicly described. Our case-study numbers are a simplified reconstruction, not a claim about the current system.
+- **Amazon has stated** that it targets the 99.9th percentile for internal services precisely because the slowest requests belong to customers with the most data — the heaviest buyers — while judging optimization beyond p999 as not worth the cost.
+- **Dean and Barroso's 'The Tail at Scale' (CACM, 2013)** named tail-latency amplification for a broad engineering audience and catalogued mitigations: hedged requests (send a duplicate request to another replica if the first is slow), request hedging across regions, and reducing cross-request interference. Google's production services make heavy use of such techniques because a single user-visible request fans out into many internal RPCs.
+- **SRE practice** (popularized by Google's SRE book) writes SLIs/SLOs in percentile terms — for example '99% of requests under 100 ms measured over 10-minute windows' — and treats error budgets (how far you may miss the SLO) as a product decision. Histogram-based monitoring libraries (HdrHistogram, t-digest) exist precisely because averaging percentiles across windows is invalid.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Averaging percentiles across machines or windows">
+Taking ten servers that each report p99 = 1 s and reporting 'p99 = 1 s' for the fleet is wrong when one server takes 10x the traffic of the others — or when slow requests cluster on one machine. The p99 of a weighted mix is not the mix of p99s. Merge the underlying *histograms* and read the percentile off the total. Any dashboard that 'averages the p99 column' is lying to you.
+</Warning>
+
+<Warning title="Measuring from the server only">
+Server-side timing measures service time plus local queueing, but excludes client-perceived network queueing and transmission delays — which is exactly where the tail lives. A p99 computed inside the service will systematically flatter the system. Instrument the client, or at minimum a proxy that sits where users actually connect.
+</Warning>
+
+<Warning title="Reading 'p99 = 800 ms' as '1% of requests take 800 ms'">
+It is the reverse: p99 = 800 ms means 99% of requests are *faster* than 800 ms; the slowest 1% take 800 ms *or more*, and some of them take far more — a percentile pins the floor of the tail, not its ceiling. When a customer asks 'what is the worst case?', no percentile answers; only the maximum does, and it is noisy and rarely worth optimizing on its own.
+</Warning>
+
+## Failure Scenarios
+
+1. **The retry storm (metastable failure).** Near saturation, queueing inflates response times; clients time out and *re-send*, multiplying the offered load; the system stays pinned at overload even after the original trigger passes, until it is reset. Detection: response-time percentiles climbing while *successful* throughput falls. Mitigations: exponential backoff with jitter, circuit breakers, server-side load shedding, and backpressure. This is the percentile curve turning on its creator — treat tail growth as an early-warning signal, not a cosmetic issue.
+2. **A single slow dependency poisons page p99.** A fan-out of 20 calls where one backend's p99 degrades takes the page's p82 with it — users perceive a site-wide slowdown while every individual dashboard looks 'mostly green' at the median. Detection: per-dependency percentiles *aggregated as the user sees them* (tracing, e.g. OpenTelemetry), plus end-to-end page percentiles. Recovery: isolate the slow dependency (timeouts, bulkheads), rather than tuning page-level caches.
+3. **Load tests that hide the tail.** A load generator that waits for each response before sending the next keeps server queues artificially short, so measured p99 is fiction; the first real traffic spike surfaces the difference in production. Fix the generator (open-loop load, or closed-loop with concurrency equal to the expected user population), then trust the tail numbers.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="An API serves 1,000 requests per second with a mean response time of 150 ms, a p50 of 120 ms, and a p99 of 3 s. An internal client makes 10 parallel calls to this API per end-user request. Roughly what fraction of end-user requests experience a call slower than 3 s, and what should you conclude?"
+  options={[
+    "About 1% — the p99 applies per user request, so nothing is wrong",
+    "About 10% — each backend call's slow probability multiplies across the fan-out: 1 - 0.99^10 is roughly 9.6%",
+    "About 0.1% — slow calls are independent, so probabilities divide across the fan-out",
+    "Impossible to say from percentiles; only the mean would tell you"
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> Each call is slow (3 s or more) with probability about 1%. For the end-user request to be fast, all 10 parallel calls must be fast, which happens with probability <code>0.99^10 = 0.9044</code>. So <code>P(slow) = 1 - 0.9044 = 0.0956</code>, about 9.6% — nearly one end-user request in ten is slow.</p>
+    <p>The conclusion is tail-latency amplification: the backend's p99 becomes roughly the frontend's p90. Options A and C misapply independence in opposite directions (per-request, or dividing), and D is backwards — percentiles exist precisely because the mean cannot answer this; here the mean (150 ms) tells you nothing about the 1% that ruins pages.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="exercise"
+  difficulty="advanced"
+  prompt="Your team must land a product page whose SLO is p99 under 1 s. The page fans out to 100 backend calls in parallel. What must be true of each backend call's percentiles for the page to meet its SLO? Show the reasoning."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>For the page to be fast with probability at least 0.99, all 100 calls must each be fast with combined probability at least 0.99. Assuming independent calls: <code>(1 - p)^100 &gt;= 0.99</code>, so <code>1 - p &gt;= 0.99^(1/100)</code>.</p>
+    <p><code>0.99^(1/100) = e^(ln 0.99 / 100) = e^(-0.0001005) = 0.9998995</code>, giving <code>p &lt;= 0.01005%</code> — about 1 call in 10,000 may exceed 1 s. Each backend therefore needs its 1 s threshold at p99.99, not p99.</p>
+    <p>Practical reading: either make every dependency extremely tight in the tail (hedged requests, caching, isolation), reduce the fan-out (collapse calls, batch endpoints), or accept a looser page SLO. This inversion — page p99 demands per-call p9999 — is the arithmetic that makes large-fan-out architectures so expensive to operate.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="intermediate"
+  prompt="In the home-timeline case study, a user with 500,000 followers posts 40 times per day. Compare the work this generates under (a) pure pull (join at read time) and (b) pure push (fan-out on write), and recommend an approach for celebrity-scale accounts."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Under pull:</strong> the poster's cost is one insert per post (40 writes/day total); every follower's timeline read pays the merge cost of scanning this poster among the 200 accounts each follower follows. The poster's own activity does not multiply — the read path pays, roughly 2M reads/s across the system as computed earlier.</p>
+    <p><strong>Under push:</strong> each post fans out to 500,000 timeline caches: <code>40 x 500,000 = 20,000,000</code> timeline writes per day — about 231 writes per second sustained from this one account, with burstiness far worse than the average. At 5,800 posts/s system-wide, a handful of such accounts can dominate total fan-out work despite being a rounding error in post volume.</p>
+    <p><strong>Recommendation:</strong> the hybrid — fan out ordinary accounts on write, but treat celebrity accounts as a pull-at-read-time exception: store their posts separately and merge them into each viewer's materialized timeline when it is read. The celebrity pays ordinary write costs; each viewer's read pays a small merge (a handful of followed celebrities), and the write-path explosion disappears.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- **Response time is client-perceived** and includes service time plus queueing delays; **latency** is the waiting, 'latent' part. Queueing dominates the tail, so measure from the client and load-test with a client that does not wait for responses.
+- The **mean lies**: one outlier moves it without telling you how many users suffered. Describe response time as a distribution and report **p50 (typical), p95/p99 (how bad the tail is)** — and never average percentiles; merge **histograms** instead.
+- Percentiles turn performance into contracts: **SLOs** like 'p99 under 1 s' define what 'working' means for a service, and their breach is what customers experience as an outage-in-slow-motion.
+- **Tail latency amplifies**: a request fanning out to k calls is slow with probability `1 - (1 - p)^k`, so backend p99 becomes frontend p82 at a 20-call fan-out, and a page-level p99 forces per-call p99.99 at a 100-call fan-out.
+- The home-timeline case shows percentile thinking shaping architecture: **fan-out on write** converts a hopeless 400M-lookup-per-second read path into 1.16M writes per second, with a **celebrity exception** merged at read time because the *distribution* of followers — not the average — breaks the design.
+</KeyTakeaways>

@@ -17,11 +17,11 @@ export function TradeOffTable({
   children,
 }: TradeOffTableProps) {
   return (
-    <div className="my-7 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-950">
+    <div className="my-7 overflow-hidden rounded-xl border border-line bg-panel">
       {title ? (
-        <div className="flex items-center gap-2 border-b border-zinc-200 bg-zinc-50/70 px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/60">
-          <Scale className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-          <span className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+        <div className="flex items-center gap-2 border-b border-line bg-raised px-4 py-2.5">
+          <Scale className="h-4 w-4 text-accent" />
+          <span className="text-sm font-semibold tracking-tight text-fg">
             {title}
           </span>
         </div>
@@ -31,27 +31,27 @@ export function TradeOffTable({
         {headers && rows ? (
           <table className="w-full border-collapse text-left text-sm">
             <thead>
-              <tr className="border-b border-zinc-200 bg-zinc-50/80 dark:border-zinc-800 dark:bg-zinc-900/50">
+              <tr className="border-b border-line bg-raised">
                 {headers.map((header, idx) => (
                   <th
                     key={idx}
-                    className="px-4 py-2.5 font-semibold text-zinc-900 dark:text-zinc-100"
+                    className="px-4 py-2.5 font-semibold text-fg"
                   >
                     {header}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
+            <tbody className="divide-y divide-line">
               {rows.map((row, rowIdx) => (
                 <tr
                   key={rowIdx}
-                  className="hover:bg-zinc-50/60 dark:hover:bg-zinc-900/30"
+                  className="hover:bg-hover"
                 >
                   {row.map((cell, cellIdx) => (
                     <td
                       key={cellIdx}
-                      className="px-4 py-3 align-top text-zinc-700 dark:text-zinc-300"
+                      className="px-4 py-3 align-top text-soft"
                     >
                       {cell}
                     </td>
@@ -68,7 +68,7 @@ export function TradeOffTable({
       </div>
 
       {caption ? (
-        <div className="border-t border-zinc-200 bg-zinc-50/40 px-4 py-2 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/30 dark:text-zinc-400">
+        <div className="border-t border-line bg-raised px-4 py-2 text-xs text-muted">
           {caption}
         </div>
       ) : null}

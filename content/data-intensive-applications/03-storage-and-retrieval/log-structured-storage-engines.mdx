@@ -1,0 +1,342 @@
+---
+title: "Log-Structured Storage Engines: From Append-Only Logs to LSM-Trees"
+description: "Build the world's simplest database, discover why append-only writes are so fast, and evolve it step by step into the SSTables, memtables, Bloom filters, and compaction that power real LSM-tree engines like RocksDB and Cassandra."
+module: "03-storage-and-retrieval"
+order: 1
+difficulty: "intermediate"
+readingTime: 17
+prerequisites: ["operational-vs-analytical-systems", "relational-vs-document-models", "describing-performance-and-percentiles"]
+tags: ["storage-engines", "lsm-tree", "sstable", "memtable", "bloom-filter", "compaction", "oltp"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Implement the world's simplest database (an append-only log plus an in-memory hash map) and explain precisely why its writes are fast while its reads are not.
+- Justify, from disk and SSD hardware behavior, why sequential appends outperform random in-place writes.
+- Explain how Sorted String Tables (SSTables), memtables, write-ahead logs, tombstones, and background merging combine into a Log-Structured Merge-tree (LSM-tree).
+- Size a Bloom filter for a target false-positive rate and reason about size-tiered versus leveled compaction strategies.
+
+## Introduction
+
+On the most fundamental level, a database has to do two things: store the data you give it, and give it back when you ask. Between those two promises sits an enormous design space. As we saw in the lesson on [operational versus analytical systems](/courses/data-intensive-applications/01-foundations-of-data-systems/operational-vs-analytical-systems), transactional (OLTP) workloads are dominated by small, random reads and writes keyed by an identifier, and this module examines the two families of storage engines that serve them: **log-structured engines**, which convert every write into a sequential append to an immutable file, and **B-trees**, which update fixed-size pages in place.
+
+Log-structured storage is worth studying first because it takes an idea that sounds too naive to work—never modify a file, only append to it—and turns it into the backbone of some of the highest-throughput storage engines in production: RocksDB, Cassandra, ScyllaDB, HBase, and the term dictionary inside Lucene (the indexing engine behind Elasticsearch and Solr). You will not implement one from scratch, but you will be asked to configure one, and every tuning knob (memtable size, compaction strategy, Bloom filter bits per key) maps directly onto the mechanics in this lesson.
+
+## The Problem Before the Solution
+
+Imagine you are building the play-counter service for a video platform. Every time anyone anywhere presses play, your service must increment a counter for that video. That is tens of thousands of writes per second around the clock, touching a few million distinct video IDs—many writes per key, but a bounded set of keys. Reads happen when someone renders a video page and looks up the current count.
+
+Your first instinct might be a hash map in memory. The problem is durability: a process restart must not lose hundreds of millions of counted plays, and you cannot afford to flush the whole map to disk on every write. The naive fix—rewrite the entire data file on every update—is catastrophically slow, because it turns one tiny logical write into a huge amount of random disk I/O.
+
+What you need is a design where:
+
+1. A write is durable the moment it is acknowledged, without any in-place modification of previously written data.
+2. Reads can find the latest value for a key quickly, even after billions of writes.
+3. Disk space is eventually reclaimed, even though old values are never overwritten.
+
+Log-structured storage engines are the family of designs that satisfies all three constraints, and the rest of this lesson builds one in stages.
+
+## First-Principles Explanation
+
+### The world's simplest database
+
+The simplest functional database is two shell functions:
+
+```bash
+#!/bin/bash
+
+db_set () {
+    echo "$1,$2" >> database   # append a key,value pair to the file
+}
+
+db_get () {
+    grep "^$1," database | sed -e "s/^$1,//" | tail -n 1
+}
+```
+
+`db_set` appends a comma-separated key-value pair to a text file; `db_get` scans the file for the key and returns the last match, so repeated updates of the same key naturally resolve to the most recent value:
+
+```text
+$ db_set 42 '{"name":"San Francisco","attractions":["Golden Gate Bridge"]}'
+$ db_set 42 '{"name":"San Francisco","attractions":["Exploratorium"]}'
+$ db_get 42
+{"name":"San Francisco","attractions":["Exploratorium"]}
+```
+
+This is a genuinely working key-value store, and `db_set` is remarkably fast: appending to a file is about the cheapest write operation a disk can perform. Real databases use exactly this structure internally, called a **log**: an append-only sequence of records on disk. The word is not about application logging—the log need not be human-readable—it is the general technique of capturing state as a growing sequence of events.
+
+`db_get`, however, is terrible. It greps the entire file from beginning to end, so a lookup costs `O(n)`: double the records and every lookup takes twice as long. To fix reads, we need an **index**.
+
+### The fundamental trade-off: indexes slow writes
+
+An index is a derived structure—a signpost maintained alongside the primary data that helps locate it quickly. The crucial insight of storage engineering is that indexes do not come free: any index must itself be updated on every write, and for raw write speed nothing beats a plain append. Well-chosen indexes accelerate your reads; every index you add taxes your writes and consumes disk space. This is why databases make you declare indexes explicitly rather than indexing everything by default, and it is the same trade-off discussed from the practitioner's angle in [database indexes](/courses/system-design/03-databases/database-indexes) in the system design course.
+
+The design question for a log-structured engine is therefore: what is the *cheapest possible* index we can maintain while appending?
+
+### A hash index over the log
+
+The cheapest index is an in-memory hash map from each key to the byte offset in the log file where its most recent value begins. On every append, update the map entry for that key. On a read, look up the offset, seek once, and read the value—and if that part of the file is already in the filesystem cache, the read touches no disk at all.
+
+This is not a toy: it is essentially the Bitcask storage engine (the default in Riak), which delivers high-performance reads and writes as long as every key fits in memory, while values live on disk. For our play-counter workload—millions of keys, each written constantly—it is a strong fit.
+
+Three operational details make the scheme production-ready:
+
+- **Segments:** break the log into files of a fixed size (say 64 MB); when one fills up, freeze it and start appending to a new segment.
+- **Compaction:** frozen segments can be rewritten, throwing away every superseded value for a key and keeping only the most recent. Since segments are frozen and never modified afterward, compaction writes to a *new* file and can run in a background thread while reads and writes continue against the old files; once the compacted file is ready, reads switch to it and the old files are deleted.
+- **Merging:** compaction often shrinks segments dramatically (a key overwritten many times collapses to one entry), so compaction and segment merging are done together, mergesort-style, keeping the number of segments small so lookups do not check too many hash maps.
+
+Deletions need a trick: you cannot erase an old entry from an immutable file, so you append a special deletion record—a **tombstone**—that tells the merging process to drop all previous values for that key during the next compaction.
+
+### Why appends beat random writes on disks
+
+Why accept all this machinery instead of simply overwriting values in place? Because of how storage hardware behaves:
+
+- **On spinning hard drives**, a random write must mechanically move the head to the target track, wait for the platter to rotate to the right position, and only then write—a multi-millisecond detour per write. Sequential writes stream at the drive's full bandwidth, typically hundreds of MB/s, while random 4 KB writes achieve a few hundred operations per second at best. The gap is three to four orders of magnitude.
+- **On SSDs**, there are no moving heads, but a similar asymmetry persists: flash memory writes one 4 KB *page* at a time but can only erase a much larger *block* (often 512 KB). The drive's firmware must garbage-collect blocks—moving still-valid pages out of partially dead blocks before erasing them. A sequential write workload tends to invalidate whole blocks at once, making garbage collection cheap; random write workloads leave blocks a mix of valid and dead pages, forcing the drive to spend its internal write bandwidth on churn. Random writes also wear out flash faster, since each cell tolerates a limited number of program/erase cycles.
+
+Because log-structured engines write large files in one sequential pass, they extract far more sustained write throughput from the same hardware than designs that scatter small overwrites across the device—as we will quantify when [comparing B-trees and LSM-trees](/courses/data-intensive-applications/03-storage-and-retrieval/comparing-b-trees-and-lsm-trees).
+
+### Where the hash index breaks: memory and range queries
+
+The hash map approach has two hard limits. First, the map must fit in memory; an on-disk hash map is notoriously hard to make fast (it needs random access I/O, it is expensive to grow, and collisions demand fiddly logic). Second, and more damning: hash maps give you nothing for **range queries**. There is no way to efficiently scan all keys from `video10000` to `video19999`; you must look up each key individually.
+
+### SSTables: sorting the segment files
+
+Both problems disappear with one change to the segment format: require that key-value pairs within a segment are **sorted by key**, and that each key appears at most once per segment. This is a Sorted String Table, or **SSTable**. Sorting buys three things:
+
+1. **Merging is simple and efficient**, even for files larger than memory: read the input segments side by side, repeatedly copy the lowest key to the output (keeping the value from the most recent segment when the same key appears in several inputs)—exactly the mergesort merge step. Memory use stays tiny because you stream one key at a time.
+2. **The in-memory index can be sparse.** You no longer need the offset of every key—only one anchor key every few kilobytes of file. To find the key `handiwork`, you look up the nearest anchors `handbag` and `handsome`; sorting guarantees the target must lie between them, so you seek to `handbag` and scan a few kilobytes. A few-kilobyte scan is extremely fast, so a sparse index cuts memory usage by orders of magnitude compared with a full hash map.
+3. **Blocks can be compressed.** Records that are read together in a range scan can be grouped into blocks of a few kilobytes, compressed before writing, and pointed at by sparse-index entries—saving disk space and I/O bandwidth at the cost of a little CPU.
+
+### Constructing SSTables: the memtable
+
+Sorting creates a new problem: writes arrive in arbitrary order, but you cannot append to the middle of a sorted file. The solution is to sort *in memory*, where it is cheap: maintain an in-memory ordered map—a red-black tree, skip list, or trie—called the **memtable**. The full engine now runs as follows:
+
+1. **Write path:** add the write to the memtable. Simultaneously append it to a separate write-ahead log on disk for crash durability (the log is unsorted; its only job is to restore the memtable after a crash).
+2. **Flush:** when the memtable exceeds a threshold (typically a few MB), write it out to disk as a new SSTable—efficient, because the tree already holds the keys in sorted order. The new SSTable becomes the most recent *segment*; writes continue into a fresh memtable meanwhile, and the memtable's portion of the write-ahead log can be discarded once the flush completes.
+3. **Read path:** check the memtable first, then the most recent on-disk segment, then the next older one, and so on to the oldest. If no segment contains the key, it does not exist.
+4. **Compaction:** run merging and compaction in the background to combine segments and discard superseded or deleted values.
+
+Note that segments are **immutable** once written. If the process crashes mid-flush or mid-merge, the engine deletes the unfinished SSTable and starts again; checksums in the logs let it detect and discard partially written records. Immutability is what makes crash recovery, concurrent reads, and cheap snapshots so simple in this design.
+
+### Bloom filters: skipping segments that cannot match
+
+The read path has a weakness: a lookup for a key that was last written long ago—or that does not exist at all—may have to check every segment back to the oldest, potentially hitting disk for each. The fix is a **Bloom filter** per segment: a compact bit array plus a set of hash functions, stored alongside the SSTable.
+
+- When writing the SSTable, hash every key with k hash functions and set the corresponding bits in the array to 1.
+- When checking a segment, hash the query key the same way. If *any* of its bits are 0, the key is **definitely not** in this segment—skip it without touching the sparse index or disk. If all bits are 1, the key is *probably* there, and you fall through to the block read; occasionally other keys' hash patterns set all the same bits, a **false positive**, which costs one wasted block read but never returns a wrong answer.
+
+Bloom filters are tiny relative to the segment and checkable with plain bitwise operations. As a rule of thumb, 10 bits of filter per key yields about a 1% false-positive rate, and each additional 5 bits per key reduces the probability tenfold.
+
+### Compaction strategies: size-tiered versus leveled
+
+Which segments get merged, and when, is a tunable decision with real consequences. Two strategies dominate:
+
+- **Size-tiered compaction** merges groups of similarly sized SSTables into progressively larger ones (four 256 MB segments might compact into one somewhat-larger merged file). It sustains very high write throughput because most data is rewritten only a few times in large sequential merges, but old segments grow enormous, merges need lots of temporary disk space, and reads may have to check many segments.
+- **Leveled compaction** keeps SSTable sizes fixed and organizes them into levels (L0, L1, ...), each level holding a bounded amount of data partitioned by key range, with each level roughly ten times larger than the one before. When a level overflows, a few of its SSTables are merged into the next level down. Compaction proceeds incrementally in small merges, uses less disk space, and keeps read-time segment counts low.
+
+Rule of thumb: size-tiered favors write-heavy, read-light workloads; leveled favors read-heavy workloads or workloads that hammer a small set of hot keys. Most LSM engines ship both and let you choose per workload.
+
+### The LSM-tree
+
+The complete structure—memtable plus a cascade of immutable, sorted segments merged in the background—is called a **Log-Structured Merge-tree** (LSM-tree), after the 1996 paper by Patrick O'Neil and colleagues that introduced it; Google's Bigtable paper later popularized the terms *SSTable* and *memtable*. Because data is sorted, range scans are efficient: scan each overlapping segment in parallel and merge the results newest-first. Because disk writes are sequential, sustained write throughput is remarkably high even when the dataset vastly exceeds memory.
+
+## Practical Worked Examples
+
+The task calls for one continuous worked example: evolving our play-counter store from a raw hash log to an LSM-tree. Assume 10 million distinct video IDs, 100-byte records (16-byte key, 8-byte count, plus timestamps and framing), and 1 billion writes per day.
+
+<WorkedExample title="Stage 1 - Hash log with compaction">
+A single 64 MB segment holds roughly 64 MB / 100 B = 640,000 records before freezing. Our workload writes each key about 100 times per day on average (1 billion writes / 10 million keys), so within one 64 MB segment each active key appears about 64 times. Compacting that segment rewrites 640,000 records down to at most 10 million keys' worth of *distinct* entries—within this segment, at most 10,000 distinct keys appear (640,000 records / 64 repeats), so the compacted segment is about 10,000 x 100 B = 1 MB. A 64:1 space reduction is typical for update-heavy workloads, which is exactly why compaction is worth its disk bandwidth.
+</WorkedExample>
+
+<Calculation title="Stage 2 - Sizing the Bloom filters" summary="10 bits per key gives about 1 percent false positives; 15 bits gives about 0.1 percent">
+Assume the dataset of 10 million keys is spread across 40 segments after leveled compaction, so each segment averages 250,000 keys.
+
+Bloom filter bits per segment at 10 bits/key:
+  250,000 keys x 10 bits = 2,500,000 bits
+  2,500,000 / 8 = 312,500 bytes, about 0.3 MB per segment
+
+False-positive rate at 10 bits/key: about 1 percent
+False-positive rate at 15 bits/key: about 0.1 percent (10x better per 5 extra bits)
+
+Cost at 15 bits/key:
+  250,000 keys x 15 bits = 3,750,000 bits = about 0.45 MB per segment
+  40 segments x 0.45 MB = 18 MB of Bloom filters total
+
+Read-path effect for a nonexistent key: with a 1 percent per-segment false-positive
+rate, expected wasted block reads across 40 segments = 40 x 0.01 = 0.4 extra reads;
+at 0.1 percent, 40 x 0.001 = 0.04. Fifteen bits per key is cheap insurance.
+</Calculation>
+
+<WorkedExample title="Stage 3 - The memtable flush cadence">
+Set the memtable to 4 MB. At 100 bytes per record it absorbs about 40,000 writes before flushing, which at a sustained 20,000 writes/second means one flush every 2 seconds. Each flush is a sequential write of 4 MB—about 8 ms on a drive sustaining 500 MB/s—so the data path consumes about 4 MB/s of sequential bandwidth, leaving the rest of the disk's bandwidth for compaction. Every write is also appended to the write-ahead log, so the durable write path costs one small sequential append, and after each flush the corresponding WAL portion is discarded. A crash at any moment loses at most the unflushed memtable, which the WAL restores in seconds rather than requiring a full-log rebuild.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+Let us trace one write and one read through the finished engine:
+
+1. A client increments the counter for video `v7xk`. The engine appends the record to the write-ahead log (making it durable), then inserts it into the memtable's ordered structure.
+2. Two seconds later the memtable hits 4 MB and flushes as a new SSTable segment, Bloom filter and sparse index included. Compaction threads meanwhile merge older segments in the background, dropping superseded counts and any tombstones.
+3. A client reads `v7xk`. The engine checks the memtable (miss), then probes the newest segment's Bloom filter: one bit is 0, so that segment is skipped entirely. The next segment's filter says *maybe*; the sparse index narrows the key to one compressed block, which is read, decompressed, and searched—the count is found and returned. Had the key existed only in the memtable, the WAL would never be consulted: reads never scan the log, which exists purely for crash recovery.
+
+<ArchitectureDiagram
+  title="Write and read paths through an LSM-tree storage engine"
+  caption="Writes go to the WAL and memtable, then flush to immutable SSTables that are merged by background compaction; reads check the memtable and then probe each segment's Bloom filter before touching data blocks."
+  chart={`flowchart LR
+  W["Client write"] --> WAL["Write-ahead log (durable append)"]
+  W --> MT["Memtable (sorted in memory)"]
+  MT -->|"flush at 4 MB"| S0["Segment: newest SSTable"]
+  S0 --> S1["Older SSTable segments"]
+  S1 -.->|"background merge and compaction"| S0
+  OLD["Oldest SSTable"] -.-> S1
+  R["Client read"] --> MT2["Memtable check"]
+  MT2 -->|"miss"| BF["Bloom filter per segment"]
+  BF -->|"all bits 1: maybe"| BLK["Sparse index to compressed block"]
+  BF -->|"any bit 0: skip"| NEXT["Try next-older segment"]
+  BLK --> VAL["Return newest matching value"]
+`}
+/>
+
+### Component responsibilities
+
+- **Write-ahead log:** durability only; unsorted, discarded after each flush.
+- **Memtable:** absorbs and orders recent writes; small enough to flush quickly.
+- **SSTable segments:** immutable sorted files, each with a Bloom filter and sparse index; the only home of older data.
+- **Compaction:** background merges that reclaim space and keep segment counts low without ever blocking the write path for long.
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Four designs on the road from append-only log to LSM-tree, judged on the problems each one solves."
+  headers={["Design", "Strengths", "Weaknesses"]}
+  rows={[
+    ["Raw append-only log", "Fastest possible writes; trivially durable; simple crash recovery", "O(n) reads; log grows forever without compaction"],
+    ["Log + in-memory hash index", "Fast point reads and writes; one seek per read (Bitcask)", "All keys must fit in RAM; no range queries; slow restart without hash snapshots"],
+    ["Log + hash index + segments and compaction", "Reclaims disk space; bounded memory via segment merging", "Still no range scans; many hash maps to check as segments accumulate"],
+    ["Memtable + SSTables + Bloom filters (LSM-tree)", "Sequential writes at high throughput; range scans; sparse memory footprint; skipped segments for absent keys", "Reads may touch many segments; compaction consumes background I/O; deletes linger until compaction"]
+  ]}
+/>
+
+The deeper trade-off is operational. A hash-log engine like Bitcask is superb when keys fit in memory and each key is overwritten constantly. An LSM-tree handles datasets far larger than memory and range queries, at the price of background compaction processes that share disk bandwidth with foreground traffic—spikes and stalls that we quantify in the lesson on [comparing B-trees and LSM-trees](/courses/data-intensive-applications/03-storage-and-retrieval/comparing-b-trees-and-lsm-trees).
+
+## Real-World Engineering Context
+
+- **RocksDB and LevelDB** (verified): embedded key-value engines using exactly this architecture—memtable, WAL, immutable SSTables, Bloom filters per SSTable, and leveled compaction by default. RocksDB is embedded in countless services as a fast local storage layer.
+- **Cassandra, ScyllaDB, and HBase** (verified): all inspired by Google's Bigtable paper, which introduced the SSTable and memtable terminology. Cassandra supports both size-tiered and leveled compaction; HBase historically favored size-tiered.
+- **Lucene** (verified): the term dictionary that powers full-text search in Elasticsearch and Solr stores the mapping from term to postings list in SSTable-like sorted files, merged in the background by the same log-structured approach.
+- **SlateDB and Delta Lake** (verified): segment files need not live on a local disk—immutable, sequentially-written SSTables map naturally onto object storage such as S3.
+- The Bash database in this lesson is a simplified teaching version of what these systems do; production engines additionally handle concurrent writers, checksummed binary record formats, and rate-limited compaction.
+
+## Code Walkthrough
+
+A minimal memtable-and-segment read path, to make the mechanics concrete:
+
+```ts
+class Memtable {
+  private table = new Map<string, string>(); // in production: skip list / red-black tree
+
+  put(key: string, value: string): void {
+    this.table.set(key, value); // sorted structure keeps keys ordered for the flush
+  }
+
+  get(key: string): string | undefined {
+    return this.table.get(key);
+  }
+}
+
+function lookup(key: string, memtable: Memtable, segments: Segment[]): string | undefined {
+  const fresh = memtable.get(key);
+  if (fresh !== undefined) return fresh;
+
+  // Newest segment first: the first hit is the most recent version of the key.
+  for (const segment of segments) {
+    if (!segment.bloomFilter.mightContain(key)) continue; // skip segment entirely
+    const found = segment.readBlock(key); // sparse index -> decompressed block scan
+    if (found !== undefined) return found;
+  }
+  return undefined; // checked every segment: the key does not exist
+}
+```
+
+Inputs are a key plus the ordered list of segments; the output is the newest value or `undefined`. The Bloom filter check turns most misses into pure in-memory work. Limitations: this sketch ignores tombstones (a deletion marker found in a segment must terminate the search with a not-found), concurrency, and the WAL.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Confusing logs with log files">
+A log in this context is an append-only sequence of records on disk—possibly binary and internal to the database—not application logging output. The term reappears throughout data engineering: replication logs, write-ahead logs, and Kafka's commit log are all the same idea.
+</Warning>
+
+<Warning title="Assuming appends are wasteful">
+It looks profligate to keep every superseded value on disk instead of overwriting in place. The opposite is true: appending is the cheapest write, and compaction reclaims space in large sequential passes. The real costs of the design are read-path segment checks and compaction bandwidth, not wasted writes.
+</Warning>
+
+<Warning title="Treating a Bloom filter 'no' as uncertain">
+A Bloom filter's negative answers are absolute: if any bit for the key is 0, the segment definitively does not contain it. Only positive answers are probabilistic. Code that double-checks negatives (or trusts positives without falling through to a block read) misunderstands the structure.
+</Warning>
+
+## Failure Scenarios
+
+1. **Compaction falls behind the write rate.** If incoming writes exceed what background compaction can reclaim, unmerged segments accumulate: disk fills, and every read slows as it checks more segments. Detection: monitor the segment count, compaction backlog, and disk headroom. Many engines (RocksDB included) apply backpressure—suspending reads and writes until memtables flush—rather than dying silently.
+2. **Crash mid-flush.** A partially written SSTable is detected (it lacks a valid footer/checksum) and deleted on restart; the WAL replays the lost memtable entries. Immutable files are what keep recovery this simple.
+3. **Restarts with cold caches.** In the hash-log design, restarts require rebuilding in-memory indexes from the log unless hash snapshots are persisted (Bitcask persists them). LSM engines restart quickly because sparse indexes and Bloom filters are stored inside each SSTable file.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Your log-structured store keeps a full in-memory hash map from every key to its latest disk offset. Which two problems does switching to SSTables with sparse indexes solve?"
+  options={[
+    "Writes become sequential and reads become O(1)",
+    "The index no longer needs to hold every key in memory, and range queries become efficient",
+    "Compaction is no longer needed, and crashes become impossible",
+    "Values can now be larger than RAM, and the write-ahead log becomes unnecessary",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong></p>
+    <p>A sparse index stores only one anchor key every few kilobytes, so memory usage drops from one entry per key to one per block, and sorting enables efficient range scans between anchors. Answer A is wrong because writes were already sequential in the hash-log design and reads still require seeking to a block. Answer C is wrong because compaction is still essential to reclaim space, and crashes are handled (not made impossible) by the WAL. Answer D confuses the value path (which was never memory-bound) with the key path, and the WAL is still needed to recover an unflushed memtable.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why does an append-only design beat in-place updates on both spinning hard drives and SSDs, even though SSDs have no moving heads?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>On hard drives, a random write pays a multi-millisecond mechanical penalty per operation (head seek plus rotational latency), while sequential appends stream at full bandwidth—the gap is orders of magnitude.</p>
+    <p>On SSDs the penalty is electrical rather than mechanical: flash writes 4 KB pages but erases ~512 KB blocks, so the firmware must garbage-collect partially-dead blocks. Random writes leave blocks a mix of valid and dead pages, forcing extra internal writes (bandwidth stolen from the application) and accelerating wear. Sequential writes tend to invalidate whole blocks at once, so garbage collection is cheap. The asymmetry is smaller than on disks but still significant.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A telemetry service writes 50,000 small records per second around the clock, rarely reads, and uses size-tiered compaction. After a few weeks, p99 read latency creeps up and disk usage is nearly double the logical data size. What is happening, and which single configuration change is most likely to help?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>This is the classic size-tiered profile: the strategy favors write throughput, but its merges produce many similarly-sized segments, so reads must check several segments (higher read amplification), and old superseded records are not reclaimed until large merges complete—hence roughly 2x space amplification.</p>
+    <p>The most targeted change is switching to leveled compaction, which caps segment counts by keeping key-range-partitioned SSTables in bounded levels: reads check fewer files, and space overhead stays lower, at the price of more background I/O per byte written. If writes are truly never read, an alternative is accepting the profile and simply provisioning more disk—but the read latency symptom points at leveled as the fix. Monitoring compaction backlog before and after is essential to confirm compaction keeps up at the same write rate.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "Appending to a log is the cheapest possible durable write; every index is a derived structure that speeds up reads but taxes writes—so indexes must be chosen deliberately, never added by default.",
+    "An in-memory hash map over an append-only log (the Bitcask design) gives fast point lookups but confines all keys to RAM and cannot serve range queries.",
+    "SSTables—sorted, immutable segment files—enable mergesort-style background compaction, sparse in-memory indexes, and compressed blocks, and are the building block of every LSM-tree.",
+    "The memtable plus write-ahead log combination makes writes durable immediately and flushes sorted segments sequentially; tombstones handle deletion in immutable files.",
+    "Bloom filters give absolute 'definitely absent' answers that let reads skip whole segments; 10 bits per key yields about 1 percent false positives, improving tenfold per additional 5 bits.",
+    "Size-tiered compaction favors raw write throughput; leveled compaction favors reads and lower space usage. RocksDB, Cassandra, HBase, and Lucene all use the LSM architecture described in this lesson."
+  ]}
+/>

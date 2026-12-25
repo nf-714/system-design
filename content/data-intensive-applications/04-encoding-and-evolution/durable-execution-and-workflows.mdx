@@ -1,0 +1,260 @@
+---
+title: "Durable Execution and Workflows"
+description: "Representing multi-service business processes as workflows whose state survives crashes: event-sourced execution engines in the Temporal style, deterministic replay of logged calls, retries and sagas owned by the runtime, and when durable execution beats hand-rolled orchestration."
+module: "04-encoding-and-evolution"
+order: 4
+difficulty: "advanced"
+readingTime: 16
+prerequisites: ["dataflow-through-services-rest-and-rpc", "event-sourcing-and-cqrs-models", "reliability-fault-tolerance-and-humans"]
+tags: ["durable-execution", "workflows", "temporal", "saga", "event-sourcing", "orchestration"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Model a multi-service business process as a **workflow** of **tasks**, and explain the orchestrator/executor split inside a workflow engine.
+- Describe how durable execution frameworks give multi-step service calls exactly-once semantics by event-sourcing the workflow's own execution history and deterministically replaying it.
+- Explain why workflows cannot simply use a database transaction, and how the runtime's retries and saga-style compensation replace hand-written reconciliation code.
+- List the constraints durable execution imposes—determinism, no direct use of clocks or randomness, careful code changes—and decide when it beats a hand-rolled orchestration of queues and state tables.
+
+## Introduction
+
+Service-based architectures split an application into pieces that each own a slice of the logic. But real business processes refuse to stay inside one service. A single payment touches fraud detection, the credit-card gateway, and the receiving bank—three services, possibly three organizations, and no shared database in which to wrap the whole thing in a transaction. The sequence of steps that makes up such a process is a **workflow**; each step is a **task**. Workflows are run by a **workflow engine**, which decides when and where each task runs, what happens when a task's machine crashes mid-execution, and how many tasks may run in parallel.
+
+The newest idea in this module's arsenal—and a headline addition to the second edition of the source book—is **durable execution**: representing the workflow as an ordinary-looking program, and letting the engine make that program effectively immortal. If the process running it dies, the engine reconstructs exactly where it was and continues. This lesson explains the machinery—event-sourced execution history, deterministic replay, and runtime-managed retries—and the engineering judgment of when to adopt it. It builds directly on the previous lesson's model of services and their partial failures, and it echoes the event-sourcing data model you met earlier in this course.
+
+## The Problem Before the Solution
+
+Consider the payment workflow concretely. Processing one payment requires, in order:
+
+1. Call the **fraud detection** service; if the payment is fraudulent, stop.
+2. Call the **credit card service** to debit the customer's card.
+3. Call the **banking service** to deposit the funds in the merchant's account.
+
+Now list the ways this goes wrong without special machinery:
+
+- The fraud check succeeds, the card is debited, and then the process crashes before the deposit. Result: the customer paid, the merchant got nothing. Support tickets, manual reconciliation, refunds.
+- The card gateway is slow; your code times out; you retry—having learned the previous lesson's blind spot, you ask: did the debit happen? If it did, the retry double-charges unless the gateway is idempotent. Your team must build that idempotency bookkeeping for every external call.
+- The deposit fails outright (account frozen). The money left the customer's card. Someone must now run the **compensation** logic: refund the card. That refund is another workflow of its own, with its own failure modes.
+- Steps 2 and 3 span different databases—there is no distributed transaction to be had, and even if there were, the external card gateway participates in no transaction of yours.
+
+The classical answer is a **saga**: a sequence of local transactions, each with a defined compensating action, coordinated by application code. Hand-rolled, a saga means a state machine table in a database, idempotency keys for every external call, retry timers, a worker to advance stuck executions, and metrics for all of the above. Every team writes a worse version of this. Durable execution frameworks are the industrialized answer: write the *happy path* as a plain function, and the runtime handles failure, retry, compensation, and state persistence.
+
+## First-Principles Explanation
+
+### Why not just a database transaction?
+
+Wrapping steps 2 and 3 in `BEGIN` ... `COMMIT` fails for structural reasons: the steps call remote services, and no database transaction can roll back a charge that already happened at Visa. Workflows interact with parties—a card gateway, a bank—that you do not control, over the very network whose partial failures we cataloged in the previous lesson. Atomicity across organizations is not on offer; what you *can* have is a runtime that never forgets where a workflow stood and drives every step to a defined outcome—done, retried, or compensated. That is exactly-once *effect*, built from at-least-once *mechanics*.
+
+### The workflow abstraction
+
+Workflows are typically defined as a graph of tasks (in a general-purpose language, a DSL, or a notation like BPMN). Engines come in flavors: data-pipeline orchestrators (Airflow, Dagster, Prefect) schedule ETL; graphical engines (Camunda, Orkes) target non-programmer process definitions; **durable execution frameworks (Temporal, Restate)** target exactly the payment problem above. Terminology varies—Temporal calls tasks *activities*; some systems say *durable functions*—but the concepts are one.
+
+Internally an engine splits into an **orchestrator**, which schedules tasks, and an **executor**, which runs them. Execution begins when the workflow is triggered—on a schedule, by a web service, or by a human—and the orchestrator fans tasks out to executors, tracking each result.
+
+### Event-sourced execution: the write-ahead log for program state
+
+The core trick of durable execution is to treat the workflow *program itself* as data. The framework logs every externally visible action—the result of every activity call, every state change—to durable storage, like a write-ahead log. This history is the workflow's source of truth; the running process is merely a cache of it.
+
+When the workflow's process dies (machine crash, deploy, timeout), the engine starts a new process, feeds it the same starting input, and **replays** the logged history. During replay, calls to the framework's activity-execution API do not re-execute the remote calls: the runtime checks the log, sees that activity `debit_credit_card(payment-991)` already completed with a recorded result, and returns that recorded result—then continues. Replay is exactly the event-sourcing idea you know from the data models module: the current state is a deterministic function of an append-only event log.
+
+This is how the framework provides "exactly-once" semantics on top of at-least-once infrastructure: a task may be re-executed internally many times, but each *logical* side effect happens once, because completed calls are memoized in the history. In Temporal style, a workflow looks refreshingly ordinary:
+
+```python
+@workflow.defn
+class PaymentWorkflow:
+    @workflow.run
+    async def run(self, payment: PaymentRequest) -> PaymentResult:
+        is_fraud = await workflow.execute_activity(
+            check_fraud, payment,
+            start_to_close_timeout=timedelta(seconds=15),
+        )
+        if is_fraud:
+            return PaymentResultFraudulent
+        credit_card_response = await workflow.execute_activity(
+            debit_credit_card, payment,
+            start_to_close_timeout=timedelta(seconds=15),
+        )
+        # ... call deposit_activity, handle failures ...
+```
+
+Read it as plain sequential code—because it is. Every `execute_activity` call is a durable checkpoint: its result is logged before the workflow proceeds. The crash of any process mid-workflow costs you a replay, not a payment.
+
+### Retries and sagas, owned by the runtime
+
+Because the runtime owns every call, it owns retry policy too: per-activity timeout and retry counts are declared next to the call (as in the `start_to_close_timeout` above) rather than hand-built with sleep-and-retry loops. For failure handling, you write the saga's compensation directly in the workflow—catch the deposit failure, invoke the refund activity—while the framework worries about persisting that decision, timing the retries, and redelivering after crashes. The blast radius of "the workflow got interrupted" collapses from *inconsistent money* to *a delayed workflow*, which is monitorable and pageable rather than litigable.
+
+### The determinism contract
+
+Replay has a hard precondition: **the workflow code must be deterministic**. Given the same input and the same logged history, replay must take the same path, making the same calls in the same order. This constraint reshapes how you write workflow code:
+
+- No direct `random()`, no direct `datetime.now()`, no iterating over a hash map whose order varies by language runtime. Frameworks supply deterministic stand-ins (their own time and UUID functions), and static analyzers such as Temporal's Workflow Check flag violations.
+- **Code changes are the dangerous schema change.** If you edit a running workflow's code so that it would make *different* calls on replay, in-flight executions—replaying against the new code—can hit undefined behavior. The safe pattern is versioning: start *new* workflow executions on the new code and let old executions finish on the version that started them, the same "old and new coexist" discipline that runs through this whole module.
+- **External services must still be idempotent.** Durable execution memoizes completed *activities*, but the first execution of a call can still time out ambiguously and be retried; unique business IDs on external APIs are the developer's job, not the runtime's.
+
+## Practical Worked Examples
+
+<Calculation title="Why Hand-Rolled Sagas Cost More Than They Look" summary="Failure arithmetic for a 3-step workflow across one million executions">
+Assume each step independently succeeds 99.9% of the time on a given attempt
+(combining network, dependency, and crash failures).
+
+Without any retry machinery:
+  Probability all 3 steps succeed untouched = 0.999^3 = 0.997003
+  Failed executions per 1,000,000 = 1,000,000 x (1 - 0.997003) = 2,997
+
+If each failure requires ~30 minutes of engineering or support time to
+reconcile manually:
+  Manual effort = 2,997 x 0.5 hours = 1,498.5 hours/year
+  At a fully loaded 75 USD/hour: about 112,388 USD/year of reconciliation cost,
+  before counting the customer-trust damage of stuck payments.
+
+With runtime-managed retries (say, 3 attempts per step at 99% retry success
+on transient faults), the effective per-step success rate rises to about
+0.9999 (1 - 0.001 x 0.01), so:
+  All-3-success = 0.9999^3 = 0.9997
+  Residual failures = 1,000,000 x 0.0003 = 300 -- an order of magnitude fewer,
+  and now handled by declared compensation instead of a support queue.
+</Calculation>
+
+<WorkedExample title="A crash mid-deposit, replayed exactly">
+A `PaymentWorkflow` for order 991 completes fraud check (logged), completes the card debit (logged), and crashes 300 ms into the bank deposit call—before any response. The engine notices the workflow's process is gone and schedules a replay on another worker. Replay re-runs `run()` from the top with the same `payment` input. The fraud-check call hits the history: "already completed, result: not fraudulent"—the recorded result is returned without calling the service. The debit likewise returns its recorded response in microseconds. Execution reaches the deposit call for the first time *as an actual call*, which the framework may retry per policy. The customer sees a few seconds of delay; no ledger ever shows a half-finished payment.
+</WorkedExample>
+
+## Step-by-Step Walkthrough
+
+How an engineer migrates the payment flow from a hand-rolled state table to durable execution:
+
+1. **Enumerate the tasks.** Fraudit check, card debit, bank deposit, refund-as-compensation. Each becomes an *activity*: a function with a clear input, output, and timeout.
+2. **Write the workflow as plain code.** Sequence the activities; encode the fraud short-circuit and the refund compensation as ordinary control flow. Declare timeout and retry policy per activity.
+3. **Make external calls idempotent.** Attach a stable business key (order ID + step) to every gateway request so the runtime's retries cannot double-charge.
+4. **Audit for determinism.** Replace direct clock/random/hash-iteration usage with framework APIs; run the static checker in CI.
+5. **Plan versioning up front.** Decide how new code versions launch: new executions on new code, old executions finishing on old—before the first breaking edit, not after a replay incident.
+6. **Instrument the runtime.** Alert on workflow failure and retry metrics; the engine's event history gives you a per-execution audit log for free.
+
+```mermaid
+sequenceDiagram
+  participant O as Orchestrator (engine)
+  participant W as Workflow worker
+  participant F as Fraud service
+  participant C as Card gateway
+  participant B as Bank service
+  participant L as Durable event log
+  O->>W: start PaymentWorkflow (order 991)
+  W->>F: activity check_fraud
+  F-->>W: not fraudulent
+  W->>L: record result
+  W->>C: activity debit_card
+  C-->>W: debit OK
+  W->>L: record result
+  Note over W: process crashes mid-deposit call
+  O->>W2: restart and replay on a new worker
+  W2->>L: read history for order 991
+  W2->>F: (skipped: result returned from log)
+  W2->>C: (skipped: result returned from log)
+  W2->>B: activity deposit (executed for real, first time)
+  B-->>W2: deposited
+  W2->>L: record result, workflow completes
+```
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Durable execution is a platform decision: it converts orchestration code into a runtime dependency with strict programming rules."
+  headers={["Dimension", "Hand-rolled orchestration (queues + state table)", "Durable execution engine (Temporal-style)"]}
+  rows={[
+    ["Failure handling", "Bespoke: idempotency keys, retry timers, a stuck-execution sweeper, per-team quality", "Runtime-owned: history, replay, retries, and compensation are the platform's product"],
+    ["State visibility", "State machine rows you design yourself; debugging means joining queue, table, and logs", "Complete event history per execution—a built-in audit log and replay debugger"],
+    ["Code shape", "Scattered callback/DAG glue; happy path buried in error handling", "Happy path as ordinary sequential code; failure policy declared, not coded"],
+    ["Constraints", "Full language freedom", "Determinism required: no raw clocks/randomness; code edits to running workflows are unsafe without versioning discipline"],
+    ["Operational cost", "No new infrastructure, but the infra you did not build is now your bugs", "A stateful cluster (database, history service, workers) to deploy, secure, and upgrade"],
+    ["Best fit", "Simple, few-step flows; teams already fluent in their broker; low change rate", "Long-lived, money-moving, multi-service processes where consistency across failures is a product requirement"],
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Temporal** (descended from Uber's Cadence, itself from Amazon's Simple Workflow Service lineage) is the best-known durable execution engine; its documentation describes exactly the activity/history/replay model above, and it is used in production at companies like Stripe, Netflix, Snap, and Datadog for orchestration-heavy workloads.
+- **Restate**, an open-source engine whose authors wrote about the design explicitly, applies the same event-sourced execution model and adds ergonomics for the code-versioning problem—versioned workflow handlers so new code can coexist with in-flight old executions.
+- **AWS Step Functions** offers a managed, JSON-defined state-machine variant of the same idea—declarative rather than code-as-workflow, with durable task coordination handled by the cloud provider.
+- **Airflow, Dagster, and Prefect** solve a neighboring problem (scheduled ETL orchestration) with some durability features, but they are not built around replay-from-history semantics for arbitrary service calls; picking the wrong category of engine for a payment flow is a real design-review finding.
+- The **saga pattern** predates durable execution as a database-research concept (1987, Garcia-Molina and Salem); the runtime does not change the pattern, it changes who writes the boilerplate.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Calling random, time, or environment APIs inside workflow code">
+Any nondeterminism poisons replay: the re-execution takes a different branch than history recorded, and the engine either errors out or, worse, diverges silently. Use the framework's deterministic time and ID APIs, and run its static checker in CI. Keep nondeterministic work in activities, where results are logged and replayed as data.
+</Warning>
+
+<Warning title="Editing workflow code that has in-flight executions">
+Because replay must reproduce the same calls in the same order, reordering two activity calls or changing a decision mid-branch can put running workflows into undefined territory. Version the workflow: new executions start on new code, old executions finish on the version that launched them. This is the encoding-and-evolution lesson recurring at the level of program logic.
+</Warning>
+
+- **Assuming the runtime makes external services safe:** the framework memoizes completed activities, but an ambiguous first attempt (request sent, response lost) is still retried. The credit-card gateway must be idempotent under a business key, or you have automated the double-charge.
+- **Confusing durability of state with durability of side effects:** the event log guarantees the workflow *remembers*; it does not guarantee a message you already sent can be unsent. Compensation is still yours to write.
+- **Shoehorning every request into a workflow:** a single-service CRUD call wrapped in a workflow engine pays the platform cost with no consistency benefit. Durable execution earns its keep when a process spans services and must not be lost midway.
+
+## Failure Scenarios
+
+1. **Nondeterministic replay divergence.** A developer adds a `random()`-based A/B branch inside workflow code; a worker crashes; replay of an in-flight execution lands on the other branch and calls an activity history says nothing about. *Detection:* the engine's history-mismatch errors and Workflow Check static analysis in CI. *Recovery:* patch with a versioned workflow; use the framework's determinism-safe APIs; drain old executions before promoting new code.
+2. **Non-idempotent external partner.** The card gateway treats repeated requests as distinct charges; a retry after a lost response bills twice, and the event log merely documents the damage. *Detection:* reconciliation between your workflow history and the gateway's ledger; duplicate-charge alerts. *Recovery:* add client-supplied request IDs, or wrap the call in a check-then-act activity backed by your own dedupe table.
+3. **Engine cluster outage.** The durable-execution platform's own database becomes unavailable; workflows pause rather than corrupt—durability means blocking, not magic. *Detection:* platform health metrics, workflow-start failure rates. *Recovery:* treat the engine like other stateful infrastructure (backups, multi-AZ, tested restore), and keep the blast radius known: in-flight workflows resume exactly where they left off once the history store returns.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="A durable execution workflow crashes after completing activities A and B, and is replayed on a new worker. What does the replay of activities A and B do?"
+  options={[
+    "Re-executes both activities by calling the remote services again, since the workflow must redo all work",
+    "Skips both activities and returns their previously recorded results from the durable event log",
+    "Fails, because the log is only used for audit purposes and cannot drive replay",
+    "Re-executes only the activity that was in progress when the crash happened",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct: B.</strong> The event history is the workflow's source of truth. During replay, the runtime walks the code deterministically; when it reaches a call whose result is already logged, it returns the recorded result without touching the remote service. The activity that was in flight at crash time—and only that one—executes for real, potentially after the runtime's retry policy. This memoization is precisely how at-least-once mechanics underneath produce exactly-once logical effects.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your team runs a Temporal-style payment workflow in production. Sprint planning includes: (1) reordering two independent activity calls for better parallelism, (2) adding a new activity after the debit for fraud-signal enrichment, (3) switching a direct random() call in the workflow to the framework's seeded random. Which changes are safe to deploy to the same workflow version, and why?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>(3) is safe:</strong> using the framework's deterministic randomness is exactly the contract replay requires.</p>
+    <p><strong>(1) is unsafe in place:</strong> reordering calls breaks replay for in-flight executions—history recorded the old order, and the new code would demand a different one. Ship it as a new workflow version and let old executions finish on the old code.</p>
+    <p><strong>(2) depends:</strong> adding an activity after the debit changes the recorded call sequence, so in-flight executions replaying past the debit will not match the new code path. New-version rollout again; in-flight payments continue under the version that started them.</p>
+    <p>The meta-rule is the module's own: treat workflow code like an encoding format—old versions of the code and new coexist, and changes must preserve compatibility with the histories already written.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Durable execution promises exactly-once semantics, yet the previous lesson proved that timeouts leave you not knowing whether a request executed. How do these two claims coexist?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p>They operate at different layers. The <strong>ambiguity is real at the call layer</strong>: an activity that times out may or may not have executed at the external service, and the runtime will retry it—so a retried call can reach the service twice.</p>
+    <p><strong>Exactly-once lives at the logical layer:</strong> (a) once an activity's result is recorded in the history, replay never re-executes it, so a completed step happens once ever; and (b) for the ambiguous first attempt, the framework relies on the activity being <em>idempotent under a stable business key</em>, so a duplicated low-level request collapses to one logical effect. The runtime provides the memory and the retries; the developer provides idempotent operations. Exactly-once is an engineered illusion built from at-least-once parts—not a network guarantee.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways
+  points={[
+    "A workflow is a graph of tasks spanning services; an engine's orchestrator schedules tasks and executors run them, owning placement, failure handling, and parallelism.",
+    "No database transaction can span a card gateway and a bank—durable execution replaces atomicity with a runtime that never forgets progress and drives every step to a defined outcome.",
+    "The core mechanism is event-sourced execution: every activity result is logged; after a crash the workflow is deterministically replayed, with completed calls answered from history and only the in-flight call executed for real.",
+    "Retries and saga compensation become runtime services: declared timeouts and retry policies plus compensation written as ordinary code, instead of bespoke sweeper processes and state tables.",
+    "The price is the determinism contract: no raw clocks or randomness, static checks in CI, and version-aware deploys so old in-flight executions never replay against changed code.",
+    "Adopt durable execution for long-lived, money-moving, multi-service processes; skip it for single-service CRUD, where the platform cost buys no consistency.",
+  ]}
+/>

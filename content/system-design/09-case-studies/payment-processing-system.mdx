@@ -1,0 +1,588 @@
+---
+title: "Design a Payment Processing System"
+description: "Architect a card payment platform around an append-only double-entry ledger, idempotency at every boundary, two-phase authorization and capture, tokenization to shrink PCI scope, asynchronous settlement with banks, and daily reconciliation that treats breaks as first-class records."
+module: "09-case-studies"
+order: 18
+difficulty: "advanced"
+readingTime: 24
+prerequisites: ["transactions-and-acid", "idempotency", "saga-patterns", "event-sourcing"]
+tags: ["case-study", "payments", "double-entry-ledger", "idempotency", "auth-capture", "reconciliation", "refunds", "pci-dss", "settlement"]
+kind: "case-study"
+origin: "newly-authored"
+---
+
+## 1. Problem Statement & Core Goal
+
+Design the payment processing platform for a large online marketplace: buyers pay with cards and wallets, the platform takes a fee, merchants get paid out, and every cent must be explainable — to finance teams, to auditors, and to a regulator. The system processes **20 million payments per day**, splits each payment between platform fees and merchant proceeds, and must never create or destroy money: the sum over all ledger entries is always exactly zero.
+
+Payment engineering is different from most case studies because **correctness is the product**. A feed can lose a like; a ledger cannot lose a cent or invent one. Three ideas carry the whole design: a **double-entry ledger** where every movement of money is a balanced set of entries; **idempotency at every boundary** so retries, duplicates, and at-least-once delivery never double-charge anyone; and a strict **authorization/capture separation** mirroring how card networks actually move money in two phases hours or days apart. Around those sit the operational disciplines: async **settlement** with acquiring banks, **reconciliation** against their files, refund and chargeback flows, and **tokenization** to keep card data out of our PCI audit scope entirely.
+
+Where the [ticket booking case study](/courses/system-design/09-case-studies/ticket-booking-system) treats the payment gateway as an external black box at the end of a saga, this lesson designs the money machinery itself.
+
+## 2. Clarifying Assumptions
+
+- **Scale:** `20 million` payments/day (≈ `231/s` average, `1,200/s` peak during sale events), average order `$40`, total daily volume `$800 million`.
+- **Ledger write rate:** every payment creates at least 4 entries (debit buyer, credit platform liability, credit merchant receivable, fee entry) plus refund/chargeback/adjustment entries — roughly `100 million` ledger entries/day (≈ `1,160/s` average).
+- **Money representation:** integer **minor units** (cents) only; floating point never touches an amount. Multi-currency is out of scope except that every amount carries a currency code and ledgers never mix currencies.
+- **External parties:** a card acquirer/PSP handles the card networks for us; our system talks to it over idempotent APIs and receives webhook events; settlement files arrive daily (`T+1`).
+- **Out of scope:** fraud scoring models, crypto payments, marketplace payouts to bank accounts in exotic jurisdictions, and the acquirer's own internal network logic.
+
+## 3. Functional Requirements
+
+1. **Authorize and capture:** place a hold (authorization) on a buyer's card, then capture it on shipment — with void, partial capture, and expiry of stale authorizations.
+2. **Balanced money movement:** every payment, fee, refund, and adjustment is a set of ledger entries that sums to zero within its transaction; account balances are the fold of their entries.
+3. **Idempotent operations:** every externally visible operation (charge, capture, refund) is keyed — a retry with the same key returns the recorded result instead of executing twice.
+4. **Refunds:** full and partial refunds flow back through the ledger, reversing the original entries with reference to them.
+5. **Settlement and payouts:** batch merchant proceeds daily, submit settlement to the acquirer asynchronously, and schedule payouts against a funding account.
+6. **Reconciliation:** ingest daily settlement files from the acquirer and match them against expected ledger outcomes, surfacing every discrepancy (a "break") as a tracked record.
+
+## 4. Non-Functional Requirements
+
+- **Zero money creation or destruction (invariant, not best-effort):** the sum of all ledger entries is zero, always, enforced by the database transaction that writes them — verified by a continuously running audit job.
+- **Durability before acknowledgement:** a payment response is never sent before its ledger transaction commits; accepted means durable.
+- **Availability (`99.99%` for payments), graceful degradation for queries:** ledger reads can lag; the write path must survive single-node failures with automated failover.
+- **PCI-DSS scope minimization:** card numbers never touch our servers or databases — the browser posts them directly to a tokenization vault, and we store only opaque tokens (this moves most of our systems into the smallest PCI audit scope).
+- **Auditability:** every state transition has an actor, a reason, a timestamp, and a paper trail that survives ten years.
+- **Latency:** authorization (including the acquirer round trip) under `2 s` p99; capture/refund are asynchronous-by-default operations acknowledged in milliseconds and completed via webhooks.
+
+## 5. Capacity Estimation
+
+<Calculation title="Payment QPS, Ledger Rows, Storage, and Reconciliation Volumes" summary="231 payments/s avg (1,200/s peak) · ~105M ledger entries/day · ~15 GB/day ledger growth (54 TB over a decade, never deleted) · 20M settlement lines/day to reconcile">
+1. Payment and ledger write throughput:
+   - 20M payments/day ÷ 86,400 ≈ 231.5 payments/s average; sale-event peak ≈ 1,200 payments/s.
+   - Entries per payment: buyer debit, merchant receivable credit, fee credit, liability transfer = 4-6 entries; assume 5 average → ~100M entries/day ≈ 1,160 entries/s average, ~6,000/s peak.
+   - Plus refunds (5% of payments, 3 reversal entries) and chargebacks (0.1%, 4 entries) ≈ +5M entries/day → ~105M ledger entries/day total.
+2. Ledger storage:
+   - Entry row ≈ 140 bytes (account id, amount, currency, txn ref, entry type, timestamps) → 105e6 × 140 B ≈ 14.7 GB/day ≈ 5.4 TB/year of raw entries — small data, extreme correctness requirements. Ten years of history ≈ 54 TB: archival tiering, never deletion (audit retention).
+3. Idempotency storage:
+   - 20M payments + 1M refunds + captures → ~25M idempotency records/day at ~400 bytes ≈ 10 GB/day, retained 24-48 hours (the retry window) then archived — idempotency keys are hot, short-lived data.
+4. Settlement batches:
+   - Daily settlement file from the acquirer: ~20M lines averaging 180 bytes ≈ 3.6 GB/day to parse, match, and report on.
+   - Payout batch: 500,000 merchants/day scheduled in settlement runs.
+5. Webhook traffic:
+   - Acquirer webhooks for auth results, captures, refunds, chargebacks: ~40M events/day ≈ 460/s average, bursty at settlement windows.
+</Calculation>
+
+## 6. Core Entities
+
+- **Payment:** the buyer-facing operation (`payment_id`, order reference, amount, currency, state machine: `AUTHORIZING → AUTHORIZED → CAPTURED → SETTLED / REFUNDED / CHARGED_BACK`).
+- **Authorization:** an acquirer hold (`auth_id`, payment_id, amount, expires_at — card holds typically lapse in ~7 days).
+- **Capture:** conversion of a hold into a real charge (full or partial; remainder voided on capture).
+- **Account:** a ledger account — buyer pending, card clearing, merchant receivable, platform fee revenue, refunds contra, settlement funding (`account_id`, currency, type).
+- **LedgerEntry:** one immutable, signed movement (`entry_id`, account, amount signed, currency, txn_id, entry_type, created_at). Entries never update; corrections are new reversing entries.
+- **Transaction (journal):** the balanced group of entries for one money event — all-or-nothing with its `txn_id`.
+- **IdempotencyRecord:** (idempotency_key, endpoint scope) → recorded request hash + response; the single guard against double execution.
+- **SettlementBatch:** the daily per-merchant aggregation submitted to/acquired from the acquirer (`batch_id`, date, totals, state: `OPEN → SUBMITTED → CONFIRMED → RECONCILED`).
+- **ReconBreak:** a mismatch record between expected and actual settlement, with type, amount delta, and resolution state.
+
+## 7. Database Schema Design
+
+The ledger is append-only and its invariants are enforced by the same transaction that appends. Account balances are either derived (fold of entries — auditable) or maintained as an up-to-the-minute projection verified against the fold continuously.
+
+```sql
+-- The append-only double-entry core. Immutability is policy, enforced by
+-- revoking UPDATE/DELETE grants in production.
+CREATE TABLE ledger_entries (
+  entry_id      VARCHAR(32) PRIMARY KEY,
+  txn_id        VARCHAR(32) NOT NULL,         -- the balanced journal group
+  account_id    VARCHAR(32) NOT NULL,
+  amount        BIGINT NOT NULL,              -- signed minor units; debits negative
+  currency      CHAR(3) NOT NULL,
+  entry_type    VARCHAR(24) NOT NULL,        -- CHARGE, FEE, REFUND, CB, ADJUSTMENT
+  created_at    TIMESTAMPTZ NOT NULL,
+  idempotency   VARCHAR(128) NULL
+);
+CREATE INDEX idx_entries_account ON ledger_entries (account_id, created_at);
+CREATE INDEX idx_entries_txn ON ledger_entries (txn_id);
+
+-- Balance projection: maintained transactionally with entries, verified by fold
+CREATE TABLE accounts (
+  account_id    VARCHAR(32) PRIMARY KEY,
+  owner_ref     VARCHAR(32) NOT NULL,         -- user id, merchant id, or 'PLATFORM'
+  account_type  VARCHAR(24) NOT NULL,        -- CARD_CLEARING, MERCHANT_RECEIVABLE, FEE_REVENUE, ...
+  currency      CHAR(3) NOT NULL,
+  balance       BIGINT NOT NULL DEFAULT 0,    -- equals SUM(entries.amount) for this account
+  updated_at    TIMESTAMPTZ NOT NULL
+);
+
+-- Payment state machine (saga-shaped; see the state-machines lesson)
+CREATE TABLE payments (
+  payment_id      VARCHAR(32) PRIMARY KEY,
+  order_ref       VARCHAR(64) NOT NULL,
+  buyer_token     VARCHAR(64) NOT NULL,       -- tokenized card, never a PAN
+  amount          BIGINT NOT NULL,
+  currency        CHAR(3) NOT NULL,
+  state           VARCHAR(20) NOT NULL,
+  auth_id         VARCHAR(32) NULL,
+  captured_amount BIGINT NOT NULL DEFAULT 0,
+  refunded_amount BIGINT NOT NULL DEFAULT 0,
+  created_at      TIMESTAMPTZ NOT NULL,
+  updated_at      TIMESTAMPTZ NOT NULL
+);
+
+-- Idempotency guard: the request-scoped uniqueness constraint
+CREATE TABLE idempotency_keys (
+  idem_key       VARCHAR(128) NOT NULL,
+  scope          VARCHAR(32) NOT NULL,        -- 'capture', 'refund', 'charge'...
+  request_hash   VARCHAR(64) NOT NULL,        -- detect same key, different body
+  response_code  SMALLINT NULL,
+  response_body  TEXT NULL,
+  state          VARCHAR(16) NOT NULL,       -- IN_FLIGHT, COMPLETED
+  created_at     TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (scope, idem_key)
+);
+```
+
+```sql
+-- Refunds reference their original entries: reversals are linked, never invented
+CREATE TABLE refunds (
+  refund_id     VARCHAR(32) PRIMARY KEY,
+  payment_id    VARCHAR(32) NOT NULL,
+  amount        BIGINT NOT NULL,
+  reason        VARCHAR(200) NOT NULL,
+  state         VARCHAR(20) NOT NULL,          -- PENDING, COMPLETED, FAILED
+  idem_key       VARCHAR(128) NOT NULL,
+  created_at    TIMESTAMPTZ NOT NULL
+);
+
+-- Daily settlement and reconciliation
+CREATE TABLE settlement_batches (
+  batch_id      VARCHAR(32) PRIMARY KEY,
+  batch_date    DATE NOT NULL,
+  merchant_id   VARCHAR(32) NOT NULL,
+  gross_amount  BIGINT NOT NULL,
+  fee_amount    BIGINT NOT NULL,
+  net_amount    BIGINT NOT NULL,
+  state         VARCHAR(20) NOT NULL,
+  UNIQUE (batch_date, merchant_id)
+);
+
+CREATE TABLE recon_breaks (
+  break_id      VARCHAR(32) PRIMARY KEY,
+  batch_id      VARCHAR(32) NOT NULL,
+  break_type    VARCHAR(32) NOT NULL,   -- MISSING_IN_FILE, EXTRA_IN_FILE, AMOUNT_MISMATCH
+  expected      BIGINT NOT NULL,
+  actual        BIGINT NULL,
+  resolved_at   TIMESTAMPTZ NULL,
+  resolution    TEXT NULL
+);
+```
+
+## 8. API Design
+
+### Tokenize a card (browser → vault, bypassing our servers entirely)
+
+The checkout page embeds the PSP's tokenization iframe; the card number goes **from the browser to the vault** and never transits our infrastructure. The merchant front end receives:
+
+```json
+{ "card_token": "tok_visa_4242_9f3a", "last4": "4242", "exp_month": 12, "exp_year": 2028 }
+```
+
+Our servers only ever see `card_token` — this is the PCI scope boundary.
+
+### Authorize a payment (`POST /v1/payments`)
+
+Headers: `Idempotency-Key: pay-req-7c21`
+
+```json
+// Request
+{
+  "order_ref": "ord_99120",
+  "card_token": "tok_visa_4242_9f3a",
+  "amount": 4000,
+  "currency": "USD"
+}
+
+// Response (201 Created)
+{
+  "payment_id": "pay_55a1",
+  "state": "AUTHORIZED",
+  "auth_id": "auth_3f0b",
+  "authorized_amount": 4000,
+  "expires_at": "2026-01-11T10:04:00Z"
+}
+```
+
+Authorization does **not** write charge entries to the money ledger yet — a hold is a *reservation of capacity* on the card, not a movement of funds. It does write an `AUTH_HOLD` reservation so capture and expiry logic can see it.
+
+### Capture (`POST /v1/payments/pay_55a1/captures`)
+
+Headers: `Idempotency-Key: cap-req-7c22`
+
+```json
+// Request
+{ "amount": 4000 }
+
+// Response (202 Accepted — async settlement by design)
+{
+  "capture_id": "cap_900d",
+  "state": "CAPTURE_PENDING",
+  "captured_amount": 4000
+}
+```
+
+Capture appends the balanced ledger transaction (section 12, Stage 2 shows the exact entries) and enqueues settlement; the response is accepted-not-completed because downstream money movement with the acquirer is asynchronous — mirroring the [saga pattern](/courses/system-design/05-distributed-systems/saga-patterns) semantics of "book internally, compensate on external failure."
+
+### Refund (`POST /v1/payments/pay_55a1/refunds`)
+
+Headers: `Idempotency-Key: ref-req-7c23`
+
+```json
+// Request
+{ "amount": 1500, "reason": "damaged item" }
+
+// Response (202 Accepted)
+{ "refund_id": "ref_221c", "state": "PENDING", "amount": 1500 }
+```
+
+### Webhook from the acquirer (`POST /v1/webhooks/acquirer`)
+
+```json
+{
+  "event": "capture.succeeded",
+  "capture_id": "cap_900d",
+  "acquirer_ref": "acq_71b",
+  "settled_at": "2026-01-05"
+}
+```
+
+Webhooks are signed, verified, and processed exactly once by storing the event id in the same dedup table pattern — the [delivery guarantees lesson](/courses/system-design/06-event-driven-architecture/delivery-guarantees) applied to other people's HTTP.
+
+## 9. Initial Naive Architecture
+
+A prototype implements payments as a single synchronous flow: one service calls the acquirer, stores a `payment` row with a `status` column and the amount, and updates balances in place (`balance = balance - amount`) in the same transaction. Settlement is "the money arrives in the bank; finance checks the statement monthly."
+
+<ArchitectureDiagram
+  title="Initial Naive Payment Prototype"
+  caption="A single-row balance update with no idempotency ledger, no capture separation, and monthly manual reconciliation: every retry is a double charge, and every bug is invisible for weeks."
+>
+```mermaid
+flowchart LR
+  Checkout["Checkout Service"] -->|"POST amount + card number (PAN!)"| PaySvc["Payment Service"]
+  PaySvc -->|"authorize AND charge in one call"| Acquirer["Acquirer / Card Network"]
+  PaySvc -->|"UPDATE balances SET balance = balance - x"| DB[("Single Postgres: payments.status + balances")]
+  Acquirer -->|"settlement: bank statement arrives monthly"| Finance["Finance (manual)"]
+```
+</ArchitectureDiagram>
+
+## 10. End-to-End Request Flow (Naive Design)
+
+1. Buyer clicks Pay; the front end posts the **raw card number** to our server; we now hold PANs in memory, logs, and a database column — our entire company is in the harshest PCI-DSS scope.
+2. The request times out at 9.8 s after the acquirer already charged the card; the client retries with the same order — the acquirer charges again, and nothing in our schema prevents it.
+3. `UPDATE balances SET balance = balance - amount` races between concurrent refunds and captures on the same account: a lost update silently corrupts a merchant's proceeds.
+4. Refunds "work" by inserting a row and calling the acquirer — but the refund never touches the buyer's ledger side, so finance's total no longer adds up, and nobody notices for a month.
+5. Chargebacks arrive as PDFs by email and are handled by hand.
+
+## 11. Bottlenecks (and Failure Modes) in the Initial Design
+
+1. **No idempotency = double charges:** timeouts and retries are the *normal* case in payment traffic, not the exception; every retry boundary (client, load balancer, queue, webhook) is a duplication risk.
+2. **In-place balance mutation:** lost updates and non-atomic multi-account movements (buyer, merchant, fee) break the zero-sum invariant invisibly.
+3. **Authorize-capture conflation:** charging at order time (not ship time) means order cancellations need refunds for money never really owed — and card holds expiring mid-logistics create "paid but uncaptured" gaps.
+4. **PANs in our stack:** maximum PCI scope — quarterly audits, costly network segmentation, and breach liability we don't need.
+5. **Synchronous settlement assumptions:** card networks settle in batches on their schedule (T+1, T+2); a system that models money movement as instant will disagree with the bank's truth by construction.
+6. **Reconciliation as an afterthought:** without expected-vs-actual matching, the first sign of a bug is a customer complaint or an auditor finding.
+
+## 12. Incremental Architectural Evolution
+
+### Stage 1 — Idempotency at every boundary, and tokenization
+
+Every mutating endpoint acquires the idempotency guard: an insert into `idempotency_keys` with a unique `(scope, key)`. First writer proceeds (state `IN_FLIGHT`); concurrent duplicates **wait** for the first to complete and then return the recorded response; replays of *completed* keys return the stored response instantly. A `request_hash` mismatch on the same key is rejected loudly — the same key with a different payload is a client bug, and payments respond to client bugs with errors, not guesses. Card numbers move to the tokenization vault, so our systems only ever handle `tok_*` — shrinking PCI scope from "everything" to "nothing that sees PANs."
+
+<WorkedExample title="The timeout-retry double charge, prevented">
+A buyer pays $40; our request to the acquirer succeeds but our response is lost when a mobile connection drops (the classic distributed-systems trap from the [idempotency lesson](/courses/system-design/05-distributed-systems/idempotency)). The app retries with the same `Idempotency-Key: pay-req-7c21`. Flow: (1) first request inserted the key and its acquirer call succeeded; (2) the retry finds `state = IN_FLIGHT` and waits; (3) the original flow completes, records `response_code = 201` plus the response body, marks the key `COMPLETED`; (4) the retry returns the *recorded* 201 — the buyer sees one charge on the statement, because there is exactly one charge behind exactly one idempotency key. Without the guard, the retry would have created a second $40 charge, and an average support refund costs more than the payment's margin.
+</WorkedExample>
+
+### Stage 2 — The double-entry ledger and the auth/capture split
+
+Money movement moves from mutable balances to **append-only balanced journal transactions**. Every entry carries a signed amount — debit positive, credit negative, one convention for every account — and a journal commits only if the entries sum to exactly zero. A capture of a $40.00 payment with a $1.20 platform fee writes four entries (amounts in cents):
+
+| Account | Direction | Amount (cents) | Meaning |
+| :--- | :--- | :--- | :--- |
+| CARD_CLEARING | debit | +4,000 | the acquirer now owes us the full charge |
+| MERCHANT_RECEIVABLE | credit | −4,000 | we owe the merchant the full amount, pending fee split |
+| MERCHANT_RECEIVABLE | debit | +120 | the fee withheld from the merchant |
+| FEE_REVENUE | credit | −120 | the platform's fee income |
+
+Check the invariant: `+4,000 − 4,000 + 120 − 120 = 0`. The merchant's net position is `−4,000 + 120 = −3,880` cents of credit — exactly what settlement will pay out — and every cent of the buyer's $40.00 is accounted for as either merchant proceeds ($38.80) or platform fee ($1.20). The rule the database enforces is one line: **the signed sum of entries per `txn_id` must equal zero, checked inside the committing transaction.**
+
+Meanwhile the payment state machine gains the two-phase shape that matches card reality: `AUTHORIZE` (hold funds, reservation row, `AUTH_HOLD`) at order placement; `CAPTURE` (append ledger transaction, enqueue settlement) at shipment; `VOID` (release the hold) on cancellation; auto-expiry reaper for stale holds. A capture against an expired hold is rejected with an explicit error — better a failed capture (re-authorize) than money booked against a hold the network already released.
+
+<ArchitectureDiagram
+  title="Stage 2: Auth/Capture Split over an Append-Only Double-Entry Ledger"
+  caption="Authorization reserves capacity; capture is the only event that writes balanced ledger entries; settlement and the bank's truth arrive asynchronously afterward."
+>
+```mermaid
+flowchart LR
+  OrderSvc["Order Service"] -->|"1. AUTHORIZE (hold)"| PaySvc["Payment Service"]
+  PaySvc -->|"auth hold (reservation, no ledger entries)"| Acquirer["Acquirer"]
+  ShipSvc["Fulfillment"] -->|"2. CAPTURE (Idempotency-Key)"| PaySvc
+  PaySvc -->|"one txn: balanced entries summing to zero"| Ledger[("Append-only ledger + accounts projection")]
+  Ledger --> Outbox[("Transactional outbox: settlement jobs, events")]
+  Outbox --> Settle["Settlement worker (daily batches to acquirer)"]
+  Acquirer -->|"webhooks: capture.succeeded, refund.done"| Hooks["Webhook consumer (deduped)"]
+  Hooks --> Ledger
+  Acquirer -->|"T+1 settlement file"| Recon["Reconciliation pipeline"]
+  Recon -->|"expected vs actual; breaks tracked"| Ledger
+```
+</ArchitectureDiagram>
+
+### Stage 3 — Async settlement, refunds as linked reversals, and reconciliation as a product
+
+- **Settlement:** the outbox emits settlement jobs; workers aggregate captured transactions per merchant per day into `settlement_batches`, submit them to the acquirer, and track `SUBMITTED → CONFIRMED`. Payouts to merchant bank accounts run against a funding account whose ledger balance must cover scheduled payouts — checked before submission, because overdrawing a bank settlement is an incident, not a bug.
+- **Refunds:** a refund references its payment; the ledger transaction appends **reversal entries mirroring the original** (same accounts, inverted signs, `entry_type = REFUND`), and `captured_amount/refunded_amount` guards invariant checks: a refund beyond `captured_amount − refunded_amount` is rejected at the door. Refunds to the card flow asynchronously via the acquirer; the ledger records the refund when our side commits, and the webhook confirms external completion — the two-phase "book then confirm" of the [transactional outbox](/courses/system-design/06-event-driven-architecture/background-workers) pattern.
+- **Reconciliation:** daily, the acquirer's settlement file is parsed and each line matched against expected ledger outcomes (by `acquirer_ref`, then by amount/date heuristics for edge cases). Every mismatch becomes a `recon_break` with a typed reason — `MISSING_IN_FILE` (our capture never settled), `AMOUNT_MISMATCH` (fees differ), `EXTRA_IN_FILE` (settled without our record). Breaks are triaged like bugs with SLAs; aging breaks are a leading indicator of both engineering defects and acquirer issues. Reconciliation is the system's proof of correctness against the only truth that matters — the bank's.
+
+### Ledger append with invariant enforcement (TypeScript)
+
+```ts
+interface Entry {
+  accountId: string;
+  amount: number;        // signed minor units
+  entryType: string;
+}
+
+export class LedgerService {
+  constructor(
+    private readonly db: {
+      transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T>;
+    },
+  ) {}
+
+  // Appends one balanced journal transaction. Fails closed on any invariant.
+  async postTransaction(txnId: string, currency: string, entries: Entry[], idemKey: string): Promise<void> {
+    if (entries.length < 2) throw new Error("UNBALANCED_SINGLE_ENTRY");
+    const sum = entries.reduce((acc, e) => acc + e.amount, 0);
+    if (sum !== 0) throw new Error(`UNBALANCED_TXN: sum=${sum}`);   // zero-sum invariant
+
+    await this.db.transaction(async (tx) => {
+      // Idempotent replay: same txn id already posted -> no-op, return success.
+      const existing = await tx.queryOne<{ entry_count: number }>(
+        "SELECT COUNT(*) AS entry_count FROM ledger_entries WHERE txn_id = $1",
+        [txnId],
+      );
+      if (existing && existing.entry_count > 0) return;
+
+      for (const e of entries) {
+        await tx.execute(
+          `INSERT INTO ledger_entries (entry_id, txn_id, account_id, amount, currency, entry_type, created_at, idempotency)
+           VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7)`,
+          [crypto.randomUUID(), txnId, e.accountId, e.amount, currency, e.entryType, idemKey],
+        );
+      }
+      // Maintain the balance projection in the SAME transaction.
+      for (const e of entries) {
+        await tx.execute(
+          "UPDATE accounts SET balance = balance + $1, updated_at = NOW() WHERE account_id = $2",
+          [e.amount, e.accountId],
+        );
+      }
+    });
+  }
+
+  // Continuous auditor: projection must equal the fold of entries, per account.
+  async verifyProjection(accountId: string): Promise<{ ok: boolean; delta: number }> {
+    const rows = await this.db.transaction((tx) =>
+      tx.queryOne<{ balance: number; folded: number }>(
+        `SELECT a.balance AS balance,
+                COALESCE((SELECT SUM(l.amount) FROM ledger_entries l WHERE l.account_id = a.account_id), 0) AS folded
+           FROM accounts a WHERE a.account_id = $1`,
+        [accountId],
+      ),
+    );
+    return { ok: rows.balance === rows.folded, delta: rows.balance - rows.folded };
+  }
+}
+
+interface Tx {
+  queryOne<T>(sql: string, params: unknown[]): Promise<T | null>;
+  execute(sql: string, params: unknown[]): Promise<unknown>;
+}
+```
+
+**Rationale and limits:** the zero-sum check runs *inside the transaction*, so an unbalanced group can never commit — the invariant is structural, not a nightly surprise. The count-then-insert idempotent replay holds under one important condition: the pre-check and inserts must be in the same transaction (they are), and `txn_id` uniqueness is ultimately backed by an index — production schemas add `UNIQUE (txn_id, entry_id)` plus a `txn_heads` table for stricter exactly-once semantics. What this omits: multi-currency (never mix currencies in one txn), and ledger signing/HMAC chains that auditors use to detect tampering — worth adding before SOC 2.
+
+## 13. Caching Strategy
+
+- **Payment state reads:** checkout pages read `payments` rows constantly; a short-TTL cache keyed by `payment_id` works *only* for display, never for state-machine decisions — capture logic always reads the authoritative row (a stale `AUTHORIZED` from cache must never authorize a capture).
+- **Idempotency records:** kept in a hot KV store mirroring the table for the retry window; the table remains the source of truth.
+- **Merchant config and fee schedules:** read-mostly, cache aggressively (fee lookups ride the capture hot path).
+- **Do not cache:** anything money-decisive for more than a single request. In payments, a stale cache that *saves* latency but *costs* an invariant is a net negative — the same discipline as cache-aside in the [caching module](/courses/system-design/04-caching/cache-aside), with lower tolerance.
+
+## 14. Asynchronous Processing & Queues
+
+- **Transactional outbox for settlement and events:** ledger commits atomically enqueue settlement jobs, merchant notifications, and analytics events — no dual-write window where the ledger says one thing and the world another (the [event-sourcing lesson](/courses/system-design/06-event-driven-architecture/event-sourcing) applies here: the ledger *is* the event stream of money).
+- **Webhook consumers with dedup:** acquirer events are processed exactly once via event-id dedup, with retry and a dead-letter queue for poisons (signed-verification failures alert immediately — they can be probes).
+- **Hold-expiry reaper:** authorizations older than the network's hold window move to `EXPIRED`; the corresponding reservation rows are released so capacity accounting stays truthful.
+- **Recon pipeline:** scheduled daily ingestion of settlement files with idempotent re-runs (file re-delivery is normal); matching is resumable, so partial processing never double-counts lines.
+
+## 15. Partitioning, Replication, and Storage Decisions
+
+- **Ledger partitioning:** by `account_id` hash — every journal transaction's entries for *one account* hit one shard; the zero-sum check spans entries within the txn, so the txn appends via a coordinator that writes all its entries within one shard-group commit... production designs instead co-locate by currency+date and accept cross-shard transactions for multi-account journals (small: 4-6 rows). Prefer strong consistency (shard-local transactions with 2PC for the rare cross-shard journal) over availability — a ledger that can go briefly read-only is acceptable; a ledger that splits into divergent halves is not (the CP choice from [PACELC](/courses/system-design/05-distributed-systems/pacelc)).
+- **Retention tiering:** entries move to cheaper storage after 90 days, but never delete — ten-year audit retention is a requirement, and `recon_breaks` and `idempotency_keys` archive on their own schedules.
+- **Replication:** synchronous or semi-synchronous cross-AZ for the write path; a regional loss fails payments over with zero data loss (RPO = 0 for accepted payments — a response we gave is a promise). Read replicas serve dashboards and recon, never state-machine decisions.
+- **Time-series shape:** ledger data is append-only and time-ordered — a natural LSM store citizen; balance projections make hot queries (`current balance`) O(1) instead of O(history).
+
+## 16. Consistency Model
+
+- **Money movement:** strictly consistent, all-or-nothing per journal transaction; the zero-sum invariant and balance projection commit atomically with the entries. There is no eventually-consistent money write in this system.
+- **External truth (the bank's ledger):** eventual by physics — our `CAPTURED` state means "our books say the money moved and the acquirer accepted it"; `SETTLED` means "the bank's books agree," confirmed by webhook and reconciliation. The design's honesty is naming which of the two truths any API response represents.
+- **Webhook vs. poll convergence:** duplicate and out-of-order webhook delivery is normal; dedup keys plus state-machine guards (a `capture.succeeded` for a voided capture is recorded as an anomaly, not applied) make consumers order-tolerant.
+- **Refund visibility:** the buyer's refund can be p99-seconds in our books and T+2 days on their statement — communicating *which* truth each screen shows is a product requirement, not an engineering detail.
+
+<Warning title="Never model money with floating point, and never mix currencies in one journal">
+Floating-point rounding is non-deterministic across platforms: `0.1 + 0.2` problems become real cents lost or created across millions of entries — and a zero-sum invariant checked in float is a fiction. All amounts are integers in minor units. Equally: a journal transaction must be single-currency; the moment one txn mixes USD and EUR entries, the zero-sum check is comparing apples to euros, and FX conversion (a separate, explicitly-priced journal transaction with its own fee entries) is the only legitimate way to move value between currency ledgers.
+
+</Warning>
+
+## 17. Failure Handling and Recovery
+
+- **Acquirer timeout on authorize:** we return a *definitive* outcome only when the acquirer gives one; on ambiguity we query the auth status endpoint (with the idempotency key as correlation) before deciding — never guess a success, never fail a charge without knowing the hold's fate (the exact ambiguity discipline of the [retry lesson](/courses/system-design/05-distributed-systems/retries-and-exponential-backoff)).
+- **Ledger node failure:** synchronous replication fails over with zero committed-entry loss; in-flight transactions roll back and clients retry — the idempotency layer makes that retry safe, which is why idempotency comes *before* scale in this lesson.
+- **Webhook storms / duplicate deliveries:** dedup + state-machine guards absorb them; a spike in duplicates triggers alerts on the acquirer relationship rather than pageless silence.
+- **Settlement batch rejected by the acquirer:** the batch stays `SUBMITTED`-failed, errors are fixed data-side (never money-side), and resubmission is idempotent by `(batch_date, merchant_id)` uniqueness.
+- **Recon breaks as failure signals:** a break is a *symptom holder* — the pipeline keeps money consistent (our books never change because of a break), and the fix flows through new correcting journal entries with references, so even bug fixes are auditable append-only history.
+
+## 18. Security Considerations
+
+- **PCI scope minimization by tokenization:** PANs go browser-to-vault; our stack handles tokens only. This is the difference between a SAQ-A-lite questionnaire and annual on-site audits of every server that could ever see a card number — an architectural decision worth more than any single control.
+- **Idempotency keys as authorization surface:** a key must be scoped to the merchant and endpoint; a leaked key can at worst replay *its own* recorded response, not someone else's payment.
+- **Webhook signature verification:** every acquirer webhook is signature-checked before parsing; replay windows are enforced with timestamps.
+- **Least privilege on the ledger:** application roles hold INSERT on `ledger_entries` and SELECT on everything — the UPDATE/DELETE grants do not exist for any service account, making immutability a database-level fact, not a code-review hope.
+- **Separation of duties:** manual adjustments (the only human-written journals) require dual approval and are rate-limited and alerted — the classic embezzlement pattern is quiet, authorized-looking adjustments.
+- **PII and audit data:** card tokens, buyer ids, and amounts are sensitive; access logging on ledger queries is a compliance requirement, not paranoia.
+
+## 19. Observability
+
+- **Money invariant monitors (always-on, alerting):** per-txn zero-sum check failures (must be structurally zero — any nonzero is a Sev-1), nightly full-ledger fold vs. projection reconciliation, and cross-check: sum of `payments.captured_amount` vs. sum of capture ledger entries by day.
+- **State machine health:** payments stuck per state (`AUTHORIZING` older than 30 s, `CAPTURE_PENDING` older than 24 h), auth expiry rates, capture-against-expired-hold rejections.
+- **Acquirer interface metrics:** auth latency p99, error slices by acquirer code, webhook delivery lag, duplicate webhook ratio (a rise means acquirer-side trouble).
+- **Reconciliation SLOs:** breaks by type per day, break age distribution (median resolution hours), and the reconciliation *coverage* metric — every settled batch must be matched within 48 h.
+- **Idempotency metrics:** replay hit rate (healthy usage of retries), `request_hash` mismatch rejections (client bugs surfacing early — a gift, treat it as telemetry).
+
+## 20. Trade-offs and Alternatives
+
+<TradeOffTable
+  title="Payment Architecture Trade-offs"
+  caption="Payments trade latency and availability for correctness and auditability — the inverse of most internet systems' priorities."
+>
+
+| Design Choice | Selected Solution | Alternative Rejected | Trade-off & Justification |
+| :--- | :--- | :--- | :--- |
+| **Money representation** | Append-only double-entry ledger + projection | Mutable `balance` column updates | Append-only gives audit trail, structural zero-sum, and reversal-by-reference; costs storage and projection maintenance. |
+| **Card data** | Tokenization vault (PANs bypass us) | PANs stored encrypted on our side | Slashes PCI scope and breach liability; costs a vault dependency and checkout UX integration. |
+| **Charge timing** | Two-phase auth then capture | Charge-at-order | Matches card reality and shipment flows; costs hold-expiry handling and state machine complexity. |
+| **Settlement** | Async batches + webhooks + daily reconciliation | Synchronous "money moved" responses | Banks settle on their schedule; modeling it async is the only honest model; costs eventual truth propagation and recon product surface. |
+| **Consistency** | CP ledger (accept brief unavailability) | AP multi-master ledger | Divergent ledger halves are unrecoverable money ambiguity; a failed-over-to-read-only ledger is a billing event, not a catastrophe. |
+| **Refunds** | Linked reversal entries referencing the original | Independent refund records | Reference-linked reversals keep audit chains and invariant checks trivial; costs referential bookkeeping. |
+
+</TradeOffTable>
+
+## 21. Final Architecture
+
+<ArchitectureDiagram
+  title="Final Payment Processing Architecture"
+  caption="Tokens enter from the vault; idempotency guards every boundary; auth and capture are separate phases over an append-only zero-sum ledger; settlement, refunds, and reconciliation run asynchronously with the acquirer as the external source of truth."
+>
+```mermaid
+flowchart TB
+  Browser["Checkout (browser)"] -->|"card details"| Vault["Tokenization vault (PCI-isolated)"]
+  Browser -->|"token + order"| Gateway["API Gateway (auth, rate limits)"]
+  Vault -->|"card_token"| Gateway
+  Gateway --> PaySvc["Payment Service: authorize / capture / refund state machines"]
+  PaySvc --> Idem[("Idempotency store: (scope, key) to response")]
+  PaySvc -->|"balanced journal txn, zero-sum enforced"| Ledger[("Append-only ledger + balance projection (CP, RPO=0)")]
+  Ledger --> Outbox[("Transactional outbox")]
+  Outbox --> Settle["Settlement workers (daily per-merchant batches)"]
+  Settle --> Acquirer["Acquirer / card networks"]
+  Acquirer -->|"signed webhooks (deduped)"| Hooks["Webhook consumer"]
+  Hooks --> Ledger
+  Acquirer -->|"T+1 settlement files"| Recon["Reconciliation pipeline"]
+  Ledger -->|"expected outcomes"| Recon
+  Recon --> Breaks[("Recon breaks: typed, tracked, SLA'd")]
+  Outbox --> Notify["Merchant + buyer notifications"]
+```
+</ArchitectureDiagram>
+
+**Verified vs. teaching:** verified industry facts include double-entry bookkeeping as the centuries-old accounting invariant that all real payment systems implement; the authorization/capture/void lifecycle defined by card networks (with authorizations typically lapsing in about 7 days); PCI-DSS scope categories and tokenization's role in reducing them; and T+1/T+2 batch settlement realities. Specific schema, service decomposition, and recon tooling here are a teaching reconstruction in that shape.
+
+## 22. Requirement Verification
+
+- **Zero creation/destruction:** the zero-sum check runs inside every journal commit; the nightly fold-vs-projection audit and the captured-sum cross-check verify the invariant independently.
+- **Idempotency everywhere:** every mutating endpoint and every webhook consumer is keyed; the timeout-retry worked example demonstrates a retried charge executing exactly once.
+- **Auth/capture separation:** holds, voids, expirations, and partial captures are all states of a proper state machine, with capture impossible against expired holds.
+- **Async settlement honesty:** API responses name their truth ("CAPTURE_PENDING" vs "SETTLED"); webhooks and recon converge the two books.
+- **PCI minimization:** no component outside the vault ever sees a PAN — an architecture-level scope reduction, verified by traffic-path audit.
+- **Auditability:** append-only entries, linked reversals, approval-gated adjustments, and ten-year retention make every cent's history queryable.
+
+## 23. Interview Follow-Up Questions
+
+1. **Why is the sum of all ledger entries always zero, and what does a nonzero sum mean operationally?**
+   - *Reasoning:* Every transaction moves value between accounts — a credit in one place is funded by a debit elsewhere; fees are just another account. A nonzero global (or per-txn) sum means value appeared from nowhere or vanished, which by construction can only be a bug (or fraud) — that is why the check lives inside the committing transaction: it turns a class of silent corruption into an impossible-to-commit error, and the nightly fold turns a projection bug into a page, not a quarter-end surprise.
+2. **The acquirer sends `capture.succeeded` twice, and separately a settlement file that disagrees with one capture's amount. Walk through both.**
+   - *Reasoning:* Duplicate webhook: event-id dedup drops the second before any state change. Amount disagreement: the ledger is *not* rewritten — a `recon_break` of type `AMOUNT_MISMATCH` is created with expected vs. actual; investigation determines the truth (usually a fee-table mismatch), and the fix is a new, referenced adjustment journal entry. The books never bend to match the file silently; reconciliation is a *process*, not a mutation.
+3. **Why refuse a capture against an expired authorization instead of trying it anyway?**
+   - *Reasoning:* An expired hold means the network has released the funds reservation; attempting capture may or may not succeed downstream, and our books would show a capture that the card side may reject later — creating an expected-but-unsettled break by design. The correct flow is explicit: void the stale auth, re-authorize with a fresh hold (the buyer may have other charges since), then capture. Explicit failure beats ambiguous success in money movement, exactly the CAP trade from the [CAP theorem lesson](/courses/system-design/05-distributed-systems/cap-theorem).
+4. **How would you extend this to multi-currency?**
+   - *Reasoning:* Every account is single-currency; journals are single-currency (zero-sum per currency); FX is its own journal transaction — buy currency X with currency Y at a recorded rate, with an explicit FX fee entry, both sides auditable. Aggregations (settlement, payout eligibility) group per currency; never fold across currencies into a single "balance."
+
+## 24. Exercises and Worked Solutions
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="intermediate"
+  prompt="Why does a capture write entries to CARD_CLEARING, MERCHANT_RECEIVABLE, and FEE_REVENUE but a mere authorization writes no ledger entries at all?"
+  options={[
+    "Authorization amounts are too small to be worth journaling",
+    "An authorization is a network reservation of funds, not a movement of money; entries are only written when money actually moves between the buyer, merchant, and platform",
+    "Authorizations are stored in a separate NoSQL store that does not support transactions",
+    "Card networks forbid recording authorizations in any database",
+  ]}
+  correctIndex={1}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Correct answer: B.</strong> A hold reserves the buyer's capacity to pay; no value has changed hands between buyer, platform, and merchant, so journaling it would create a fictional movement — and balances derived from those entries would misstate what every party is actually owed. Authorization state lives in the payment state machine (with an <code>AUTH_HOLD</code> reservation record); the ledger's first involvement is the capture, when the acquirer accepts the charge and internal obligations genuinely shift.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="A merchant reports that yesterday's payout was $1,204.10 short. The settlement file for that day shows 3,000 lines; your ledger shows 3,002 capture transactions for the same merchant and date. Describe the investigation path and the fix mechanics."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Step 1 — let reconciliation find the delta:</strong> run the matcher for that batch: 3,000 lines matched by <code>acquirer_ref</code>; 2 captures unmatched on our side → two <code>MISSING_IN_FILE</code> breaks. Sum of the two: $1,204.10 (120,410 cents). The discrepancy is fully explained — no silent corruption.</p>
+    <p><strong>Step 2 — classify:</strong> the two captures have webhooks? If <code>capture.succeeded</code> arrived but the line is absent from the file, it settled in the *next* day's batch (a boundary-date timing issue) → the money arrives tomorrow; the fix is a reclass entry moving the expectation to the next batch, and the break resolves as "timing."</p>
+    <p><strong>Step 3 — if genuinely missing:</strong> escalate to the acquirer with the <code>acquirer_ref</code> values; their investigation answers where the funds went. The resolution is *not* editing yesterday's ledger — it is a new adjustment entry (or the next batch's inclusion) with references, keeping history append-only and auditable.</p>
+    <p><strong>Step 4 — close the loop:</strong> the break record's resolution documents who confirmed what; if timing-boundary breaks recur weekly, cut-off times become a product conversation with the acquirer — recon data driving process fixes, not just cleanups.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="exercise"
+  difficulty="intermediate"
+  prompt="A card payment of $57.00 carries a 2.9% + $0.30 platform fee. Write the four-entry capture journal (in cents, single currency) that splits merchant proceeds from platform revenue, and verify the zero-sum invariant."
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Compute the fee:</strong> 5,700 cents × 0.029 = 165.3 → 165 cents (round-half-to-even, platform policy) + 30 cents fixed = <strong>195 cents</strong> total fee. Merchant proceeds = 5,700 − 195 = <strong>5,505 cents</strong>.</p>
+    <p><strong>Journal entries (debit positive, credit negative):</strong></p>
+    <ul>
+      <li>CARD_CLEARING (debit): +5,700 — the acquirer owes us the full charge</li>
+      <li>MERCHANT_RECEIVABLE (credit): −5,700 — we owe the merchant the full amount, pending fee split</li>
+      <li>MERCHANT_RECEIVABLE (debit): +195 — the fee withheld from the merchant</li>
+      <li>FEE_REVENUE (credit): −195 — the platform's fee income</li>
+    </ul>
+    <p><strong>Verify the invariant:</strong> +5,700 − 5,700 + 195 − 195 = <strong>0</strong>. The merchant's net credit is −5,700 + 195 = −5,505, i.e., exactly the 5,505 cents settlement will pay out. The exercise's lesson: fees are entries, not deductions — every cent of the $57.00 is accounted as either the merchant's 5,505 or the platform's 195, and the transaction cannot commit unless that accounting balances to zero.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways points={[
+  "Append-only double-entry journals with a zero-sum invariant enforced inside the committing transaction make money corruption structurally impossible instead of detectable later.",
+  "Idempotency guards every boundary — API endpoints, webhooks, settlement submissions — because retries and duplicates are the normal case in payment traffic, not the exception.",
+  "Authorize and capture are separate phases because card networks work that way: holds reserve capacity, captures move money, voids and expirations keep the state machine honest.",
+  "Refunds and corrections are new, linked, referencing entries — history is never rewritten, so every fix is itself auditable.",
+  "Tokenization is an architectural PCI decision: keeping PANs out of the stack eliminates most of the audit scope by design.",
+  "The bank's ledger is the external truth; async settlement, signed webhooks, and daily reconciliation with typed, SLA-tracked breaks are how our books and the bank's converge.",
+]} />

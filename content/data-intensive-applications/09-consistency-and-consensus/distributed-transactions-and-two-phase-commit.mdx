@@ -1,0 +1,266 @@
+---
+title: "Distributed Transactions and Two-Phase Commit"
+description: "Why atomically committing a transaction across several nodes is harder than on one node, how two-phase commit's system of promises works, why a crashed coordinator leaves participants in doubt and holding locks, what XA provides and costs, and why many systems avoid distributed transactions altogether."
+module: "09-consistency-and-consensus"
+order: 3
+difficulty: "advanced"
+readingTime: 18
+prerequisites: ["transactions-and-acid-meaning", "sharding-techniques", "network-faults-and-partial-failures", "linearizability"]
+tags: ["distributed-transactions", "two-phase-commit", "xa", "atomic-commit", "coordination"]
+kind: "concept"
+origin: "source-derived"
+---
+
+## Learning Objectives
+
+After completing this lesson, you will be able to:
+
+- Explain why a single-node commit is atomic (one disk controller writes one commit record) and why naively extending that to multiple nodes breaks atomicity.
+- Walk through two-phase commit's two "points of no return" — the participant's yes vote and the coordinator's logged decision — and show why they make the protocol work.
+- Trace exactly what happens when the coordinator crashes after some participants have voted yes: the in-doubt state, the locks it holds, and why neither commit nor abort is a safe unilateral choice.
+- Assess XA transactions' real capabilities and operational limits, and articulate why many modern systems choose to avoid distributed transactions entirely.
+
+## Introduction
+
+[Atomicity](/courses/data-intensive-applications/07-transactions-and-isolation/transactions-and-acid-meaning) is the transaction guarantee we most often take for granted: a transaction's writes all happen or none do. On a single node, we never had to think about how — the storage engine and a write-ahead log handled it. The moment a transaction spans several nodes — a sharded database updating two shards, or a write that must appear in a database and a message queue at once — that comfortable assumption collapses. If the commit succeeds on one node and fails on another, the nodes disagree forever about whether the transaction happened, and a committed transaction cannot be retroactively aborted once others have read its data.
+
+Two-phase commit (2PC) is the classic answer, and it is genuinely ingenious — a system of promises that eliminates the "partly committed" outcome. It is also the protocol that reveals, more starkly than any other in this course, the difference between *correctness* and *fault tolerance*: 2PC is correct, but a single crash in the wrong place freezes the whole system. Understanding exactly where and why it blocks is the on-ramp to the consensus algorithms of the next lesson. For a broader design-level treatment of cross-service transaction patterns, see the system design companion on [distributed transactions](/courses/system-design/05-distributed-systems/distributed-transactions).
+
+## The Problem Before the Solution
+
+A payments service keeps accounts in a sharded database: account A's row lives on shard S1, account B's row on shard S2. A transfer must debit A and credit B as one [transaction](/courses/data-intensive-applications/07-transactions-and-isolation/transactions-and-acid-meaning) — a half-applied transfer either creates or destroys money.
+
+On a single node, atomicity rests on *ordering* disk writes: the data first, then the commit record. The instant the commit record is durably on disk, the transaction is committed — a crash afterward replays it as committed; a crash before rolls it back. One disk controller makes one irreversible decision.
+
+Try the obvious extension across two shards: send a commit request to both and let each commit independently. Now run the failure catalog from [Module 8](/courses/data-intensive-applications/08-troubles-of-distributed-systems/network-faults-and-partial-failures) over it:
+
+- S1 commits, but S2 detects a constraint violation and aborts. Money has vanished at S1 with no offsetting credit at S2.
+- S1 commits; S2's commit request is dropped by the network and S2 eventually aborts on a timeout. Same outcome.
+- S1 commits; S2 crashes just before writing its commit record and rolls back on recovery. Same outcome.
+
+Every failure ends with the shards disagreeing, and there is no repair: once a node has committed, other transactions may have read and depended on that data, so the commit decision must be treated as **irrevocable**. (A later *compensating transaction* can reverse the business effect, but that is a new transaction and pushes correctness to the application.) The requirement, then: a node may commit **only when it is certain every other node will also commit**. Certainty across a network that drops messages and a cluster whose nodes crash is the hard part.
+
+## First-Principles Explanation
+
+### The Protocol: A System of Promises
+
+2PC introduces a component absent from single-node transactions: a **coordinator** (transaction manager), usually a library in the application process that started the transaction. The database nodes involved are the **participants**. The protocol, with the transaction ID threaded through everything:
+
+1. The application reads and writes on multiple participants, each running an ordinary single-node transaction tagged with the global transaction ID.
+2. **Phase 1 — prepare.** The coordinator asks each participant: "can you commit?" A participant that answers *yes* has done two things: flushed all the transaction's writes durably to disk (crash, power failure, or a full disk is no excuse for refusing later), and checked constraints and conflicts. Its *yes* is a **promise to commit if asked** — it has surrendered the right to abort unilaterally, without actually committing yet.
+3. **The commit point.** Once every participant has voted, the coordinator makes a definitive, irrevocable decision — commit only if all votes were yes — and **writes that decision to its own transaction log on disk** before saying anything to anyone. This disk write is the 2PC equivalent of the single-node commit record: the moment it completes, the transaction's fate is sealed.
+4. **Phase 2 — commit or abort.** The coordinator sends the decision to every participant and retries forever on failure. A participant that voted yes must comply, whenever the request reaches it — even after a crash and recovery, because its durable prepare record obligates it.
+
+The protocol therefore has exactly two **points of no return**: the participant's *yes* (promise) and the coordinator's logged decision (commitment). Single-node atomic commit fuses these into one event — writing the commit record — and the entire difficulty of 2PC lives in the gap between them. The wedding-ceremony analogy holds up: each partner saying "I do" binds them; the officiant's pronouncement finalizes it; and fainting before hearing the pronouncement does not annul the marriage — you ask the officiator later, or wait for the retry, which never stopped.
+
+### When the Coordinator Crashes: The In-Doubt Window
+
+Participant and network failures are handled by the rules above: a failed prepare means abort; a lost commit message means retry. The dangerous case is the **coordinator** failing.
+
+Suppose S1 voted yes, S2 voted yes, the coordinator decided *commit* and delivered the message to S2 — and then crashes before reaching S1. S1 is now **in doubt**: it cannot abort (S2 has already committed; aborting would violate agreement), and it cannot commit (for all it knows, some other participant voted no and the coordinator chose abort). Its own timeout cannot help — both unilateral choices can produce an atomicity violation. Formally, 2PC must wait for the coordinator to recover and read its log; every correct implementation therefore preserves in-doubt state across the participant's own restarts, so even rebooting a stuck database changes nothing.
+
+This is why the coordinator's on-disk log matters so much: on recovery it replays the log, finds the decision, and drives all in-doubt transactions to completion. The atomicity of 2PC ultimately reduces to a single-node atomic commit — on the coordinator.
+
+3PC and other "non-blocking" atomic commit protocols try to remove this window, but they assume bounded network delay and bounded response times — assumptions [Module 8](/courses/data-intensive-applications/08-troubles-of-distributed-systems/timeouts-and-failure-detection) demolished. A truly non-blocking commit needs a *perfect* failure detector, which unbounded network delays make impossible. So 2PC, blocking warts included, has remained the standard for decades. The modern fix is not a better protocol but a better coordinator — see below.
+
+### Making the Coordinator Fault-Tolerant
+
+Look at what the coordinator actually is: a small database whose rows are transaction outcomes, with a log, recovery semantics, and a durability requirement as strict as any database's. That framing dictates its deployment:
+
+- An **unreplicated coordinator is a single point of failure** for every transaction it manages — its crash freezes all participants with in-doubt transactions at those participants. Remarkably, many coordinator implementations ship without high availability by default.
+- The coordinator's log must be **replicated with the same care as the data** — for instance, on a consensus-replicated store. When the coordinator's state lives behind Raft, a coordinator crash just fails over to a peer that already has the decision log, and the in-doubt window shrinks from "minutes of operator panic" to "seconds of leader election." This is the standard production pattern: *make the single decision point fault-tolerant rather than making the protocol non-blocking.*
+
+### XA Transactions in Practice
+
+**X/Open XA** is the 1991 standard that makes heterogeneous 2PC work: a C API between a transaction coordinator and resource managers (databases, message brokers). It is not a network protocol — it assumes the application talks to participants through drivers (JDBC, JMS), and the driver exposes prepare/commit/abort callbacks. Java's JTA implements XA semantics, so any JTA transaction manager (Narayana, and friends) can coordinate any XA-aware resource: PostgreSQL, MySQL, Oracle, SQL Server, DB2, ActiveMQ, IBM MQ, and more.
+
+XA's genuine superpower is **exactly-once message processing across systems**: atomically commit "the database writes from processing this message" together with "the acknowledgment to the broker." Either both happen or neither, so the broker can safely redeliver on failure, and retries become harmless. That capability is hard to get any other way across two unrelated technologies.
+
+The operational costs, though, are structural:
+
+- **The coordinator is a library in the application process**, so "stateless" application servers quietly become stateful — the coordinator's log is now durable system state, and an application-server crash requires *that server* to come back (the database cannot call the coordinator; callbacks flow through the driver). Autoscaling groups that replace rather than restore instances are a poor match for this.
+- **XA is a lowest common denominator.** It cannot detect deadlocks spanning systems (that would need a cross-system lock-exchange protocol), and it cannot support Serializable Snapshot Isolation (that would need cross-system conflict identification).
+- **2PC amplifies failures**: committing requires *every* participant to respond, so any broken shard, broker, or link stalls the transaction — the opposite of fault tolerance.
+
+### Holding Locks While In Doubt
+
+Why is an in-doubt transaction so damaging rather than merely untidy? Because of **locks**. Each participant took row locks when the transaction wrote (for read-committed, exclusive row locks; for serializability, read locks too), and those locks cannot be released until commit or abort — the whole point of 2PC is that the outcome is not yet known. So the locks sit:
+
+- Coordinator down for 20 minutes? Every row touched by any in-doubt transaction is locked for 20 minutes.
+- Coordinator log lost or corrupted? The locks are held *forever*: the transactions are orphaned, and since a correct participant preserves in-doubt state across its own restarts, bouncing the databases does not clear them either.
+
+Meanwhile every transaction that touches those rows queues behind the locks — with typical lock-escalation behavior, whole parts of the application go dark. The emergency exit XA implementations offer is the **heuristic decision**: an administrator manually instructs a participant to commit or abort an in-doubt transaction without a definitive coordinator decision. "Heuristic" is a euphemism — it is a deliberate breach of the promise system and probably breaks atomicity, undertaken under outage pressure after inspecting what other participants already did. It exists because the alternative is an application frozen indefinitely.
+
+### Why Many Systems Avoid Distributed Transactions Altogether
+
+The measured costs stack up: extra fsyncs at prepare and commit plus extra network round trips (MySQL's distributed transactions have been reported as more than 10x slower than single-node ones), blocking behavior under coordinator failure, lock-held-in-doubt cascades, the statefulness ambush for application servers, and failure amplification across every participant. Cloud services have often chosen simply not to offer them.
+
+A fair reading distinguishes the two flavors that get conflated: **database-internal** distributed transactions (all participants run the same database software, e.g. VoltDB or MySQL Cluster's NDB engine) can use optimized internal protocols and work quite well; **heterogeneous** transactions over XA carry the full cost. The deeper point for the rest of this module is *why* 2PC blocks: it demands a unanimous yes from every participant and a single decision maker that can fail. Both requirements are what consensus algorithms relax — quorums instead of unanimity, and a fault-tolerant decision mechanism instead of one coordinator.
+
+## Practical Worked Examples
+
+<Calculation title="A Transfer Through a Coordinator Crash" summary="Timeline of an in-doubt transaction and the locks it strands">
+Setup: transfer T moves 40 USD from account A on shard S1 to account B
+on shard S2. Coordinator C is a library in the app server.
+Prior to T: balance(A) = 100, balance(B) = 50 on their shards.
+
+  t=0    App writes A = A - 40 on S1 (S1 takes an exclusive lock on A's row)
+  t=1    App writes B = B + 40 on S2 (S2 takes an exclusive lock on B's row)
+  t=2    App asks C to commit T.
+  t=3    C broadcasts PREPARE(T).
+  t=4    S1 fsyncs T's writes, replies YES. Lock on A still held.
+  t=5    S2 fsyncs T's writes, replies YES. Lock on B still held.
+  t=6    C decides COMMIT and writes 'commit T' to its own log.
+         THIS IS THE COMMIT POINT.
+  t=7    C delivers COMMIT(T) to S2; S2 commits, releases B's lock.
+  t=8    C crashes before reaching S1.
+
+State after t=8:
+  S1: T in doubt, A locked at 60 (not 100, not yet committed).
+  S2: T committed, B = 90, B's lock free.
+  Balance check: A + B = 60 + 90 = 150 = original 100 + 50. Money is
+  conserved ONLY because S1 refuses to touch A unilaterally.
+
+  t=9..t=9+20min   Other transactions touching A's row block on S1's lock.
+                  Reads of A may also queue depending on isolation level.
+  recovery        C restarts, reads its log: 'commit T'.
+                  COMMIT(T) redelivered to S1; S1 commits, A = 60,
+                  lock released. Total freeze: the coordinator's downtime.
+
+If C's log were lost: S1 can never decide. Every approach requires a
+heuristic decision (compare states across S1 and S2 by hand), which is
+exactly the situation XA documentation warns about.
+</Calculation>
+
+## Step-by-Step Walkthrough
+
+Reasoning from the problem to the protocol, as the original designers did:
+
+1. **State the invariant.** All participants commit or all abort; a commit is irrevocable. So no participant may commit until it knows the others will.
+2. **Try naive one-phase commit; catalog the failures.** Independent commits diverge on any crash, drop, or local abort. The flaw: each participant decides alone.
+3. **Centralize the decision, but only after gathering ability-to-commit.** Hence phase 1: ask everyone *before* deciding. A yes must be backed by durability, or a crash after the yes would make the promise unkeepable.
+4. **Make the decision itself crash-safe.** The coordinator logs the decision before disseminating it, converting "what did the coordinator tell each node?" into "what does the coordinator's log say?" — recoverable state.
+5. **Accept the consequence.** Between a yes and the coordinator's decision landing, a participant is helpless by design. Blocking is not a 2PC bug; it is 2PC's correctness mechanism. Non-blocking variants require impossible failure detectors.
+6. **Harden the weak point.** Put the coordinator's state on replicated, consensus-backed storage, and the protocol's single point of failure disappears while the protocol stays unchanged.
+
+<ArchitectureDiagram
+  title="Two-phase commit with a coordinator crash between deliveries"
+  caption="S2 has committed and released its lock; S1 is in doubt and holds its lock until the coordinator recovers and replays its logged decision."
+>
+```mermaid
+sequenceDiagram
+  participant App as Application
+  participant C as Coordinator
+  participant S1 as Shard 1 (account A)
+  participant S2 as Shard 2 (account B)
+  App->>C: commit transaction T
+  C->>S1: PREPARE(T)
+  C->>S2: PREPARE(T)
+  S1-->>C: YES (writes fsynced, row lock held)
+  S2-->>C: YES (writes fsynced, row lock held)
+  Note over C: decision COMMIT logged to disk — commit point
+  C->>S2: COMMIT(T)
+  S2-->>S2: commit, release lock on B
+  Note over C: CRASH before delivering to S1
+  Note over S1: IN DOUBT: lock on A held, cannot abort or commit
+  Note over C: ...coordinator restarts, reads log...
+  C->>S1: COMMIT(T) (retry until acknowledged)
+  S1-->>S2: commit, release lock on A
+```
+</ArchitectureDiagram>
+
+## Engineering Trade-offs
+
+<TradeOffTable
+  caption="Options for cross-node writes, and what each costs."
+  headers={["Approach", "Atomicity guarantee", "Failure behavior", "Typical cost"]}
+  rows={[
+    ["Naive independent commits", "None across nodes", "Diverges silently on any partial failure", "Cheapest; requires application-level reconciliation forever"],
+    ["2PC with in-process coordinator (XA)", "Atomic across participants", "Coordinator crash blocks participants; locks held in doubt", "Extra fsyncs and round trips; reported 10x slowdowns on MySQL-class systems"],
+    ["2PC with replicated coordinator state", "Atomic across participants", "Blocks only until coordinator failover completes", "Requires consensus-backed storage for coordinator state"],
+    ["Avoidance: single-shard design or sagas", "Eventual / application-managed", "Compensations run on failure", "Design discipline to keep related data co-located; compensation logic in every flow"]
+  ]}
+/>
+
+## Real-World Engineering Context
+
+- **Verified:** PostgreSQL, MySQL, Oracle, SQL Server, and DB2 all support XA-style prepared transactions; ActiveMQ and IBM MQ participate in XA transactions, enabling exactly-once processing across a broker and a database.
+- **Verified:** VoltDB and MySQL Cluster's NDB storage engine provide database-internal distributed transactions among their own nodes, where the whole cluster runs one protocol.
+- **Verified:** MySQL distributed (XA) transactions have been measured at more than 10x the latency of single-node transactions, driven by the additional disk forces and round trips.
+- **Verified:** Google's Percolator and TiDB's TiKV implement a centralized timestamp oracle on top of a persistent store — the "make the coordinator fault-tolerant, keep the protocol" pattern in production.
+- **Teaching architecture:** the transfer example above is hypothetical but matches the failure shape documented in real XA deployments: orphaned in-doubt transactions holding locks after a coordinator (or its log) is lost.
+
+## Common Mistakes and Misconceptions
+
+<Warning title="Confusing two-phase commit with two-phase locking">
+2PC provides *atomic commit* across nodes; 2PL provides *serializable isolation* within a database. They solve different problems and are often used together. The name collision is pure historical accident — treat them as unrelated concepts.
+</Warning>
+
+<Warning title="Assuming a timeout lets a participant escape an in-doubt transaction">
+Unilateral abort after a timeout can contradict another participant that already committed; unilateral commit can contradict one that aborted. Correctness requires waiting for the coordinator's decision, which is why in-doubt state and its locks survive participant restarts. If you need a bounded escape, that is a heuristic decision — an explicitly acknowledged atomicity break.
+</Warning>
+
+<Warning title="Treating the coordinator as just another stateless library">
+The moment an application process hosts a 2PC coordinator, that process's local disk holds irreplaceable durable state. Deleting the instance, redeploying without the log, or letting an autoscaler replace it "fresh" strands every in-flight transaction in doubt at the participants — with locks held indefinitely.
+</Warning>
+
+## Failure Scenarios
+
+1. **Orphaned in-doubt transaction after coordinator log loss.** Symptoms: locks that survive database restarts, transactions stuck in `PREPARED` state in monitoring views. *Detection:* alert on prepared-transaction age. *Recovery:* inspect each participant's state; if any committed, commit everywhere (heuristic decision); add runbooks before you need them.
+2. **Lock-cascade outage.** One in-doubt transaction on a hot row queues hundreds of transactions behind it; the queue exhausts connection pools and the whole application stalls even though only one row is affected. *Detection:* track lock-wait depth, not just count. *Recovery:* resolve the in-doubt transaction (coordinator recovery or heuristic), and size the blast radius by co-locating hot rows off cross-shard transactions.
+3. **Failure amplification at the worst time.** A participant shard becomes slow; every distributed transaction touching it blocks at prepare, holding locks on *healthy* shards too. *Detection:* per-participant prepare-latency metrics. *Recovery:* timeouts that abort before prepare spreads the damage; route around degraded participants.
+
+## Knowledge Checks
+
+<PracticeQuestion
+  number={1}
+  type="mcq"
+  difficulty="advanced"
+  prompt="In 2PC, a participant has voted yes on transaction T. The coordinator has not yet been heard from again. Which statement is true?"
+  options={[
+    "The participant may abort T after a timeout, since the coordinator is presumed dead",
+    "The participant must commit T after a timeout, since all other participants presumably voted yes",
+    "The participant must wait for the coordinator's decision: it may neither abort nor commit unilaterally without risking an atomicity violation",
+    "The participant may release T's locks after a timeout while leaving the outcome undecided"
+  ]}
+  correctIndex={2}
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Answer: C.</strong> The yes vote is a promise backed by an fsync: the participant has surrendered the right to abort. But the coordinator's decision could be abort (another participant may have voted no), so committing unilaterally is equally unsafe. Both escape hatches can produce one node committed while another aborted — the exact atomicity violation 2PC exists to prevent.</p>
+    <p>Option D is the sneakiest: locks cannot be released while the outcome is undecided, because the transaction might still commit and the locks protected its writes. In-doubt means locked, which is precisely why coordinator downtime is so operationally painful.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={2}
+  type="scenario"
+  difficulty="advanced"
+  prompt="Your team runs a microservice where an XA transaction coordinator runs as a library inside the application server, coordinating a PostgreSQL write and a Kafka acknowledgment. Ops wants to treat application servers as cattle: replace them freely, never restore state. What will go wrong, and what are two designs that fix it?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>What goes wrong:</strong> the coordinator's log on the replaced server's disk is destroyed. Any transaction prepared at the participants but undecided at that instant becomes orphaned in doubt — PostgreSQL holds its row locks indefinitely (the database cannot call the coordinator: XA callbacks flow through the driver on the *client* side), and the broker never gets its final acknowledgment. Every subsequent transaction touching those rows stalls.</p>
+    <p><strong>Fix one — replicate the coordinator's state:</strong> store the transaction outcome log on consensus-backed storage (or use a coordinator service whose state is replicated), so replacing an instance fails over to a peer that already knows each transaction's decision. The protocol is unchanged; the single point of failure is gone.</p>
+    <p><strong>Fix two — drop XA and redesign:</strong> commit the database write, then publish an event (with outbox-style delivery) so the broker side is eventually consistent with a well-defined recovery path. You give up cross-system atomicity but regain disposable servers — the trade most event-driven architectures knowingly take, and one reason distributed transactions are so often avoided.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<PracticeQuestion
+  number={3}
+  type="conceptual"
+  difficulty="intermediate"
+  prompt="Why is 2PC described as 'blocking', and why does three-phase commit not solve the problem on real networks?"
+>
+  <ExpandableAnswer title="Show Answer & Reasoning">
+    <p><strong>Why 2PC blocks:</strong> after voting yes, a participant's fate is determined solely by the coordinator's logged decision. If the coordinator crashes, correct participants must wait — potentially forever — because either unilateral action risks disagreement with other participants. The protocol's liveness depends on the recovery of a single component.</p>
+    <p><strong>Why 3PC does not fix it:</strong> non-blocking commit requires knowing whether the crashed node is really dead, i.e. a perfect failure detector. 3PC assumes bounded network delay and bounded processing time; real networks have unbounded delays ([Module 8](/courses/data-intensive-applications/08-troubles-of-distributed-systems/timeouts-and-failure-detection)), so a "timeout proves the node is dead" step can fire on a merely slow node, and the protocol can then be steered into an inconsistent decision. The practical fix is not a new commit protocol but a fault-tolerant coordinator — which leads directly to consensus.</p>
+  </ExpandableAnswer>
+</PracticeQuestion>
+
+<KeyTakeaways>
+- Atomic commit on one node is a **single disk controller writing one commit record**; across nodes, no single device sees the whole picture, so participants may only commit when **certain all others will too**.
+- 2PC works through **two points of no return**: a participant's durable yes-vote (a promise), and the coordinator's logged decision (the commit point). Everything else is retries.
+- A coordinator crash after a yes-vote leaves participants **in doubt and holding locks**; unilateral commit or abort — even after a timeout — can violate atomicity, and in-doubt state correctly survives participant restarts.
+- The coordinator is **a small database**: keep it unreplicated and it is a single point of failure; put its decision log on consensus-backed storage and the in-doubt window collapses to a failover.
+- **XA** makes heterogeneous 2PC (and exactly-once message processing) possible at the price of slow failure detection, no cross-system deadlock or SSI support, and stateful "application" servers.
+- The costs — fsyncs, round trips, blocking, failure amplification — are why many systems **avoid distributed transactions**, keeping related data co-located or using compensations instead.
+</KeyTakeaways>
